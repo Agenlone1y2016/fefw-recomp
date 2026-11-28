@@ -17,6 +17,7 @@ mod lock;
 mod lsfg;
 mod manifest;
 mod memory;
+mod mods;
 mod nup;
 mod pad_volume;
 mod play;
@@ -909,6 +910,75 @@ fn open_mods_dir(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn list_mods(app: AppHandle) -> Result<mods::ModsSnapshot, String> {
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let setup_paths = paths(&cfg).ok();
+    tauri::async_runtime::spawn_blocking(move || mods::list_mods(&game_dir, setup_paths.as_ref())).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn toggle_mod(app: AppHandle, folder: String, enable: bool) -> Result<mods::ModsSnapshot, String> {
+    let _lock = lock::for_write(&exe_dir())?;
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let setup_paths = paths(&cfg).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::toggle_mod(&game_dir.join("mods"), &folder, enable)?;
+        Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reorder_mods(app: AppHandle, folders: Vec<String>) -> Result<mods::ModsSnapshot, String> {
+    let _lock = lock::for_write(&exe_dir())?;
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let setup_paths = paths(&cfg).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::reorder_top_level(&game_dir.join("mods"), &folders)?;
+        Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_mod(app: AppHandle, folder: String) -> Result<mods::ModsSnapshot, String> {
+    let _lock = lock::for_write(&exe_dir())?;
+    let cfg = load_config(&app);
+    let repo = need_repo(&cfg)?;
+    let game_dir = game_dir_of(&cfg, &repo);
+    let setup_paths = paths(&cfg).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        mods::delete_mod(&game_dir.join("mods"), &folder)?;
+        Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_mod_dir(app: AppHandle, folder: String) -> Result<(), String> {
+    let cfg = load_config(&app);
+    let dir = game_dir_of(&cfg, &need_repo(&cfg)?).join("mods");
+    mods::open_mod_dir(&dir, &folder)
+}
+
+#[tauri::command]
+fn set_dll_mods(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let _lock = lock::for_write(&exe_dir())?;
+    let cfg = load_config(&app);
+    let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    mods::set_dll_mods(&game_dir, enabled)
+}
+
+#[tauri::command]
 fn open_setup_log(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
@@ -1255,6 +1325,12 @@ fn main() {
             open_game_file,
             open_game_dir,
             open_mods_dir,
+            list_mods,
+            toggle_mod,
+            reorder_mods,
+            delete_mod,
+            open_mod_dir,
+            set_dll_mods,
             open_setup_log,
             check_update,
             update_status,
