@@ -5,9 +5,11 @@
 // "dump_threads" request file next to the exe.
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -35,6 +37,7 @@ namespace nxrt {
 namespace {
 
 constexpr size_t kMaxFrames = 48;
+constexpr size_t kMaxExtraThreads = 64;
 using Clock = std::chrono::steady_clock;
 
 std::atomic<uint64_t> g_frames{0};
@@ -45,11 +48,12 @@ std::atomic<bool> g_running{false};
 
 enum class Status : uint8_t { NoSuspend, NoContext, Ok };
 
-// One registered thread as read by the dump. Phase one (suspend, read, resume) only writes into storage that was sized
+// One thread as read by the dump. Phase one (suspend, read, resume) only writes into storage that was sized
 // before the first SuspendThread; formatting happens after every thread is running again.
 struct ThreadDump {
-    ThreadRecord rec;                    // copied from the registry before any suspension
+    ThreadRecord rec;                    // copied from the registry (or Toolhelp snapshot) before any suspension
     Status status = Status::NoSuspend;
+    bool unregistered = false;           // host thread not in the guest/render registry (e.g. FSR, Streamline, driver)
     bool have_guest = false;
     uint64_t guest_lr = 0, guest_sp = 0, guest_fp = 0;
     uint64_t cpu_user_ms = 0, cpu_kernel_ms = 0;   // CPU time the thread has used so far: two dumps tell a busy thread from a waiting one
@@ -67,8 +71,72 @@ void appendf(std::string& out, const char* fmt, ...) {
     if (n > 0) out.append(b, static_cast<size_t>(n) < sizeof b ? static_cast<size_t>(n) : sizeof b - 1);
 }
 
-// Phase one. The registry snapshot and every allocation happen before the first thread is suspended. While a thread is
-// suspended nothing allocates and nothing logs, because the suspended thread may hold the heap or the log lock.
+// Best-effort name for an unregistered host thread: Windows thread description first (e.g. "AMD FSR Presenter Thread"),
+// else "[module.dll]" from its Win32 start address. Called before any thread is suspended.
+std::string unregistered_thread_name(HANDLE h, bool& has_desc) {
+    has_desc = false;
+    using GetDescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const GetDescFn get_desc =
+        reinterpret_cast<GetDescFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetThreadDescription")));
+    if (get_desc) {
+        PWSTR w = nullptr;
+        if (SUCCEEDED(get_desc(h, &w)) && w) {
+            std::string s;
+            for (PWSTR p = w; *p && s.size() < 64; ++p) s += (*p < 128) ? static_cast<char>(*p) : '?';
+            LocalFree(w);
+            if (!s.empty()) {
+                has_desc = true;
+                return s;
+            }
+        }
+    }
+    using NtQit = LONG(WINAPI*)(HANDLE, int, PVOID, ULONG, PULONG);
+    static const NtQit qit =
+        reinterpret_cast<NtQit>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread")));
+    void* start = nullptr;
+    if (qit && qit(h, 9 /* ThreadQuerySetWin32StartAddress */, &start, sizeof start, nullptr) == 0 && start) {
+        HMODULE m = nullptr;
+        char path[MAX_PATH];
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               static_cast<LPCSTR>(start), &m) &&
+            GetModuleFileNameA(m, path, sizeof path)) {
+            const char* base = std::strrchr(path, '\\');
+            return std::string("[") + (base ? base + 1 : path) + "]";
+        }
+    }
+    return "[?]";
+}
+
+bool contains_ci(const std::string& haystack, const char* needle) {
+    const size_t nlen = std::strlen(needle);
+    if (nlen == 0 || haystack.size() < nlen) return false;
+    for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+        size_t j = 0;
+        while (j < nlen && std::tolower(static_cast<unsigned char>(haystack[i + j])) ==
+                               std::tolower(static_cast<unsigned char>(needle[j]))) {
+            ++j;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+bool is_gpu_or_driver_module(const std::string& text) {
+    static constexpr const char* kModules[] = {
+        "nvoglv", "nvwgf2", "nvgpucomp", "nvngx", "nvlowlatency",
+        "amdvlk", "amdxc", "atio6axx", "atidxx", "aticfx", "amd_fidelityfx",
+        "igvk", "igd", "vulkan", "dxgi", "d3d", "win32u",
+        "sl.interposer", "sl.dlss", "sl.common", "sl.reflex", "sl.pcl", "libxess",
+    };
+    for (const char* m : kModules) {
+        if (contains_ci(text, m)) return true;
+    }
+    return false;
+}
+
+// Phase one. The registry snapshot, process thread enumeration and every allocation happen before the first thread is
+// suspended. While a thread is suspended nothing allocates and nothing logs, because the suspended thread may hold the
+// heap or the log lock.
 void collect_threads(std::vector<ThreadDump>& out) {
     // Private handle duplicates (made under the registry lock): a thread unregistering mid-dump cannot close or recycle ours.
     std::vector<ThreadRecord> recs = diag_threads_dup();
@@ -76,14 +144,63 @@ void collect_threads(std::vector<ThreadDump>& out) {
         std::vector<ThreadRecord>& v;
         ~Release() { diag_threads_release(v); }   // runs on every path; CloseHandle does not allocate, and all threads are resumed by then
     } release{recs};
+    std::vector<HANDLE> extra_handles;
+    struct CloseExtras {
+        std::vector<HANDLE>& v;
+        ~CloseExtras() {
+            for (HANDLE h : v)
+                if (h) CloseHandle(h);
+        }
+    } close_extras{extra_handles};
+
     const DWORD self = GetCurrentThreadId();
+    std::vector<DWORD> seen;
+    seen.reserve(recs.size() + 1);
+    seen.push_back(self);
+
     out.clear();
-    out.reserve(recs.size());
+    out.reserve(recs.size() + kMaxExtraThreads);
     for (ThreadRecord& r : recs) {
         if (r.host_tid == self) continue;  // the calling thread is not dumped
+        seen.push_back(r.host_tid);
         out.emplace_back();
         out.back().rec = r;                // copy: recs keeps the handle so the release above closes it
     }
+
+    // Also include unregistered named or GPU/driver/upscaler threads (e.g. AMD FSR presenter/interpolation, Streamline,
+    // NVIDIA/AMD/Intel driver threads) so freezes inside third-party GPU stacks show up in the report. Filtering before
+    // suspension avoids touching unrelated OS threadpool/COM threads; handles and names are gathered before any suspend.
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{};
+        te.dwSize = sizeof te;
+        const DWORD pid = GetCurrentProcessId();
+        if (Thread32First(snap, &te)) {
+            do {
+                if (te.th32OwnerProcessID != pid) continue;
+                if (extra_handles.size() >= kMaxExtraThreads) break;
+                if (std::find(seen.begin(), seen.end(), te.th32ThreadID) != seen.end()) continue;
+                HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+                if (!h) continue;
+                bool has_desc = false;
+                std::string name = unregistered_thread_name(h, has_desc);
+                if (!has_desc && !is_gpu_or_driver_module(name)) {
+                    CloseHandle(h);
+                    continue;
+                }
+                seen.push_back(te.th32ThreadID);
+                extra_handles.push_back(h);
+                out.emplace_back();
+                ThreadDump& d = out.back();
+                d.rec.name = std::move(name);
+                d.rec.host_tid = te.th32ThreadID;
+                d.rec.host_handle = h;
+                d.unregistered = true;
+            } while (Thread32Next(snap, &te));
+        }
+        CloseHandle(snap);
+    }
+
     for (ThreadDump& d : out) {
         HANDLE h = static_cast<HANDLE>(d.rec.host_handle);
         if (h) {
@@ -132,6 +249,23 @@ void collect_threads(std::vector<ThreadDump>& out) {
 std::string format_threads(const std::vector<ThreadDump>& threads) {
     std::string out;
     for (const ThreadDump& d : threads) {
+        if (d.unregistered) {
+            if (d.status != Status::Ok) continue;   // short-lived host thread exited before suspension
+            out += "thread ";
+            out += d.rec.name;
+            out += " tid=";
+            appendf(out, "%lu", static_cast<unsigned long>(d.rec.host_tid));
+            out += " (unregistered)\n";
+            appendf(out, "  cpu: user %llu ms, kernel %llu ms\n", static_cast<unsigned long long>(d.cpu_user_ms),
+                    static_cast<unsigned long long>(d.cpu_kernel_ms));
+            for (size_t i = 0; i < d.nframes; i++) {
+                out += "  #";
+                appendf(out, "%zu ", i);
+                out += symbols_describe(d.frames[i]);
+                out += '\n';
+            }
+            continue;
+        }
         out += "thread ";
         out += d.rec.name;
         out += " tid=";
