@@ -85,7 +85,8 @@ struct State {
     bool on = false;
     int32_t rect[4] = {};
     VkExtent2D bb = {};
-    Pair pair[2];
+    static constexpr uint32_t kSlots = 3;   // matches max [gfx] frames_in_flight (3)
+    Pair pair[kSlots];
     uint32_t cur = 0;
     std::vector<std::pair<uint32_t, gfx::Image>> retired;
     uint64_t t0 = 0;
@@ -310,7 +311,7 @@ sl::Resource resource(const gfx::Image& i) {
 // The frame's depth and motion into the next pair of our images, flipped to the backbuffer's orientation when asked. Null: not made.
 Pair* copy_inputs(State& s, VkCommandBuffer cb, const FramegenInputs& in) {
     Pair& p = s.pair[s.cur];
-    s.cur ^= 1u;
+    s.cur = (s.cur + 1u) % State::kSlots;
     const bool fresh = !p.depth.image || p.depth.extent.width != in.size.width || p.depth.extent.height != in.size.height;
     if (!ensure(s, p.depth, in.size, VK_FORMAT_R32_SFLOAT, "framegen depth") || !ensure(s, p.motion, in.size, VK_FORMAT_R16G16_SFLOAT, "framegen motion")) return nullptr;
     if (fresh) p.init = false;
@@ -481,11 +482,9 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         ++s.n_extra_inputs;
         return;
     }
-    if (!copy_inputs(s, cb, in)) return;
-    Pair& p = s.pair[s.cur ^ 1u];
+    Pair* p = copy_inputs(s, cb, in);
+    if (!p) return;
     const int32_t w = static_cast<int32_t>(in.size.width), h = static_cast<int32_t>(in.size.height);
-
-
 
     sl::FrameToken* t = nullptr;
     if (s.f.token(t, &s.index) != sl::Result::eOk || !t) return;
@@ -516,7 +515,7 @@ void framegen_inputs(void* gfx_device, VkCommandBuffer cb, const FramegenInputs&
         NXLOG_E(kTag, "slSetConstants failed (%d)", static_cast<int>(r));
         return;
     }
-    sl::Resource dep = resource(p.depth), mv = resource(p.motion);
+    sl::Resource dep = resource(p->depth), mv = resource(p->motion);
     const sl::Extent ext{0, 0, in.size.width, in.size.height};
     sl::ResourceTag tags[2] = {sl::ResourceTag(&dep, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &ext),
                                sl::ResourceTag(&mv, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &ext)};

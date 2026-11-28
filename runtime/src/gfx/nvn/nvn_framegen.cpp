@@ -34,7 +34,8 @@ struct State {
     VkExtent2D eval_size = {};        // the picture the evaluator produced (out_img of the upscaler)
     VkExtent2D shown = {};            // the part of the window texture the last present showed
     uint32_t known_good = 0;          // texture id of a capture a present accepted (0: none yet)
-    Img copy[2], bb[2];
+    static constexpr uint32_t kSlots = 3;   // matches max [gfx] frames_in_flight (3)
+    Img copy[kSlots], bb[kSlots];
     uint32_t cur = 0;
     uint64_t frames = 0, evals = 0, used = 0, no_capture = 0, not_shown = 0, rejected = 0;
     uint32_t told_sel = 0, told_rej = 0;
@@ -247,7 +248,7 @@ void fg_hudless_present(Window* w, Texture* presented, Frame& f, VkExtent2D bb, 
     }
     Img& c = s.copy[s.cur];
     Img& b = s.bb[s.cur];
-    s.cur ^= 1u;
+    s.cur = (s.cur + 1u) % State::kSlots;
     if (!ensure(b, bb, bb_format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                 "framegen hudless"))
         return;

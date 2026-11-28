@@ -564,14 +564,16 @@ bool ensure_fg_context(const FfxFgFrame& fr) {
     cd.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
     cd.header.pNext = &be.header;
     be.header.pNext = &hd.header;
-    cd.flags = (fr.depth_inverted ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u) | FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
+    const bool dbg_on = f.dev->validation_enabled();
+    cd.flags = (fr.depth_inverted ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u) |
+               (dbg_on ? FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING : 0u);
     cd.displaySize = {fr.bb.width, fr.bb.height};
     const VkExtent2D mx{std::max(fr.render.width, fr.bb.width), std::max(fr.render.height, fr.bb.height)};
     cd.maxRenderSize = {mx.width, mx.height};
     cd.backBufferFormat = ffxApiGetSurfaceFormatVK(f.format);
     step("creating the frame generation context");
     const ffxReturnCode_t r = f.create(&f.fg_ctx, &cd.header, nullptr);
-    if (r == FFX_API_RETURN_OK) {
+    if (r == FFX_API_RETURN_OK && dbg_on) {
         ffxConfigureDescGlobalDebug1 dbg = {};
         dbg.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG1;
         dbg.fpMessage = &on_message;

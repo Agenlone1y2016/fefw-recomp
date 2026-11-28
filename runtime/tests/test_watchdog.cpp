@@ -397,3 +397,27 @@ NXTEST(long_op_extends_threshold_and_rearms_on_exit) {
     CHECK_EQ(nxrt::watchdog_fire_count() - base, 1u);
     nxrt::watchdog_stop();
 }
+
+NXTEST(thread_dump_includes_named_unregistered_thread) {
+    using SetDescFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    const auto set_desc =
+        reinterpret_cast<SetDescFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
+    if (!set_desc) return;  // Windows build without SetThreadDescription
+
+    volatile bool stop = false;
+    std::atomic<bool> ready{false};
+    std::thread th([&] {
+        set_desc(GetCurrentThread(), L"test-unreg-gpu");
+        ready = true;
+        watchdog_test_spin(&stop);
+    });
+    CHECK(wait_for([&] { return ready.load(); }, 2000));
+    std::this_thread::sleep_for(milliseconds(50));
+    CHECK_MSG(nxrt::symbols_load_map() > 0, "no linker map next to the exe");
+    const std::string d = nxrt::diag_thread_dump();
+    stop = true;
+    th.join();
+    CHECK_MSG(has(d, "thread test-unreg-gpu tid="), "named unregistered thread missing from the dump");
+    CHECK_MSG(has(d, "(unregistered)"), "unregistered marker missing from the dump");
+    CHECK_MSG(has(d, "watchdog_test_spin"), "unregistered thread stack frame missing from the dump");
+}
