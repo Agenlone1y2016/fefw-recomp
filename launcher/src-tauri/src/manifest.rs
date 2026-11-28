@@ -180,4 +180,15 @@ mod tests {
         assert_eq!((held(preset, &ini), ini.get("fefw", "render").as_deref()), (Some("High"), Some("")));
         assert_eq!(ini.get("fefw", "output").as_deref(), Some("1080p"));
     }
+
+    #[test]
+    fn exit_codes_do_not_collide_with_runtime_codes() {
+        let v: Value = serde_json::from_str(include_str!("../../../recomplauncher.json")).unwrap();
+        let codes = v["exit_codes"].as_object().expect("exit_codes object");
+        for reserved in ["0", "1", "2", "3", "4", "5", "6", "124", "134"] {
+            assert!(!codes.contains_key(reserved), "recomplauncher.json must not claim runtime exit code {reserved}");
+        }
+        assert!(codes.contains_key("10"), "ABI mismatch exit code 10 missing");
+        assert!(codes.contains_key("11"), "CPU feature check exit code 11 missing");
+    }
 }

@@ -67,8 +67,8 @@
         ]
     },
     "exit_codes": {
-        "3": "fefw.exe and fefw_rt.dll are from different releases. Run Set up again.",
-        "4": "This processor is too old for this build of the game. See fefw_fatal.txt in the install folder."
+        "10": "fefw.exe and fefw_rt.dll are from different releases. Run Set up again.",
+        "11": "This processor is too old for this build of the game. See fefw_fatal.txt in the install folder."
     },
     "saves": [
         "{install}/save"

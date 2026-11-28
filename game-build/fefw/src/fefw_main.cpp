@@ -243,9 +243,15 @@ int fefw_run(int argc, char** argv);
 #endif
 uint32_t g_cpu_needs = FEFW_CPU_NEEDS;
 
+// Dedicated pre-launch exit codes, distinct from the runtime's own (1 startup die, 2 dispatch/CLI, 3 memguard/unimpl,
+// 4 crash handler, 5 GPU lost/fatal:p/watchdog, 6 testtools close, 124 deadline, 134 std::terminate), so external launchers
+// reading recomplauncher.json never misreport a runtime crash as a CPU or release mismatch (#269).
+[[maybe_unused]] constexpr UINT kExitAbiMismatch = 10;
+constexpr UINT kExitCpuTooOld = 11;
+
 // Before the first lifted instruction: a CPU without what this build of the game code needs (`needs`: FMA3 / AVX for the default build,
 // SSE4.2 / POPCNT for the compatible one, CX16 for both) would die on an illegal instruction in a blank window (issues 33, 5). Says which
-// feature is missing in a message box, on stderr and in fefw_fatal.txt (the launcher offers it), then ends with code 4.
+// feature is missing in a message box, on stderr and in fefw_fatal.txt (the launcher offers it), then ends with code kExitCpuTooOld.
 void check_cpu_or_exit(uint32_t needs) {
     g_cpu_needs = needs;
     const fefw_cpu::Report r = fefw_cpu::probe();
@@ -260,7 +266,7 @@ void check_cpu_or_exit(uint32_t needs) {
         std::fclose(f);
     }
     MessageBoxA(nullptr, msg.c_str(), "fefw: this processor is too old", MB_OK | MB_ICONERROR);
-    TerminateProcess(GetCurrentProcess(), 4);
+    TerminateProcess(GetCurrentProcess(), kExitCpuTooOld);
     for (;;) {}
 }
 
@@ -273,7 +279,7 @@ extern "C" int fefw_rt_main(int argc, char** argv, const FefwRtModules* m) {
     check_cpu_or_exit(has_needs ? m->cpu_needs : FEFW_CPU_NEEDS_FMA_BUILD);
     if (!m || m->size < offsetof(FefwRtModules, cpu_needs) || m->api != FEFW_RT_API) {
         MessageBoxA(nullptr, "fefw.exe and fefw_rt.dll are from different releases: run Set up again in the launcher.", "fefw", MB_OK | MB_ICONERROR);
-        return 3;
+        return static_cast<int>(kExitAbiMismatch);
     }
     const NxModule* nx[6] = {m->rtld, m->main, m->subsdk0, m->subsdk1, m->subsdk2, m->sdk};
     const uint32_t* abi[6] = {m->rtld_abi, m->main_abi, m->subsdk0_abi, m->subsdk1_abi, m->subsdk2_abi, m->sdk_abi};

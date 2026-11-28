@@ -334,14 +334,14 @@ pub fn start(
         let files = report_files(&dir, started);
         let crash_file = files.iter().any(|f| f.fresh && f.name != "fefw.log");
         let crashed = crash_file || (code != Some(0));
-        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh fefw_fatal.txt means the processor (#82).
-        // fefw_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
-        // those show its explanation, after its first line
+        // Code 11 is the CPU check's exit (code 4 on releases <= 0.5.1, where it collided with the crash handler so a fresh
+        // fefw_fatal.txt disambiguated it, #82, #269). fefw_fatal.txt is also written for other problems found before the game
+        // starts (the game's files cannot be read, #142): those show its explanation, after its first line.
         let fatal_text = files
             .iter()
             .any(|f| f.fresh && f.name == "fefw_fatal.txt")
             .then(|| std::fs::read_to_string(dir.join("fefw_fatal.txt")).unwrap_or_default());
-        let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.is_empty() || t.starts_with("fefw cannot start on this processor"));
+        let cpu_fatal = is_cpu_fatal(code, fatal_text.as_deref());
         let mut other_fatal = fatal_text.filter(|_| !cpu_fatal).map(|t| fatal_message(&t)).filter(|m| !m.is_empty());
         // a crash report that starts with the cause the game found beforehand (an incomplete dump, #64)
         if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "fefw_crash.txt") {
@@ -356,18 +356,7 @@ pub fn start(
         {
             other_fatal = Some(crate::memory::OUT_OF_MEMORY.to_string());
         }
-        let message = match (&wait_err, code) {
-            (Some(e), _) => format!("Lost track of fefw.exe: {e}"),
-            (None, Some(0)) => "fefw.exe exited normally.".to_string(),
-            (None, Some(_)) if other_fatal.is_some() => other_fatal.clone().unwrap_or_default(),
-            (None, Some(4)) if cpu_fatal => match crate::cpu::build_variant() {
-                // fefw.exe was built for another processor (the folder moved, the processor changed): Set up builds the one for this
-                Some(_) => "fefw.exe stopped before the game started: it was built for a processor with features this one lacks (fefw_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
-                None => "fefw.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). fefw_fatal.txt says which.".to_string(),
-            },
-            (None, Some(c)) => format!("fefw.exe exited with code {} (0x{:08X}).", c, c as u32),
-            (None, None) => "fefw.exe was ended by the system.".to_string(),
-        };
+        let message = exit_message(wait_err.as_deref(), code, other_fatal.as_deref(), cpu_fatal, crate::cpu::build_variant().is_some());
         // Snapshot the finished run's log and crash files before Play becomes available again, so an immediate restart
         // cannot truncate or rotate them before the background upload runs.
         let prepared_report = crate::report::prepare(&report_opts, &dir, code, &files, other_fatal.as_deref());
@@ -439,6 +428,34 @@ fn likely_cause(report: &str) -> Option<String> {
     (!cause.is_empty()).then(|| format!("The game stopped: {cause}"))
 }
 
+/// Pre-launch exit codes from fefw_main.cpp (distinct from runtime crash code 4 and memguard code 3).
+const EXIT_ABI_MISMATCH: i32 = 10;
+const EXIT_CPU_TOO_OLD: i32 = 11;
+
+fn is_cpu_fatal(code: Option<i32>, fatal_text: Option<&str>) -> bool {
+    code == Some(EXIT_CPU_TOO_OLD)
+        || (code == Some(4) && fatal_text.is_some_and(|t| t.is_empty() || t.starts_with("fefw cannot start on this processor")))
+}
+
+fn exit_message(wait_err: Option<&str>, code: Option<i32>, other_fatal: Option<&str>, cpu_fatal: bool, has_build_variant: bool) -> String {
+    match (wait_err, code) {
+        (Some(e), _) => format!("Lost track of fefw.exe: {e}"),
+        (None, Some(0)) => "fefw.exe exited normally.".to_string(),
+        (None, Some(_)) if other_fatal.is_some() => other_fatal.unwrap_or_default().to_string(),
+        (None, Some(EXIT_ABI_MISMATCH)) => "fefw.exe and fefw_rt.dll are from different releases. Run Set up again.".to_string(),
+        (None, Some(4 | EXIT_CPU_TOO_OLD)) if cpu_fatal => {
+            if has_build_variant {
+                // fefw.exe was built for another processor (the folder moved, the processor changed): Set up builds the one for this
+                "fefw.exe stopped before the game started: it was built for a processor with features this one lacks (fefw_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string()
+            } else {
+                "fefw.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). fefw_fatal.txt says which.".to_string()
+            }
+        }
+        (None, Some(c)) => format!("fefw.exe exited with code {} (0x{:08X}).", c, c as u32),
+        (None, None) => "fefw.exe was ended by the system.".to_string(),
+    }
+}
+
 /// The explanation in fefw_fatal.txt: the text after its first line (a heading), on one line.
 fn fatal_message(text: &str) -> String {
     let body = text.split_once('\n').map_or(text, |(_, rest)| rest);
@@ -465,6 +482,22 @@ mod tests {
             Some("The game stopped: the files are incomplete.")
         );
         assert_eq!(likely_cause("HOST EXCEPTION 0xC0000005\n"), None);
+    }
+
+    #[test]
+    fn exit_codes_tell_crashes_apart_from_prelaunch_errors() {
+        let cpu_txt = Some("fefw cannot start on this processor.\n\nMissing AVX.");
+        // Code 4 without fefw_fatal.txt is a regular crash, never a CPU error (#269).
+        assert!(!is_cpu_fatal(Some(4), None));
+        assert_eq!(exit_message(None, Some(4), None, false, true), "fefw.exe exited with code 4 (0x00000004).");
+        // Legacy builds (<= 0.5.1) still report CPU errors with code 4 + fefw_fatal.txt.
+        assert!(is_cpu_fatal(Some(4), cpu_txt));
+        assert!(exit_message(None, Some(4), None, true, true).contains("features this one lacks"));
+        // New builds use dedicated code 11 for CPU errors (even if fefw_fatal.txt could not be written).
+        assert!(is_cpu_fatal(Some(EXIT_CPU_TOO_OLD), None));
+        assert!(exit_message(None, Some(EXIT_CPU_TOO_OLD), None, true, false).contains("CMPXCHG16B"));
+        // Dedicated code 10 for release mismatch.
+        assert!(exit_message(None, Some(EXIT_ABI_MISMATCH), None, false, true).contains("different releases"));
     }
 
     #[test]
