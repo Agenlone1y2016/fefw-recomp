@@ -316,18 +316,22 @@ void refresh_shm_locked(State& s) {
     const int64_t prev_lead_ns = s.shm_lead_ns;
     const uint64_t prev_paused_ns = s.shm_paused_ns;
     const int64_t moved = host_lead_ns(s) - prev_lead_ns;
-    if (moved > -kShmMaxDriftNs && moved < kShmMaxDriftNs) return;
+    const int64_t pause_delta = static_cast<int64_t>(kernel::paused_ns() - prev_paused_ns);
+    const int64_t host_moved = moved - pause_delta;
+    const bool need_rewrite = moved <= -kShmMaxDriftNs || moved >= kShmMaxDriftNs;
+    const bool host_jumped = host_moved <= -kShmMaxDriftNs || host_moved >= kShmMaxDriftNs;
+    if (!need_rewrite && !host_jumped) return;
     if (kernel::is_paused()) return;
     with_shm(s, [&](uint8_t* b) {
         if (!mem::is_mapped(reinterpret_cast<uint64_t>(b), kShmSize)) return;   // the memory map was torn down (tests)
         write_clock_contexts(s, b);
         // Runtime pause freezes the steady clock while wall time keeps moving; subtract pause time before logging host-clock drift.
         const int64_t actual_moved = s.shm_lead_ns - prev_lead_ns;
-        const int64_t pause_delta = static_cast<int64_t>(s.shm_paused_ns - prev_paused_ns);
-        const int64_t host_moved = actual_moved - pause_delta;
-        if (host_moved <= -kShmMaxDriftNs || host_moved >= kShmMaxDriftNs) {
+        const int64_t actual_pause_delta = static_cast<int64_t>(s.shm_paused_ns - prev_paused_ns);
+        const int64_t actual_host_moved = actual_moved - actual_pause_delta;
+        if (actual_host_moved <= -kShmMaxDriftNs || actual_host_moved >= kShmMaxDriftNs) {
             NXLOG_I("time", "the host clock moved %+.3f s against the steady clock: shared memory clock contexts rewritten",
-                    static_cast<double>(host_moved) * 1e-9);
+                    static_cast<double>(actual_host_moved) * 1e-9);
         }
     });
 }

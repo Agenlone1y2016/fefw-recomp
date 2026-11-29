@@ -802,7 +802,20 @@ NXTEST(svc_time_shared_memory_quiet_during_runtime_pause) {
     // Real host-clock movement (not pause time) still rewrites shm and logs.
     nxrt::services::time_set_host_skew_for_test(3600ll * 1000000000ll);
     nxrt::services::timeapi::refresh_shm();
-    CHECK(cap.count() >= 1);
+    CHECK_EQ(cap.count(), 1);
+
+    // Backward host-clock step that cancels a pause: net lead change stays < 500 ms, yet the real host-clock step still logs once.
+    const uint64_t paused_before_cancel = kernel::paused_ns();
+    kernel::set_paused(true, GetCurrentThreadId());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    // Apply the cancelling backward skew before unpausing so refresh_main() cannot resync the pause first.
+    const int64_t cancel_pause_ns = static_cast<int64_t>(kernel::paused_ns() - paused_before_cancel);
+    nxrt::services::time_set_host_skew_for_test(3600ll * 1000000000ll - cancel_pause_ns);
+    kernel::set_paused(false);
+    nxrt::services::timeapi::refresh_shm();
+    CHECK_EQ(cap.count(), 2);
+    nxrt::services::timeapi::refresh_shm();
+    CHECK_EQ(cap.count(), 2);
 
     nxrt::services::reset_all();
 }
