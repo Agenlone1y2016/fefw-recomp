@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Unit tests for Mods tab helpers: node --test tests/*.test.ts
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  applyFolderRename,
+  conflictCount,
+  formatBytes,
+  modBadges,
+  stripFolderPrefixes,
+  topLevelMoveOrder,
+  topLevelPosition,
+  type ModEntry,
+} from "../src/mods.ts";
+
+function makeMod(overrides: Partial<ModEntry> = {}): ModEntry {
+  return {
+    folder: "01-alpha",
+    name: "Alpha",
+    enabled: true,
+    top_level: true,
+    has_romfs: true,
+    has_dll: false,
+    has_patch: false,
+    has_sites: false,
+    file_count: 2,
+    size_bytes: 2048,
+    version: "1.0",
+    author: "Author",
+    description: null,
+    source: null,
+    thumb_data_url: null,
+    needs_rebuild: false,
+    sites_error: null,
+    overridden_by: [],
+    overrides: [],
+    ...overrides,
+  };
+}
+
+test("formatBytes formats B, KB, MB, and GB cleanly", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatBytes(12 * 1024), "12 KB");
+  assert.equal(formatBytes(2.5 * 1024 * 1024), "2.5 MB");
+  assert.equal(formatBytes(1.5 * 1024 * 1024 * 1024), "1.50 GB");
+});
+
+test("modBadges returns content type labels in canonical order", () => {
+  assert.deepEqual(modBadges({ has_romfs: true, has_dll: true, has_patch: true, has_sites: true }), [
+    "RomFS",
+    "DLL",
+    "Patch",
+    "Hook Sites",
+  ]);
+  assert.deepEqual(modBadges({ has_romfs: false, has_dll: false, has_patch: false, has_sites: false }), []);
+});
+
+test("conflictCount sums total_files across groups", () => {
+  assert.equal(
+    conflictCount([
+      { mod_folder: "a", mod_name: "A", files: ["f1"], total_files: 3 },
+      { mod_folder: "b", mod_name: "B", files: ["f2"], total_files: 5 },
+    ]),
+    8,
+  );
+  assert.equal(conflictCount([]), 0);
+});
+
+test("topLevelMoveOrder swaps adjacent top-level mods and ignores nested ones", () => {
+  const mods = [
+    makeMod({ folder: "01-alpha", top_level: true }),
+    makeMod({ folder: "pack/nested", top_level: false }),
+    makeMod({ folder: "_02-beta", top_level: true }),
+    makeMod({ folder: "03-gamma", top_level: true }),
+  ];
+
+  assert.equal(topLevelMoveOrder(mods, "01-alpha", -1), null);
+  assert.equal(topLevelMoveOrder(mods, "03-gamma", 1), null);
+  assert.equal(topLevelMoveOrder(mods, "pack/nested", 1), null);
+  assert.deepEqual(topLevelMoveOrder(mods, "01-alpha", 1), ["_02-beta", "01-alpha", "03-gamma"]);
+  assert.deepEqual(topLevelMoveOrder(mods, "03-gamma", -1), ["01-alpha", "03-gamma", "_02-beta"]);
+
+  assert.deepEqual(topLevelPosition(mods, "_02-beta"), { index: 1, total: 3 });
+  assert.equal(topLevelPosition(mods, "pack/nested"), null);
+});
+
+test("applyFolderRename tracks exact old-to-new folder mappings including swaps and nested mods", () => {
+  assert.equal(stripFolderPrefixes("_02-camera"), "camera");
+  assert.equal(stripFolderPrefixes("-01_hud"), "hud");
+
+  // Swapping two mods with the same bare stem ("01-alpha" <-> "02-alpha")
+  assert.equal(applyFolderRename("01-alpha", { "01-alpha": "02-alpha", "02-alpha": "01-alpha" }), "02-alpha");
+  // Toggling a nested mod ("pack/alpha" -> "pack/_alpha")
+  assert.equal(applyFolderRename("pack/alpha", { "pack/alpha": "pack/_alpha" }), "pack/_alpha");
+  // Unchanged or missing map keeps original folder
+  assert.equal(applyFolderRename("01-alpha", {}), "01-alpha");
+  assert.equal(applyFolderRename("01-alpha", null), "01-alpha");
+});

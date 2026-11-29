@@ -47,10 +47,30 @@ CHECK = {"state": "done", "newer": True, "latest": {"version": "1.1.0", "notes":
 
 SETTINGS = {"state": "done", "settings": [{"id": "upscaler", "current": "TAAU"}], "consent": {"fsr": "AMD's terms"}}
 
+MODS = {
+    "state": "done",
+    "mods_dir": "/game/mods",
+    "dll_mods": False,
+    "rebuild_needed": False,
+    "exe_exists": True,
+    "mods": [
+        {"folder": "01-alpha", "name": "Alpha", "enabled": True, "top_level": True,
+         "has_romfs": True, "has_dll": False, "has_patch": False, "has_sites": False,
+         "file_count": 3, "size_bytes": 1024, "version": "1.0", "author": "Modder",
+         "description": None, "source": None, "thumb_data_url": None, "needs_rebuild": False,
+         "sites_error": None, "overridden_by": [], "overrides": []},
+    ],
+}
+
 
 def plan(**commands):
     steps = {"--status": [["end", STATUS]], "--check-update": [["end", CHECK]], "--settings": [["end", SETTINGS]],
-             "--set": [["end", {"state": "done", "message": "Saved."}]]}
+             "--set": [["end", {"state": "done", "message": "Saved."}]],
+             "--mods-list": [["end", MODS]],
+             "--mods-toggle": [["end", MODS]],
+             "--mods-reorder": [["end", MODS]],
+             "--mods-delete": [["end", MODS]],
+             "--mods-set-dll": [["end", MODS]]}
     steps.update({"--" + k.replace("_", "-"): v for k, v in commands.items()})
     return steps
 
@@ -543,9 +563,10 @@ class Reread(Case):
         self.write_plan()
         self.controller.set_install(str(self.install))
         await self.controller.reread()
-        self.assertEqual(self.arguments(), ["--status", "--settings"])
+        self.assertEqual(self.arguments(), ["--status", "--settings", "--mods-list"])
         self.assertIsNotNone(self.controller.status)
         self.assertIsNotNone(self.controller.settings)
+        self.assertIsNotNone(self.controller.mods)
         self.assertIsNone(self.controller.update)
 
     async def test_a_failed_read_keeps_what_was_read_and_shows_no_error(self):
@@ -707,6 +728,60 @@ class Awake(Case):
             with self.assertRaises(fl.LauncherError):
                 self.controller.hold_sleep(*bad)
         self.assertIsNone(self.controller.held_sleep)
+
+
+class Mods(Case):
+    async def test_mods_are_read_with_refresh_and_missing_command_is_not_an_error(self):
+        await self.ready()
+        self.assertEqual(self.controller.state()["mods"]["mods"][0]["folder"], "01-alpha")
+
+        await self.ready(mods_list=[["die", "unknown option"]])
+        self.assertIsNone(self.controller.state()["mods"])
+        self.assertIsNone(self.controller.error)
+
+    async def test_mod_mutations_pass_arguments_and_update_snapshot(self):
+        toggled = dict(MODS, rebuild_needed=True, renames={"01-alpha": "_01-alpha"},
+                       mods=[dict(MODS["mods"][0], folder="_01-alpha", enabled=False)])
+        reordered = dict(MODS, renames={"02-beta": "01-beta", "01-alpha": "02-alpha"})
+        dll_on = dict(MODS, dll_mods=True)
+        await self.ready(mods_toggle=[["end", toggled]], mods_reorder=[["end", reordered]], mods_set_dll=[["end", dll_on]])
+
+        # watch() omits full mods payload (including base64 thumbnails) while reporting mods_rev
+        watched = self.controller.watch()
+        self.assertNotIn("mods", watched)
+        self.assertEqual(watched["mods_rev"], self.controller.state()["mods_rev"])
+
+        renames = await self.controller.toggle_mod("01-alpha", False)
+        self.assertEqual(renames, {"01-alpha": "_01-alpha"})
+        self.assertFalse(self.controller.mods["mods"][0]["enabled"])
+        self.assertTrue(self.controller.mods["rebuild_needed"])
+        self.assertGreater(self.controller.watch()["mods_rev"], watched["mods_rev"])
+
+        reorder_renames = await self.controller.reorder_mods(["02-beta", "01-alpha"])
+        self.assertEqual(reorder_renames, {"02-beta": "01-beta", "01-alpha": "02-alpha"})
+        await self.controller.delete_mod("_01-alpha")
+        await self.controller.set_dll_mods(True)
+        self.assertTrue(self.controller.mods["dll_mods"])
+
+        # list_mods() refreshes both status and mods so Play stays in sync with Refresh
+        before_runs = len(self.runs())
+        await self.controller.list_mods()
+        refresh_args = [r["argument"] for r in self.runs()[before_runs:]]
+        self.assertEqual(refresh_args, ["--status", "--mods-list"])
+
+        mod_runs = [(r["argument"], r["extra"]) for r in self.runs() if r["argument"].startswith("--mods-") and r["argument"] != "--mods-list"]
+        self.assertEqual(mod_runs, [
+            ("--mods-toggle", ["01-alpha", "off"]),
+            ("--mods-reorder", ['["02-beta", "01-alpha"]']),
+            ("--mods-delete", ["_01-alpha"]),
+            ("--mods-set-dll", ["on"]),
+        ])
+
+    async def test_mod_mutation_error_raises_and_rereads(self):
+        await self.ready(mods_delete=[["end", {"state": "error", "message": "Not found."}]])
+        with self.assertRaisesRegex(fl.LauncherError, "Not found"):
+            await self.controller.delete_mod("missing")
+        self.assertEqual(self.controller.mods["mods"][0]["folder"], "01-alpha")
 
 
 class Display(unittest.TestCase):
