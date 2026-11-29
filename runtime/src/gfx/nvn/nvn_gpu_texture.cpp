@@ -2152,7 +2152,32 @@ std::vector<CompactItem> g_compact_queue;
 size_t g_compact_pos = 0;
 uint32_t g_compact_target_gen = 0;
 uint32_t g_compact_blocks_planned = 0;
-uint64_t g_compact_reclaim_planned = 0;
+uint64_t g_compact_start_active_bytes = 0;
+uint32_t g_compact_item_fails = 0;
+uint32_t g_compact_wave_fails = 0;
+uint64_t g_compact_wave_n = 0;
+uint64_t g_compact_wave_bytes = 0;
+uint64_t g_compact_wave_us = 0;
+uint32_t g_compact_wave_frames = 0;
+uint32_t g_compact_wave_worst_us = 0;
+std::unordered_set<uint64_t> g_compact_touched_blocks;
+std::unordered_set<uint64_t> g_compact_blocked;
+
+void reset_compact_wave() {
+    g_compact_queue.clear();
+    g_compact_pos = 0;
+    g_compact_blocks_planned = 0;
+    g_compact_start_active_bytes = 0;
+    g_compact_item_fails = 0;
+    g_compact_wave_fails = 0;
+    g_compact_wave_n = 0;
+    g_compact_wave_bytes = 0;
+    g_compact_wave_us = 0;
+    g_compact_wave_frames = 0;
+    g_compact_wave_worst_us = 0;
+    g_compact_touched_blocks.clear();
+    g_compact_blocked.clear();
+}
 
 bool residency_compact_on() {
     static const bool on = nxrt::config_get_bool("gfx", "residency_compact", true);
@@ -2342,8 +2367,7 @@ void schedule_residency_compact(int os_pct, int residency_percent, bool pressure
     device().reap_demotable_pools();
     if (!residency_compact_on()) return;
     if (g_compact_pos < g_compact_queue.size()) return;   // finish the wave already queued before scanning again
-    g_compact_queue.clear();
-    g_compact_pos = 0;
+    reset_compact_wave();
     const int compact_os_trigger = std::max(residency_percent - 10, 70);
     if (!pressure_active && os_pct < compact_os_trigger) return;
 
@@ -2394,7 +2418,7 @@ void schedule_residency_compact(int os_pct, int residency_percent, bool pressure
     g_compact_pos = 0;
     g_compact_target_gen = ds.current_gen;
     g_compact_blocks_planned = plan.blocks_planned;
-    g_compact_reclaim_planned = plan.reclaim_block_bytes;
+    g_compact_start_active_bytes = ds.active_block_bytes;
 }
 }  // namespace
 
@@ -2648,20 +2672,22 @@ void tex_residency_restore(Frame& f) {
 
 void tex_residency_compact(Frame& f) {
     if (g_compact_pos >= g_compact_queue.size()) {
-        if (!g_compact_queue.empty()) {
-            g_compact_queue.clear();
-            g_compact_pos = 0;
-        }
+        if (!g_compact_queue.empty()) reset_compact_wave();
         return;
     }
     const uint32_t now = resid_ms();
     static uint32_t hold_until = 0;
     if (static_cast<int32_t>(now - hold_until) < 0) return;
 
-    static uint64_t wave_n = 0, wave_bytes = 0, wave_us = 0;
-    static uint32_t wave_frames = 0, wave_worst_us = 0;
     constexpr int kMaxPerPresent = 12;
     constexpr uint64_t kMaxBytesPerPresent = 16ull << 20;
+    constexpr uint32_t kMaxItemFails = 2;   // retry once after backoff, then skip the block so one failure cannot stall compaction
+
+    auto skip_block = [](uint64_t block_id) {
+        g_compact_blocked.insert(block_id);
+        while (g_compact_pos < g_compact_queue.size() && g_compact_queue[g_compact_pos].block_id == block_id) ++g_compact_pos;
+        g_compact_item_fails = 0;
+    };
 
     const auto t0 = std::chrono::steady_clock::now();
     int done = 0;
@@ -2670,40 +2696,79 @@ void tex_residency_compact(Frame& f) {
         CompactItem& item = g_compact_queue[g_compact_pos];
         Texture* t = item.t.get();
         TexGpu* g = t ? t->gpu : nullptr;
-        if (!g || g != item.g || !relocatable(t, g) || g->img.pool_gen >= g_compact_target_gen) {
+        if (!g || g != item.g || g->img.pool_gen >= g_compact_target_gen) {
+            // Destroyed, demoted, or already relocated out of the draining block: does not pin item.block_id.
             ++g_compact_pos;
+            g_compact_item_fails = 0;
+            continue;
+        }
+        if (!relocatable(t, g)) {
+            // Still alive in this draining block (e.g. cpu_dirty or pending GPU ASTC transcode): block cannot empty this wave.
+            if (g->img.image && device().image_block_info(g->img).block_id == item.block_id) {
+                skip_block(item.block_id);
+            } else {
+                ++g_compact_pos;
+                g_compact_item_fails = 0;
+            }
             continue;
         }
         if (done > 0 && (done >= kMaxPerPresent || bytes + item.alloc_bytes > kMaxBytesPerPresent)) break;
         if (!tex_relocate(t, g, g_compact_target_gen, f)) {
+            ++g_compact_item_fails;
+            ++g_compact_wave_fails;
             hold_until = now + 1000;
+            if (g_compact_item_fails >= kMaxItemFails) skip_block(item.block_id);
             break;
         }
         ++done;
         bytes += item.alloc_bytes;
+        g_compact_touched_blocks.insert(item.block_id);
+        g_compact_item_fails = 0;
         ++g_compact_pos;
     }
     if (done > 0) {
         const uint32_t us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-        wave_n += static_cast<uint64_t>(done);
-        wave_bytes += bytes;
-        wave_us += us;
-        wave_worst_us = std::max(wave_worst_us, us);
-        ++wave_frames;
+        g_compact_wave_n += static_cast<uint64_t>(done);
+        g_compact_wave_bytes += bytes;
+        g_compact_wave_us += us;
+        g_compact_wave_worst_us = std::max(g_compact_wave_worst_us, us);
+        ++g_compact_wave_frames;
     }
     if (g_compact_pos >= g_compact_queue.size()) {
-        g_compact_queue.clear();
-        g_compact_pos = 0;
-        if (wave_n > 0) {
+        if (g_compact_wave_n > 0) {
+            uint32_t blocks_evacuated = 0;
+            uint64_t evacuated_bytes = 0;
+            std::unordered_set<uint64_t> seen_blocks;
+            for (const CompactItem& it : g_compact_queue) {
+                if (!seen_blocks.insert(it.block_id).second) continue;
+                if (g_compact_touched_blocks.count(it.block_id) && !g_compact_blocked.count(it.block_id)) {
+                    ++blocks_evacuated;
+                    evacuated_bytes += it.block_bytes;
+                }
+            }
+            const gfx::DemotablePoolStats ds_end = device().demotable_pool_stats();
+            const uint64_t active_added =
+                ds_end.active_block_bytes > g_compact_start_active_bytes ? ds_end.active_block_bytes - g_compact_start_active_bytes : 0;
             constexpr double kMiB = 1024.0 * 1024.0;
-            const uint64_t net_freed = g_compact_reclaim_planned > wave_bytes ? g_compact_reclaim_planned - wave_bytes : 0;
-            NXLOG_I(kTag, "residency: compacted %llu textures (%.0f MB copied from %u sparse blocks, %.0f MB vacated, ~%.0f MB net freed) in %u presents, %.2f ms/present avg, worst %.1f ms",
-                    static_cast<unsigned long long>(wave_n), static_cast<double>(wave_bytes) / kMiB, g_compact_blocks_planned,
-                    static_cast<double>(g_compact_reclaim_planned) / kMiB, static_cast<double>(net_freed) / kMiB, wave_frames,
-                    static_cast<double>(wave_us) / 1000.0 / static_cast<double>(std::max(1u, wave_frames)), wave_worst_us / 1000.0);
-            wave_n = wave_bytes = wave_us = 0;
-            wave_frames = wave_worst_us = 0;
+            if (g_compact_blocked.empty() && g_compact_wave_fails == 0) {
+                NXLOG_I(kTag,
+                        "residency: compacted %llu textures (%.0f MB copied; %u of %u planned sparse blocks evacuated, %.0f MB vacated, %.0f MB added to active pool) in %u presents, %.2f ms/present avg, worst %.1f ms",
+                        static_cast<unsigned long long>(g_compact_wave_n), static_cast<double>(g_compact_wave_bytes) / kMiB,
+                        blocks_evacuated, g_compact_blocks_planned, static_cast<double>(evacuated_bytes) / kMiB,
+                        static_cast<double>(active_added) / kMiB, g_compact_wave_frames,
+                        static_cast<double>(g_compact_wave_us) / 1000.0 / static_cast<double>(std::max(1u, g_compact_wave_frames)),
+                        g_compact_wave_worst_us / 1000.0);
+            } else {
+                NXLOG_I(kTag,
+                        "residency: compacted %llu textures (%.0f MB copied; %u of %u planned sparse blocks evacuated, %.0f MB vacated, %.0f MB added to active pool, %zu blocks skipped, %u alloc failures) in %u presents, %.2f ms/present avg, worst %.1f ms",
+                        static_cast<unsigned long long>(g_compact_wave_n), static_cast<double>(g_compact_wave_bytes) / kMiB,
+                        blocks_evacuated, g_compact_blocks_planned, static_cast<double>(evacuated_bytes) / kMiB,
+                        static_cast<double>(active_added) / kMiB, g_compact_blocked.size(), g_compact_wave_fails, g_compact_wave_frames,
+                        static_cast<double>(g_compact_wave_us) / 1000.0 / static_cast<double>(std::max(1u, g_compact_wave_frames)),
+                        g_compact_wave_worst_us / 1000.0);
+            }
         }
+        reset_compact_wave();
     }
 }
 
@@ -3922,8 +3987,7 @@ TexStats tex_stats() {
 // Frees every cached object this module made (samplers, dummy views and images). Render thread, device idle, no texture alive:
 // called by the tests before shutdown_for_test (the back end's teardown does not call it yet).
 void tex_shutdown() {
-    g_compact_queue.clear();
-    g_compact_pos = 0;
+    reset_compact_wave();
     g_compact_target_gen = 0;
     texup::shutdown();                // the cache upgrade threads stop (their work is dropped, never half written)
     texprep::release_staging();       // upload buffers of finished background results belong to the device that is going away
