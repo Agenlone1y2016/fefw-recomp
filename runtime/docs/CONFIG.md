@@ -602,7 +602,7 @@ All off by default; with them off the game starts and plays as it always did. Th
 
 `[tweaks] pause_in_menu`, default `0`. `1` freezes the game, cutscenes, pre-rendered movies, guest clock and host audio while the F1 menu is open, keeping the F1 menu responsive. Applies at once (F1 menu, Game tab).
 
-`[tweaks] pause_unfocused`, default `1`. `1` freezes the game, cutscenes, pre-rendered movies, guest clock and host audio while the window is not in focus (Alt+Tab, minimise) or while the external pause signal file exists (used by the Decky plugin in Steam Game Mode when the Steam menu, Quick Access Menu, or sleep is active). Applies at once (F1 menu, Game tab). `NXRT_PAUSE_FILE` (environment, default `Z:\tmp\fefw-recomp-pause`) overrides the external pause flag path.
+`[tweaks] pause_unfocused`, default `1`. `1` freezes the game, cutscenes, pre-rendered movies, guest clock and host audio while the window is not in focus (Alt+Tab, minimise) or while the external pause signal file exists (used by the Decky plugin in Steam Game Mode when the Steam menu, Quick Access Menu, or sleep is active). Applies at once (F1 menu, Game tab). `NXRT_PAUSE_FILE` (environment) overrides the external pause flag path; when unset, external pause polling defaults to `Z:\tmp\fefw-recomp-pause` under Wine/Proton and is disabled on native Windows.
 
 ### Glow colour (`controls.ini`, `[tweaks]`)
 

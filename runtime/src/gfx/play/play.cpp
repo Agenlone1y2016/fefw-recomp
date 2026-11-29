@@ -950,12 +950,16 @@ int update_hook(::Ctx*, uint64_t, void*) {
     st.overlay_was_visible = overlay_visible;
 
     // External pause signal (e.g. Decky plugin watching Steam Game Mode focus / QAM / Steam menu / sleep).
+    // Default path Z:\tmp\fefw-recomp-pause is only probed under Wine/Proton (where Z:\ is Linux /); on native Windows,
+    // Z: may be an offline/slow mapped network drive that blocks GetFileAttributesA for ~21 s per timeout.
     // Checked at most every 40 ms so normal gameplay pays near-zero cost.
     static const std::string ext_pause_path = [] {
-        const char* env = std::getenv("NXRT_PAUSE_FILE");
-        return (env && *env) ? std::string(env) : std::string("Z:\\tmp\\fefw-recomp-pause");
+        const HMODULE nt = GetModuleHandleA("ntdll.dll");
+        const bool wine = nt && GetProcAddress(nt, "wine_get_version");
+        return resolve_external_pause_path(std::getenv("NXRT_PAUSE_FILE"), wine);
     }();
     auto external_pause_active = [&]() {
+        if (ext_pause_path.empty()) return false;
         static uint64_t last_check_ms = 0;
         static bool cached = false;
         const uint64_t t_ms = SDL_GetTicks();
@@ -967,13 +971,14 @@ int update_hook(::Ctx*, uint64_t, void*) {
     };
     auto should_pause = [&]() {
         const bool ov = st.overlay && st.overlay->blocks_game();
+        if (ov && st.settings.fastboot.pause_in_menu) return true;
         const bool unfoc = st.window && !platform::focused();
-        const bool ext = st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
-        return (ov && st.settings.fastboot.pause_in_menu) || (unfoc && st.settings.fastboot.pause_unfocused) || ext;
+        if (unfoc && st.settings.fastboot.pause_unfocused) return true;
+        return st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
     };
     if (should_pause()) {
         const bool unfoc_start = st.window && !platform::focused();
-        const bool ext_start = st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
+        const bool ext_start = !overlay_visible && !unfoc_start && st.window && st.settings.fastboot.pause_unfocused && external_pause_active();
         NXLOG_I(kTag, "pause: entering runtime pause (%s)",
                 overlay_visible ? "F1 menu open" : (ext_start ? "Steam menu / external" : (unfoc_start ? "window unfocused" : "other")));
         st.engine->release_all(now);
@@ -1029,6 +1034,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
         st.overlay_was_visible = st.overlay && st.overlay->blocks_game();
         audio::set_paused(false);
         kernel::set_paused(false);
+        services::timeapi::refresh_shm();
         st.limiter.reset_schedule();
         NXLOG_I(kTag, "pause: resumed");
     }

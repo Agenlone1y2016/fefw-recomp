@@ -59,3 +59,12 @@ NXTEST(bad_values_and_other_keys) {
     f.menu_speed = 3;
     CHECK_EQ(fastboot_menu_rate(f), 1.0);   // the speed counts only with fast_menus on
 }
+
+NXTEST(external_pause_path_resolution) {
+    CHECK(resolve_external_pause_path(nullptr, false).empty());
+    CHECK(resolve_external_pause_path("", false).empty());
+    CHECK_EQ(resolve_external_pause_path(nullptr, true), std::string("Z:\\tmp\\fefw-recomp-pause"));
+    CHECK_EQ(resolve_external_pause_path("", true), std::string("Z:\\tmp\\fefw-recomp-pause"));
+    CHECK_EQ(resolve_external_pause_path("C:\\temp\\custom-pause", false), std::string("C:\\temp\\custom-pause"));
+    CHECK_EQ(resolve_external_pause_path("Z:\\run\\custom-pause", true), std::string("Z:\\run\\custom-pause"));
+}

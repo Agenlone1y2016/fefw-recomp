@@ -105,4 +105,9 @@ namespace accapi {
 void user_uid(uint64_t* hi, uint64_t* lo);   // the one local user (profile())
 }
 
+// ---- time (time.cpp) --------------------------------------------------------------------------------------------------------------
+namespace timeapi {
+void refresh_shm();   // immediately catch up shared memory clock contexts after runtime pause ends
+}
+
 }  // namespace nxrt::services

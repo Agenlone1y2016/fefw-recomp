@@ -189,6 +189,7 @@ void sched_reset_for_tests();            // forget the slot and re-read the conf
 // ---- time & pause ------------------------------------------------------------------------------------------------------------
 uint64_t system_tick();                  // the console tick (tick_hz()), from QueryPerformanceCounter (frozen while paused)
 uint64_t unpaused_ms();                  // monotonic host milliseconds excluding runtime pause time (from QPC)
+uint64_t paused_ns();                    // cumulative host nanoseconds spent in runtime pause (from QPC)
 constexpr uint64_t kTickHzSwitch1 = 19200000;   // Switch 1 system tick (CNTFRQ_EL0)
 constexpr uint64_t kTickHzSwitch2 = 31250000;   // Switch 2 system tick (SDK 20.5 for Switch 2 uses 31.25 MHz)
 uint64_t tick_hz();                      // the registered game's platform tick frequency

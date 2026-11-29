@@ -52,6 +52,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/services_api.h"
 #include "nxrt/tt.h"
 #include "services_internal.h"
 #include "timezone.h"
@@ -126,6 +127,7 @@ struct State {
     std::vector<uint8_t> host_rule, utc_rule;
     int64_t location_updated = 0;                         // steady seconds when the device location was last set
     int64_t shm_lead_ns = 0;                              // host minus steady clock when the shared memory contexts were last written
+    uint64_t shm_paused_ns = 0;                           // kernel::paused_ns() when the shared memory contexts were last written
     std::unique_ptr<ServiceSharedMemory> shm;
     ServiceEvent clock_event, tz_event;                   // never signaled
     std::thread refresher;                                // runs refresh_main from the first hand-out of the shared memory
@@ -269,7 +271,9 @@ void lifo_write(uint8_t* base, uint32_t off, uint32_t pad, const void* obj, uint
 // guest's date back although the host clock moved forward.
 void write_clock_contexts(State& s, uint8_t* b) {
     const int64_t steady_ns = steady_total_ns(s);
+    const uint64_t paused_ns = kernel::paused_ns();
     s.shm_lead_ns = host_unix_ns() - steady_ns;
+    s.shm_paused_ns = paused_ns;
     Now n{};
     n.steady = steady_ns / 1000000000;
     n.host = n.steady + s.shm_lead_ns / 1000000000;   // sys_ctx() then gives offset = lead in whole seconds + delta
@@ -307,22 +311,35 @@ void write_shm(State& s) {
 }
 
 // Rewrites the clock contexts when the host clock has moved against the steady clock since they were written. Caller holds mu().
-void refresh_shm(State& s) {
-    if (tt::deterministic()) return;   // both are the virtual clock there, and reading it would move it
-    const int64_t moved = host_lead_ns(s) - s.shm_lead_ns;
-    if (moved > -kShmMaxDriftNs && moved < kShmMaxDriftNs) return;
+void refresh_shm_locked(State& s) {
+    if (tt::deterministic() || kernel::is_paused()) return;   // virtual clock in tt; steady clock is intentionally frozen while paused
+    const int64_t prev_lead_ns = s.shm_lead_ns;
+    const uint64_t prev_paused_ns = s.shm_paused_ns;
+    const int64_t moved = host_lead_ns(s) - prev_lead_ns;
+    const int64_t pause_delta = static_cast<int64_t>(kernel::paused_ns() - prev_paused_ns);
+    const int64_t host_moved = moved - pause_delta;
+    const bool need_rewrite = moved <= -kShmMaxDriftNs || moved >= kShmMaxDriftNs;
+    const bool host_jumped = host_moved <= -kShmMaxDriftNs || host_moved >= kShmMaxDriftNs;
+    if (!need_rewrite && !host_jumped) return;
+    if (kernel::is_paused()) return;
     with_shm(s, [&](uint8_t* b) {
         if (!mem::is_mapped(reinterpret_cast<uint64_t>(b), kShmSize)) return;   // the memory map was torn down (tests)
         write_clock_contexts(s, b);
-        NXLOG_I("time", "the host clock moved %+.3f s against the steady clock: shared memory clock contexts rewritten",
-                static_cast<double>(moved) * 1e-9);
+        // Runtime pause freezes the steady clock while wall time keeps moving; subtract pause time before logging host-clock drift.
+        const int64_t actual_moved = s.shm_lead_ns - prev_lead_ns;
+        const int64_t actual_pause_delta = static_cast<int64_t>(s.shm_paused_ns - prev_paused_ns);
+        const int64_t actual_host_moved = actual_moved - actual_pause_delta;
+        if (actual_host_moved <= -kShmMaxDriftNs || actual_host_moved >= kShmMaxDriftNs) {
+            NXLOG_I("time", "the host clock moved %+.3f s against the steady clock: shared memory clock contexts rewritten",
+                    static_cast<double>(actual_host_moved) * 1e-9);
+        }
     });
 }
 
 void refresh_main() {
     State& s = raw_state();
     std::unique_lock<std::mutex> lk(mu());
-    while (!s.refresher_cv.wait_for(lk, kShmCheckPeriod, [&] { return s.refresher_stop; })) refresh_shm(s);
+    while (!s.refresher_cv.wait_for(lk, kShmCheckPeriod, [&] { return s.refresher_stop; })) refresh_shm_locked(s);
 }
 
 void stop_refresher() {
@@ -734,5 +751,13 @@ void time_reset() {
 }
 
 void time_set_host_skew_for_test(int64_t ns) { g_host_skew_ns.store(ns); }
+
+namespace timeapi {
+void refresh_shm() {
+    std::lock_guard<std::mutex> lk(mu());
+    State& s = raw_state();
+    if (s.created) refresh_shm_locked(s);
+}
+}  // namespace timeapi
 
 }  // namespace nxrt::services

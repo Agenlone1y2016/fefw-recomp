@@ -61,6 +61,27 @@ uint64_t guest_ns() {
     const uint64_t freq = qpc_freq();
     return (v / freq) * 1000000000ull + (v % freq) * 1000000000ull / freq;
 }
+
+uint64_t paused_qpc() {
+    for (;;) {
+        const uint64_t s1 = g_pause_seq.load(std::memory_order_acquire);
+        if (s1 & 1u) {
+            AcquireSRWLockShared(&g_pause_lock);
+            uint64_t off = g_paused_qpc_total.load(std::memory_order_relaxed);
+            if (g_paused.load(std::memory_order_relaxed)) {
+                const uint64_t now = raw_qpc();
+                const uint64_t start = g_pause_start_qpc.load(std::memory_order_relaxed);
+                if (now > start) off += now - start;
+            }
+            ReleaseSRWLockShared(&g_pause_lock);
+            return off;
+        }
+        const uint64_t off = g_paused_qpc_total.load(std::memory_order_relaxed);
+        if (g_pause_seq.load(std::memory_order_seq_cst) == s1) {
+            return off;
+        }
+    }
+}
 }  // namespace
 
 void set_paused(bool paused, uint32_t owner_tid) {
@@ -116,6 +137,12 @@ uint64_t unpaused_ms() {
     const uint64_t v = guest_qpc();
     const uint64_t freq = qpc_freq();
     return (v / freq) * 1000ull + (v % freq) * 1000ull / freq;
+}
+
+uint64_t paused_ns() {
+    const uint64_t v = paused_qpc();
+    const uint64_t freq = qpc_freq();
+    return (v / freq) * 1000000000ull + (v % freq) * 1000000000ull / freq;
 }
 
 // SleepThread takes nanoseconds and the console timer is good to a few microseconds. Sleep() counts whole milliseconds on a
