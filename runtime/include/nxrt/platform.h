@@ -18,6 +18,7 @@ bool initialised();
 struct WindowDesc {
     const char* title = "nxrt";
     int width = 1280, height = 720;     // client size in screen coordinates at creation
+    int monitor = 0;                    // 0 = OS default, 1.. = centre on that display (falls back to default if not connected)
     bool resizable = true;
     bool hidden = false;                // also forced by [gfx] hidden / NXRT_GFX_HIDDEN
 };
@@ -50,6 +51,7 @@ float display_refresh_hz();                   // refresh rate of the display the
 int display_count();
 bool display_name(int number, char* out, int cap);
 int window_display();                         // the number of the display the window is on, 0 if unknown
+uint32_t window_display_id();                 // stable OS/SDL id of the display the window is on, 0 if unknown
 // Moves the window to the centre of that display, keeping its mode (a fullscreen window leaves fullscreen, moves and goes back).
 bool move_to_display(int number);
 

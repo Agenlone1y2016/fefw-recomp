@@ -23,6 +23,7 @@ enum class EventType : uint8_t {
     WindowFocusGained, WindowFocusLost,
     WindowMinimized, WindowRestored,
     WindowFullscreenChanged,      // window: size in pixels; flags bit0 = now fullscreen
+    WindowDisplayChanged,         // the window moved to another display
 };
 
 enum EventFlags : uint8_t { kFlagRepeat = 1, kFlagRelative = 1, kFlagFullscreen = 1 };

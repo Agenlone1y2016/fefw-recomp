@@ -401,6 +401,7 @@ int fefw_run(int argc, char** argv) {
                 wd.title = nxrt::game::info().title;
                 wd.width = disp.width;
                 wd.height = disp.height;
+                wd.monitor = disp.monitor;
                 if (!nxrt::platform::create_window(wd)) die("cannot create the game window (Vulkan 1.3 driver needed; the reason is in the log)");
             }
             nxrt::gfx::DeviceDesc dd;

@@ -352,9 +352,24 @@ void translate(const SDL_Event& ev) {
             break;
         }
 
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            input::queue_push(make_event(input::EventType::WindowDisplayChanged, ts));
+            break;
+
         default:
             break;
     }
+}
+
+// The display ids in the system's order; empty when SDL has none. The caller frees nothing.
+std::vector<SDL_DisplayID> display_ids() {
+    std::vector<SDL_DisplayID> out;
+    int n = 0;
+    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
+        out.assign(ids, ids + (n > 0 ? n : 0));
+        SDL_free(ids);
+    }
+    return out;
 }
 
 void rescan_missed_pads() {
@@ -435,19 +450,39 @@ bool create_window(const WindowDesc& desc) {
     if (!g_inited && !init()) return false;
     if (g_window) destroy_window();  // one window at a time
 
-    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (desc.resizable) flags |= SDL_WINDOW_RESIZABLE;
-    if (desc.hidden || config_get_bool("gfx", "hidden", false)) flags |= SDL_WINDOW_HIDDEN;
-
-    g_window = SDL_CreateWindow(desc.title ? desc.title : "nxrt", desc.width, desc.height, flags);
+    const bool hidden = desc.hidden || config_get_bool("gfx", "hidden", false);
+    SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) {
+        NXLOG_E(kTag, "SDL_CreateProperties failed: %s", SDL_GetError());
+        return false;
+    }
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, desc.title ? desc.title : "nxrt");
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, desc.width);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, desc.height);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, desc.resizable);
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, hidden);
+    if (desc.monitor > 0) {
+        const std::vector<SDL_DisplayID> ids = display_ids();
+        if (desc.monitor <= static_cast<int>(ids.size())) {
+            const SDL_DisplayID id = ids[static_cast<size_t>(desc.monitor - 1)];
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, static_cast<Sint64>(SDL_WINDOWPOS_CENTERED_DISPLAY(id)));
+            SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, static_cast<Sint64>(SDL_WINDOWPOS_CENTERED_DISPLAY(id)));
+        } else {
+            NXLOG_W(kTag, "monitor %d is not connected (%zu available): using the default display", desc.monitor, ids.size());
+        }
+    }
+    g_window = SDL_CreateWindowWithProperties(props);
+    SDL_DestroyProperties(props);
     if (!g_window) {
-        NXLOG_E(kTag, "SDL_CreateWindow failed: %s", SDL_GetError());
+        NXLOG_E(kTag, "SDL_CreateWindowWithProperties failed: %s", SDL_GetError());
         return false;
     }
     int pw = 0, ph = 0;
     current_pixel_size(&pw, &ph);
-    NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f%s", desc.width, desc.height, pw, ph,
-            static_cast<double>(pixel_density()), (flags & SDL_WINDOW_HIDDEN) ? " (hidden)" : "");
+    NXLOG_I(kTag, "window %dx%d, pixels %dx%d, density %.2f, display %d%s", desc.width, desc.height, pw, ph,
+            static_cast<double>(pixel_density()), window_display(), hidden ? " (hidden)" : "");
     return true;
 }
 
@@ -551,24 +586,11 @@ float display_refresh_hz() {
 
 // ---- displays -----------------------------------------------------------------------------------------------------
 
-namespace {
-// The display ids in the system's order; empty when SDL has none. The caller frees nothing.
-std::vector<SDL_DisplayID> display_ids() {
-    std::vector<SDL_DisplayID> out;
-    int n = 0;
-    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-        out.assign(ids, ids + (n > 0 ? n : 0));
-        SDL_free(ids);
-    }
-    return out;
-}
-}  // namespace
-
 int display_count() { return static_cast<int>(display_ids().size()); }
 
 bool display_name(int number, char* out, int cap) {
     if (!out || cap <= 0) return false;
-    out[0] = ' ';
+    out[0] = '\0';
     const std::vector<SDL_DisplayID> ids = display_ids();
     if (number < 1 || number > static_cast<int>(ids.size())) return false;
     const SDL_DisplayID id = ids[static_cast<size_t>(number - 1)];
@@ -586,6 +608,10 @@ int window_display() {
     for (size_t i = 0; i < ids.size(); ++i)
         if (ids[i] == cur) return static_cast<int>(i) + 1;
     return 0;
+}
+
+uint32_t window_display_id() {
+    return g_window ? static_cast<uint32_t>(SDL_GetDisplayForWindow(g_window)) : 0u;
 }
 
 bool move_to_display(int number) {

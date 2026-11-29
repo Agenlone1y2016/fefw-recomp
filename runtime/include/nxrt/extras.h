@@ -182,6 +182,9 @@ inline bool hdr_scene_active() { return hdr_state().scene_hdr; }
 // Recomputes paper white, peak and the peak ratio from settings() and the display numbers kept in the state (after a live settings change).
 // The swapchain's output kind and scene_hdr never change here (they are decided when the renderer is created).
 void hdr_refresh_levels();
+// Updates the display's reported HDR state and luminance (after the window moves to another monitor), then refreshes auto levels and
+// bumps metadata_serial when scene_hdr is on so the swapchain's HDR metadata is resent. Does not change scene_hdr or output.
+void hdr_update_display(bool display_hdr, float display_peak_nits, float display_sdr_white_nits);
 
 // The game's declarations (HdrMode::Native). Thread-safe; each call refreshes the levels and the swapchain metadata, and logs the native decision once.
 void hdr_note_layer_luminance(bool extended, unsigned min_nits, unsigned max_nits);
