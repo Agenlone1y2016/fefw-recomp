@@ -58,6 +58,12 @@ const SHOTS = [
     click: ['[data-page="settings"]', '[data-tab="graphics"]'],
     ready: '#f-upscaler',
   },
+  {
+    file: 'launcher-mods-browse.png',
+    scenario: 'ready',
+    click: ['[data-page="mods"]', '[data-mods-tab="browse"]'],
+    ready: '.browse-card',
+  },
 ];
 
 /** Puts mock.js ahead of src/main.js in index.html. */

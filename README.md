@@ -22,9 +22,10 @@ software and draws with Vulkan. It is not an emulator. It also runs on Linux and
 ## The launcher
 
 <p>
-<img src="docs/screenshots/launcher-play.png" alt="The launcher's Play page, with the game ready to start" width="32%">
-<img src="docs/screenshots/launcher-setup.png" alt="The Play page while the game is being built" width="32%">
-<img src="docs/screenshots/launcher-settings.png" alt="The graphics settings: preset, upscaling and frame generation" width="32%">
+<img src="docs/screenshots/launcher-play.png" alt="The launcher's Play page, with the game ready to start" width="48%">
+<img src="docs/screenshots/launcher-setup.png" alt="The Play page while the game is being built" width="48%">
+<img src="docs/screenshots/launcher-mods-browse.png" alt="The launcher's Mods page, browsing featured and GameBanana mods" width="48%">
+<img src="docs/screenshots/launcher-settings.png" alt="The graphics settings: preset, upscaling and frame generation" width="48%">
 </p>
 
 ## Install
@@ -126,7 +127,7 @@ processors (Core 2, AMD Phenom) are not supported; Setup and `fefw.exe` say so i
 
 - A launcher that sets everything up from your dump, with nothing else to install
 - The game in all its languages, and your own dumped DLC
-- RomFS mods, exefs code patches and DLL code mods
+- RomFS mods, exefs code patches and DLL code mods, with a built-in mod manager and browser in the launcher
 - An in-game settings overlay (**F1**)
 
 **Linux and handhelds**
@@ -155,7 +156,10 @@ Any controller works, and so do the keyboard and mouse, with no setup. **F1** op
 
 ### DLC and mods
 
-Your own dumped DLC and RomFS, exefs and DLL mods are supported. A DLL mod runs with the same rights as the game: only install mods
+Your own dumped DLC and RomFS, exefs and DLL mods are supported. On the launcher's **Mods** page you can enable, disable and
+reorder installed mods, install archives (`.zip`, `.7z`, or `.rar` when a system extractor such as 7-Zip or Windows 11 `tar` is
+installed) or extracted folders by dragging and dropping them onto the window, and browse or update featured and
+[GameBanana](https://gamebanana.com/games/26274) mods directly. A DLL mod runs with the same rights as the game: only install mods
 you trust. See [docs/MODS.md](docs/MODS.md).
 
 ### Launcher and menu language
