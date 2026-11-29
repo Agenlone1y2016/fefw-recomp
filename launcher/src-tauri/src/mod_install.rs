@@ -1,0 +1,1029 @@
+//! Local mod installer: inspects and installs mods from `.zip`, `.7z`, `.rar` archives or folders
+//! into `<run folder>/mods`. `.zip` and `.7z` are extracted in pure Rust; `.rar` delegates to an
+//! installed system extractor (`7z`, `unrar`, `unar`, `bsdtar`, or Windows 11's built-in `tar`).
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::setup::PROGRAM_ID;
+
+const MAX_ARCHIVE_FILES: usize = 100_000;
+const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+struct StagedSession {
+    root: PathBuf,
+    is_temp: bool,
+    /// Map of candidate `id` -> path to the candidate directory inside `root`.
+    candidates: HashMap<String, PathBuf>,
+}
+
+fn sessions() -> &'static Mutex<HashMap<String, StagedSession>> {
+    static MAP: OnceLock<Mutex<HashMap<String, StagedSession>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct InstallCandidate {
+    /// Stable identifier within this install session (relative path or ".").
+    pub id: String,
+    /// Human-friendly name (from `mod.json`, folder name, or archive stem).
+    pub name: String,
+    /// Sanitized default folder name (without numeric prefix).
+    pub target_name: String,
+    /// Existing top-level folder in `mods/` with the same stem, if any.
+    pub existing_folder: Option<String>,
+    pub has_romfs: bool,
+    pub has_dll: bool,
+    pub has_patch: bool,
+    pub has_sites: bool,
+    pub file_count: u64,
+    pub size_bytes: u64,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct InstallPreview {
+    pub session_id: String,
+    pub source_name: String,
+    pub has_any_dll: bool,
+    pub candidates: Vec<InstallCandidate>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct InstallSelection {
+    pub id: String,
+    pub target_name: String,
+    pub replace_existing: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct ModManifest {
+    name: Option<String>,
+    version: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+}
+
+fn non_empty(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+fn strip_disable_prefix(name: &str) -> &str {
+    name.strip_prefix('_').or_else(|| name.strip_prefix('-')).unwrap_or(name)
+}
+
+fn strip_order_prefix(name: &str) -> &str {
+    let mut cur = name;
+    loop {
+        let bytes = cur.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < bytes.len() && matches!(bytes[i], b'-' | b'_') {
+            let rest = &cur[i + 1..];
+            if !rest.is_empty() {
+                cur = rest;
+                continue;
+            }
+        }
+        return cur;
+    }
+}
+
+fn is_hex_title_id(name: &str) -> bool {
+    let s = strip_disable_prefix(name);
+    s.len() == 16 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_other_title_id(name: &str) -> bool {
+    let s = strip_disable_prefix(name);
+    is_hex_title_id(s) && u64::from_str_radix(s, 16).ok() != Some(PROGRAM_ID)
+}
+
+/// Sanitizes an arbitrary mod name into a safe single folder name (no slashes, control chars, or disable prefixes).
+pub fn sanitize_folder_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.trim().chars() {
+        if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            out.push('-');
+        } else {
+            out.push(c);
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '_' || c == '-');
+    let cleaned = strip_order_prefix(trimmed);
+    let final_name = if cleaned.is_empty() { trimmed } else { cleaned };
+    // Avoid Windows reserved device names.
+    let upper = final_name.to_ascii_uppercase();
+    let reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if final_name.is_empty() || reserved {
+        "mod".to_string()
+    } else {
+        final_name.to_string()
+    }
+}
+
+/// Finds a child directory matching `target_lower` case-insensitively (e.g. `RomFS` or `romfs`).
+fn find_child_dir_ci(dir: &Path, target_lower: &str) -> Option<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else { return None };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(target_lower)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn make_staging_dir() -> Result<PathBuf, String> {
+    let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("fefw-mod-stage-{}-{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).map_err(|e| format!("Could not create temp staging folder: {e}"))?;
+    Ok(dir)
+}
+
+fn extract_zip(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let file = File::open(archive_path).map_err(|e| format!("Could not open archive: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Invalid .zip archive: {e}"))?;
+    if zip.len() > MAX_ARCHIVE_FILES {
+        return Err("Archive contains too many files.".into());
+    }
+    let mut total_bytes = 0u64;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| format!("Could not read archive entry: {e}"))?;
+        if entry.is_symlink() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("Archive contains an unsafe path.".into());
+        };
+        let out_path = dest.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| format!("Could not create folder: {e}"))?;
+        } else {
+            total_bytes = total_bytes.saturating_add(entry.size());
+            if total_bytes > MAX_ARCHIVE_BYTES {
+                return Err("Archive uncompressed size exceeds limit.".into());
+            }
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("Could not create folder: {e}"))?;
+            }
+            let mut out = File::create(&out_path).map_err(|e| format!("Could not extract file: {e}"))?;
+            io::copy(&mut entry, &mut out).map_err(|e| format!("Could not extract file: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates a relative archive entry path (rejects `..`, root/prefix components, and empty paths).
+fn safe_archive_rel(name: &str) -> Option<PathBuf> {
+    let normalized = name.replace('\\', "/");
+    let mut out = PathBuf::new();
+    for c in Path::new(&normalized).components() {
+        match c {
+            Component::Normal(s) => out.push(s),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn extract_7z(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut file_count = 0usize;
+    let mut total_bytes = 0u64;
+    let mut limit_err: Option<String> = None;
+
+    let res = sevenz_rust2::decompress_file_with_extract_fn(archive_path, dest, |entry, reader, _| {
+        if let Some(err) = &limit_err {
+            return Err(sevenz_rust2::Error::Other(err.clone().into()));
+        }
+        if entry.is_anti_item() {
+            return Ok(true);
+        }
+        let Some(rel) = safe_archive_rel(entry.name()) else {
+            let msg = "Archive contains an unsafe path.".to_string();
+            limit_err = Some(msg.clone());
+            return Err(sevenz_rust2::Error::Other(msg.into()));
+        };
+        let out_path = dest.join(&rel);
+        if entry.is_directory() {
+            fs::create_dir_all(&out_path).map_err(|e| sevenz_rust2::Error::Io(e, "".into()))?;
+            return Ok(true);
+        }
+        file_count += 1;
+        if file_count > MAX_ARCHIVE_FILES {
+            let msg = "Archive contains too many files.".to_string();
+            limit_err = Some(msg.clone());
+            return Err(sevenz_rust2::Error::Other(msg.into()));
+        }
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| sevenz_rust2::Error::Io(e, "".into()))?;
+        }
+        let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
+        let mut out = File::create(&out_path).map_err(|e| sevenz_rust2::Error::Io(e, "".into()))?;
+        let copied = io::copy(&mut reader.take(remaining.saturating_add(1)), &mut out).map_err(|e| sevenz_rust2::Error::Io(e, "".into()))?;
+        total_bytes = total_bytes.saturating_add(copied);
+        if total_bytes > MAX_ARCHIVE_BYTES {
+            let msg = "Archive uncompressed size exceeds limit.".to_string();
+            limit_err = Some(msg.clone());
+            return Err(sevenz_rust2::Error::Other(msg.into()));
+        }
+        Ok(true)
+    });
+
+    if let Some(msg) = limit_err {
+        return Err(msg);
+    }
+    res.map_err(|e| format!("Could not extract .7z archive: {e}"))?;
+    strip_symlinks(dest);
+    Ok(())
+}
+
+fn staging_usage(dir: &Path) -> (usize, u64) {
+    fn walk(cur: &Path, files: &mut usize, bytes: &mut u64) {
+        let Ok(rd) = fs::read_dir(cur) else { return };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                walk(&e.path(), files, bytes);
+            } else if ft.is_file() {
+                *files += 1;
+                if let Ok(m) = e.metadata() {
+                    *bytes = bytes.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    let (mut files, mut bytes) = (0, 0);
+    walk(dir, &mut files, &mut bytes);
+    (files, bytes)
+}
+
+fn quiet_cmd(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+}
+
+/// Extracts a `.rar` archive using an available system extractor (`7z`, `unrar`, `unar`, `bsdtar`, or `tar`),
+/// enforcing `MAX_ARCHIVE_FILES` and `MAX_ARCHIVE_BYTES` while extracting.
+fn extract_rar(archive_path: &Path, dest: &Path) -> Result<(), String> {
+    let dest_str = dest.to_string_lossy().into_owned();
+    let arch_str = archive_path.to_string_lossy().into_owned();
+
+    // Candidate tools in preference order.
+    let candidates: Vec<(&str, Vec<String>)> = if cfg!(windows) {
+        vec![
+            ("tar", vec!["-xf".into(), arch_str.clone(), "-C".into(), dest_str.clone()]),
+            ("7z", vec!["x".into(), "-y".into(), format!("-o{dest_str}"), arch_str.clone()]),
+            ("C:\\Program Files\\7-Zip\\7z.exe", vec!["x".into(), "-y".into(), format!("-o{dest_str}"), arch_str.clone()]),
+            ("unrar", vec!["x".into(), "-o+".into(), "-y".into(), arch_str.clone(), format!("{dest_str}\\")]),
+            ("C:\\Program Files\\WinRAR\\UnRAR.exe", vec!["x".into(), "-o+".into(), "-y".into(), arch_str.clone(), format!("{dest_str}\\")]),
+        ]
+    } else {
+        vec![
+            ("7z", vec!["x".into(), "-y".into(), format!("-o{dest_str}"), arch_str.clone()]),
+            ("7zz", vec!["x".into(), "-y".into(), format!("-o{dest_str}"), arch_str.clone()]),
+            ("unrar", vec!["x".into(), "-o+".into(), "-y".into(), arch_str.clone(), format!("{dest_str}/")]),
+            ("unar", vec!["-f".into(), "-o".into(), dest_str.clone(), arch_str.clone()]),
+            ("bsdtar", vec!["-xf".into(), arch_str.clone(), "-C".into(), dest_str.clone()]),
+        ]
+    };
+
+    let mut last_err = None;
+    let mut found_any = false;
+    for (bin, args) in candidates {
+        let mut cmd = Command::new(bin);
+        cmd.args(&args);
+        quiet_cmd(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(c) => {
+                found_any = true;
+                c
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                last_err = Some(format!("{bin}: {e}"));
+                continue;
+            }
+        };
+
+        let status = loop {
+            let (files, bytes) = staging_usage(dest);
+            if files > MAX_ARCHIVE_FILES {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Archive contains too many files.".into());
+            }
+            if bytes > MAX_ARCHIVE_BYTES {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Archive uncompressed size exceeds limit.".into());
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{bin}: {e}"));
+                }
+            }
+        };
+
+        if status.success() {
+            let (files, bytes) = staging_usage(dest);
+            if files > MAX_ARCHIVE_FILES {
+                return Err("Archive contains too many files.".into());
+            }
+            if bytes > MAX_ARCHIVE_BYTES {
+                return Err("Archive uncompressed size exceeds limit.".into());
+            }
+            strip_symlinks(dest);
+            return Ok(());
+        }
+        let mut stderr = String::new();
+        if let Some(mut err_pipe) = child.stderr.take() {
+            let _ = io::Read::read_to_string(&mut err_pipe, &mut stderr);
+        }
+        let stderr = stderr.trim().to_string();
+        last_err = Some(if stderr.is_empty() { format!("{bin} failed to extract the .rar archive.") } else { stderr });
+    }
+
+    if !found_any {
+        return Err("No .rar extractor found (install 7-Zip or unrar, or extract the .rar first and use Install from folder).".into());
+    }
+    Err(last_err.unwrap_or_else(|| "Could not extract .rar archive.".into()))
+}
+
+/// Removes any symlinks inside an extracted staging directory so nothing can escape during copy.
+fn strip_symlinks(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&p).or_else(|_| fs::remove_dir(&p));
+            } else if meta.is_dir() {
+                strip_symlinks(&p);
+            }
+        }
+    }
+}
+
+/// Walks `root` up to depth 5 to find all candidate mod directories (having `romfs/` or `exefs/`).
+fn discover_candidates(root: &Path) -> Vec<(String, PathBuf)> {
+    fn walk(d: &Path, rel: &str, depth: u32, out: &mut Vec<(String, PathBuf)>) {
+        let has_romfs = find_child_dir_ci(d, "romfs").is_some();
+        let has_exefs = find_child_dir_ci(d, "exefs").is_some();
+        if has_romfs || has_exefs {
+            let id = if rel.is_empty() { ".".to_string() } else { rel.to_string() };
+            out.push((id, d.to_path_buf()));
+            return;
+        }
+        if depth >= 5 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(d) else { return };
+        let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        subs.sort();
+        for sub in subs {
+            let Some(name) = sub.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+            if name.is_empty() || name.starts_with('.') || name == "__MACOSX" {
+                continue;
+            }
+            if is_other_title_id(&name) {
+                continue;
+            }
+            let joined = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            walk(&sub, &joined, depth + 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", 0, &mut out);
+    out
+}
+
+/// Chooses a sensible display name for a candidate inside `source_stem`.
+/// Avoids generic wrapper names like `"."`, `"atmosphere"`, `"contents"`, `"mods"`, or the 16-hex title ID.
+fn candidate_name_from_rel(rel: &str, source_stem: &str) -> String {
+    if rel != "." {
+        for seg in rel.split('/').rev() {
+            let lower = seg.to_ascii_lowercase();
+            if lower.is_empty() || matches!(lower.as_str(), "atmosphere" | "contents" | "mods" | "titles" | "load") || is_hex_title_id(seg) {
+                continue;
+            }
+            let cleaned = strip_order_prefix(strip_disable_prefix(seg));
+            if !cleaned.is_empty() {
+                return cleaned.to_string();
+            }
+        }
+    }
+    let cleaned = strip_order_prefix(strip_disable_prefix(source_stem));
+    if cleaned.is_empty() {
+        source_stem.to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn dir_stats(dir: &Path) -> (u64, u64) {
+    fn walk(cur: &Path, files: &mut u64, bytes: &mut u64) {
+        let Ok(rd) = fs::read_dir(cur) else { return };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                walk(&e.path(), files, bytes);
+            } else if ft.is_file() {
+                *files += 1;
+                if let Ok(m) = e.metadata() {
+                    *bytes += m.len();
+                }
+            }
+        }
+    }
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    for sub in ["romfs", "exefs"] {
+        if let Some(p) = find_child_dir_ci(dir, sub) {
+            walk(&p, &mut files, &mut bytes);
+        }
+    }
+    if dir.join("mod.json").is_file() {
+        files += 1;
+        if let Ok(m) = fs::metadata(dir.join("mod.json")) {
+            bytes += m.len();
+        }
+    }
+    (files, bytes)
+}
+
+fn inspect_exefs_flags(dir: &Path) -> (bool, bool, bool) {
+    let Some(exefs) = find_child_dir_ci(dir, "exefs") else { return (false, false, false) };
+    let Ok(rd) = fs::read_dir(exefs) else { return (false, false, false) };
+    let (mut dll, mut patch, mut sites) = (false, false, false);
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "dll" => dll = true,
+            "ips" | "pchtxt" => patch = true,
+            "sites" => sites = true,
+            _ => {}
+        }
+    }
+    (dll, patch, sites)
+}
+
+/// Maps normalized lowercase mod stems in `mods_dir` -> existing top-level folder name.
+fn existing_top_level_stems(mods_dir: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(rd) = fs::read_dir(mods_dir) else { return map };
+    for e in rd.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        let stem = strip_order_prefix(strip_disable_prefix(&name)).to_ascii_lowercase();
+        if !stem.is_empty() {
+            map.insert(stem, name);
+        }
+    }
+    map
+}
+
+/// Inspects an archive (`.zip`, `.7z`, `.rar`) or folder and stages it for installation.
+pub fn inspect_source(mods_dir: &Path, source: &Path) -> Result<InstallPreview, String> {
+    if !source.exists() {
+        return Err(format!("Source not found: {}", source.display()));
+    }
+
+    let source_name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mod".into());
+    let source_stem = if source.is_dir() {
+        source_name.clone()
+    } else {
+        source.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| source_name.clone())
+    };
+
+    let (stage_root, is_temp) = if source.is_dir() {
+        (source.to_path_buf(), false)
+    } else {
+        let ext = source.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+        let stage = make_staging_dir()?;
+        let res = match ext.as_str() {
+            "zip" => extract_zip(source, &stage),
+            "7z" => extract_7z(source, &stage),
+            "rar" => extract_rar(source, &stage),
+            _ => Err(format!("Unsupported file type \".{ext}\". Choose a .zip, .7z, .rar archive, or a mod folder.")),
+        };
+        if let Err(e) = res {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(e);
+        }
+        (stage, true)
+    };
+
+    let found = discover_candidates(&stage_root);
+    if found.is_empty() {
+        if is_temp {
+            let _ = fs::remove_dir_all(&stage_root);
+        }
+        return Err("No mod found in this archive or folder (expected a romfs/ or exefs/ directory).".into());
+    }
+
+    let existing = existing_top_level_stems(mods_dir);
+    let mut cand_map = HashMap::new();
+    let mut candidates = Vec::with_capacity(found.len());
+    let mut has_any_dll = false;
+
+    for (id, dir) in found {
+        let manifest: ModManifest = fs::read_to_string(dir.join("mod.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let fallback_name = candidate_name_from_rel(&id, &source_stem);
+        let name = non_empty(manifest.name).unwrap_or(fallback_name);
+        let target_name = sanitize_folder_name(&name);
+        let existing_folder = existing.get(&target_name.to_ascii_lowercase()).cloned();
+        let has_romfs = find_child_dir_ci(&dir, "romfs").is_some();
+        let (has_dll, has_patch, has_sites) = inspect_exefs_flags(&dir);
+        if has_dll {
+            has_any_dll = true;
+        }
+        let (file_count, size_bytes) = dir_stats(&dir);
+
+        cand_map.insert(id.clone(), dir);
+        candidates.push(InstallCandidate {
+            id,
+            name,
+            target_name,
+            existing_folder,
+            has_romfs,
+            has_dll,
+            has_patch,
+            has_sites,
+            file_count,
+            size_bytes,
+            version: non_empty(manifest.version),
+            author: non_empty(manifest.author),
+            description: non_empty(manifest.description),
+        });
+    }
+
+    let session_id = format!("s-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
+    sessions().lock().unwrap().insert(session_id.clone(), StagedSession { root: stage_root, is_temp, candidates: cand_map });
+
+    Ok(InstallPreview { session_id, source_name, has_any_dll, candidates })
+}
+
+/// Cancels a staged install session and removes its temporary extraction directory.
+pub fn cancel_session(session_id: &str) {
+    if let Some(sess) = sessions().lock().unwrap().remove(session_id) {
+        if sess.is_temp {
+            let _ = fs::remove_dir_all(&sess.root);
+        }
+    }
+}
+
+/// Returns the next numeric order prefix (`Some(n)`) if any existing top-level mod uses a numeric prefix,
+/// else `None` (so we don't needlessly prefix mods in an unnumbered folder).
+fn next_order_number(mods_dir: &Path) -> Option<usize> {
+    let Ok(rd) = fs::read_dir(mods_dir) else { return None };
+    let mut max_num: Option<usize> = None;
+    for e in rd.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
+        let stripped = strip_disable_prefix(&name);
+        let bytes = stripped.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < bytes.len() && matches!(bytes[i], b'-' | b'_') {
+            if let Ok(n) = stripped[..i].parse::<usize>() {
+                max_num = Some(max_num.map_or(n, |cur| cur.max(n)));
+            }
+        }
+    }
+    max_num.map(|n| n + 1)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Could not create {}: {e}", dst.display()))?;
+    let rd = fs::read_dir(src).map_err(|e| format!("Could not read {}: {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("Could not copy {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `name` is a single safe folder name with no path traversal.
+fn validate_target_name(raw: &str) -> Result<String, String> {
+    let name = sanitize_folder_name(raw);
+    let mut comps = Path::new(&name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err(format!("Invalid mod folder name: {raw}")),
+    }
+}
+
+fn digit_width(n: usize) -> usize {
+    if n >= 1000 {
+        4
+    } else if n >= 100 {
+        3
+    } else {
+        2
+    }
+}
+
+/// Re-pads existing numbered top-level folders in `mods_dir` to `target_width` digits so name-sorted
+/// load order is preserved when crossing a width boundary (e.g. `99-existing` -> `099-existing` before `100-new`).
+fn widen_numbered_prefixes(mods_dir: &Path, target_width: usize) -> Result<(), String> {
+    let Ok(rd) = fs::read_dir(mods_dir) else { return Ok(()) };
+    let mut renames: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
+        let disabled = name.starts_with(['_', '-']);
+        let dis_char = if disabled { &name[..1] } else { "" };
+        let stripped = strip_disable_prefix(&name);
+        let bytes = stripped.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < target_width && i < bytes.len() && matches!(bytes[i], b'-' | b'_') {
+            if let Ok(n) = stripped[..i].parse::<usize>() {
+                let sep = &stripped[i..i + 1];
+                let rest = &stripped[i + 1..];
+                let new_name = format!("{dis_char}{n:0target_width$}{sep}{rest}");
+                renames.push((mods_dir.join(&name), mods_dir.join(&new_name)));
+            }
+        }
+    }
+    for (from, to) in renames {
+        if from != to && !to.exists() {
+            fs::rename(&from, &to).map_err(|e| format!("Could not widen prefix for {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Installs the selected candidates from a staged session into `mods_dir` and cleans up the session.
+pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallSelection]) -> Result<usize, String> {
+    let sess = sessions().lock().unwrap().remove(session_id).ok_or_else(|| "Install session expired. Please pick the file again.".to_string())?;
+
+    let result = (|| -> Result<usize, String> {
+        if selections.is_empty() {
+            return Err("Select at least one mod to install.".into());
+        }
+        fs::create_dir_all(mods_dir).map_err(|e| format!("Could not create mods folder: {e}"))?;
+        let canon_mods = fs::canonicalize(mods_dir).map_err(|e| format!("Could not access mods folder: {e}"))?;
+        let mut existing = existing_top_level_stems(mods_dir);
+        let mut next_num = next_order_number(mods_dir);
+
+        // Determine if any newly appended numbered mods will cross a prefix width boundary (e.g. 99 -> 100).
+        let new_additions = selections
+            .iter()
+            .filter(|sel| validate_target_name(&sel.target_name).ok().is_none_or(|n| !existing.contains_key(&n.to_ascii_lowercase())))
+            .count();
+        let prefix_width = if let Some(start) = next_num {
+            let max_n = start.saturating_add(new_additions.saturating_sub(1));
+            let w = digit_width(max_n);
+            if w > 2 {
+                widen_numbered_prefixes(mods_dir, w)?;
+                existing = existing_top_level_stems(mods_dir);
+            }
+            w
+        } else {
+            2
+        };
+
+        // Pre-validate all selections and check for duplicate target names within this batch.
+        let mut batch_targets = HashSet::new();
+        let mut jobs: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::with_capacity(selections.len());
+
+        for sel in selections {
+            let src_dir = sess.candidates.get(&sel.id).ok_or_else(|| format!("Unknown mod entry: {}", sel.id))?;
+            let clean_name = validate_target_name(&sel.target_name)?;
+            let key = clean_name.to_ascii_lowercase();
+            if !batch_targets.insert(key.clone()) {
+                return Err(format!("Two selected mods have the same name: \"{clean_name}\"."));
+            }
+
+            let existing_match = existing.get(&key);
+            let (dest_name, replace_dir) = if let Some(existing_folder) = existing_match {
+                if !sel.replace_existing {
+                    return Err(format!(
+                        "A mod named \"{clean_name}\" is already installed ({existing_folder}). Choose Replace or pick a different name."
+                    ));
+                }
+                let existing_path = mods_dir.join(existing_folder);
+                let canon_existing = fs::canonicalize(&existing_path).map_err(|e| format!("Cannot access existing mod: {e}"))?;
+                if !canon_existing.starts_with(&canon_mods) || canon_existing == canon_mods {
+                    return Err(format!("Refusing to replace symlinked mod outside mods/: {existing_folder}"));
+                }
+                let canon_src = fs::canonicalize(src_dir).map_err(|e| format!("Cannot access source mod: {e}"))?;
+                if canon_src.starts_with(&canon_existing) {
+                    return Err(format!("Cannot replace \"{existing_folder}\" with a source located inside it."));
+                }
+                (existing_folder.clone(), Some(existing_path))
+            } else if let Some(n) = next_num {
+                next_num = Some(n + 1);
+                (format!("{n:0prefix_width$}-{clean_name}"), None)
+            } else {
+                (clean_name, None)
+            };
+
+            jobs.push((src_dir.clone(), mods_dir.join(dest_name), replace_dir));
+        }
+
+        let pid = std::process::id();
+        let mut installed = 0usize;
+        for (idx, (src_dir, dest_dir, replace_dir)) in jobs.into_iter().enumerate() {
+            // Prepare the complete replacement in a temporary sibling directory before touching the existing mod.
+            let tmp_new = mods_dir.join(format!(".fefw-install-{pid}-{idx}"));
+            let _ = fs::remove_dir_all(&tmp_new);
+            let copy_res = (|| -> Result<(), String> {
+                fs::create_dir_all(&tmp_new).map_err(|e| format!("Could not create staging folder: {e}"))?;
+                if let Some(romfs) = find_child_dir_ci(&src_dir, "romfs") {
+                    copy_dir_recursive(&romfs, &tmp_new.join("romfs"))?;
+                }
+                if let Some(exefs) = find_child_dir_ci(&src_dir, "exefs") {
+                    copy_dir_recursive(&exefs, &tmp_new.join("exefs"))?;
+                }
+                if src_dir.join("mod.json").is_file() {
+                    fs::copy(src_dir.join("mod.json"), tmp_new.join("mod.json")).map_err(|e| format!("Could not copy mod.json: {e}"))?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = copy_res {
+                let _ = fs::remove_dir_all(&tmp_new);
+                return Err(e);
+            }
+
+            if let Some(old) = replace_dir {
+                let backup = mods_dir.join(format!(".fefw-backup-{pid}-{idx}"));
+                let _ = fs::remove_dir_all(&backup);
+                fs::rename(&old, &backup).map_err(|e| {
+                    let _ = fs::remove_dir_all(&tmp_new);
+                    format!("Could not prepare replacement for {}: {e}", old.display())
+                })?;
+                if let Err(e) = fs::rename(&tmp_new, &dest_dir) {
+                    let _ = fs::rename(&backup, &old);
+                    let _ = fs::remove_dir_all(&tmp_new);
+                    return Err(format!("Could not finalize replacement for {}: {e}", dest_dir.display()));
+                }
+                let _ = fs::remove_dir_all(&backup);
+            } else if let Err(e) = fs::rename(&tmp_new, &dest_dir) {
+                let _ = fs::remove_dir_all(&tmp_new);
+                return Err(format!("Could not install {}: {e}", dest_dir.display()));
+            }
+            installed += 1;
+        }
+        Ok(installed)
+    })();
+
+    if sess.is_temp {
+        let _ = fs::remove_dir_all(&sess.root);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn mktemp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("fefw_mod_install_{tag}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("mods")).unwrap();
+        dir
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let file = File::create(path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            zw.start_file(*name, opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn installs_nested_atmosphere_zip_and_normalizes_romfs() {
+        let base = mktemp("atmo");
+        let mods = base.join("mods");
+        let zip_path = base.join("HD-Crests.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("atmosphere/contents/04007EF01F8AE000/RomFS/ui/crest.bin", b"crest-data"),
+                ("atmosphere/contents/0100000000010000/romfs/other.bin", b"wrong-title"),
+            ],
+        );
+
+        let preview = inspect_source(&mods, &zip_path).unwrap();
+        assert_eq!(preview.candidates.len(), 1);
+        let c = &preview.candidates[0];
+        assert_eq!(c.name, "HD-Crests");
+        assert!(c.has_romfs && !c.has_dll);
+
+        let count = install_session(
+            &mods,
+            &preview.session_id,
+            &[InstallSelection { id: c.id.clone(), target_name: c.target_name.clone(), replace_existing: false }],
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(mods.join("HD-Crests/romfs/ui/crest.bin").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installs_multi_mod_pack_with_auto_numbering_and_replace() {
+        let base = mktemp("multi");
+        let mods = base.join("mods");
+        fs::create_dir_all(mods.join("01-existing/romfs")).unwrap();
+        fs::write(mods.join("01-existing/romfs/old.bin"), b"old").unwrap();
+
+        let zip_path = base.join("pack.zip");
+        write_zip(&zip_path, &[("existing/romfs/new.bin", b"new"), ("bonus-dll/exefs/bonus.dll", b"dll")]);
+
+        let preview = inspect_source(&mods, &zip_path).unwrap();
+        assert_eq!(preview.candidates.len(), 2);
+        assert!(preview.has_any_dll);
+
+        let existing_cand = preview.candidates.iter().find(|c| c.target_name == "existing").unwrap();
+        assert_eq!(existing_cand.existing_folder.as_deref(), Some("01-existing"));
+        let bonus_cand = preview.candidates.iter().find(|c| c.target_name == "bonus-dll").unwrap();
+        assert!(bonus_cand.existing_folder.is_none());
+
+        let count = install_session(
+            &mods,
+            &preview.session_id,
+            &[
+                InstallSelection { id: existing_cand.id.clone(), target_name: existing_cand.target_name.clone(), replace_existing: true },
+                InstallSelection { id: bonus_cand.id.clone(), target_name: bonus_cand.target_name.clone(), replace_existing: false },
+            ],
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        // Replaced mod keeps its numbered slot and old file is gone
+        assert!(!mods.join("01-existing/romfs/old.bin").exists());
+        assert!(mods.join("01-existing/romfs/new.bin").is_file());
+        // New mod gets next sequential number
+        assert!(mods.join("02-bonus-dll/exefs/bonus.dll").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installs_7z_and_folder_and_rejects_zip_slip() {
+        let base = mktemp("7z_and_slip");
+        let mods = base.join("mods");
+
+        // Zip-slip rejection
+        let bad_zip = base.join("slip.zip");
+        write_zip(&bad_zip, &[("../escape.txt", b"bad")]);
+        assert!(inspect_source(&mods, &bad_zip).is_err());
+
+        // 7z archive
+        let src_7z_dir = base.join("src7z");
+        fs::create_dir_all(src_7z_dir.join("my-7z-mod/romfs")).unwrap();
+        fs::write(src_7z_dir.join("my-7z-mod/romfs/a.bin"), b"hello").unwrap();
+        let archive_7z = base.join("pack.7z");
+        sevenz_rust2::compress_to_path(&src_7z_dir, &archive_7z).unwrap();
+
+        let preview = inspect_source(&mods, &archive_7z).unwrap();
+        assert_eq!(preview.candidates.len(), 1);
+        assert_eq!(preview.candidates[0].target_name, "my-7z-mod");
+        install_session(
+            &mods,
+            &preview.session_id,
+            &[InstallSelection {
+                id: preview.candidates[0].id.clone(),
+                target_name: preview.candidates[0].target_name.clone(),
+                replace_existing: false,
+            }],
+        )
+        .unwrap();
+        assert!(mods.join("my-7z-mod/romfs/a.bin").is_file());
+
+        // Folder install + cancel
+        let preview2 = inspect_source(&mods, &src_7z_dir).unwrap();
+        cancel_session(&preview2.session_id);
+        assert!(install_session(&mods, &preview2.session_id, &[]).is_err());
+
+        // Idempotent sanitization across repeated order prefixes
+        assert_eq!(sanitize_folder_name("01-02-Texture"), "Texture");
+        assert_eq!(sanitize_folder_name(&sanitize_folder_name("01-02-Texture")), "Texture");
+
+        // Reject replacing a mod with itself as source
+        let existing_mod = mods.join("my-7z-mod");
+        let self_prev = inspect_source(&mods, &existing_mod).unwrap();
+        assert!(install_session(
+            &mods,
+            &self_prev.session_id,
+            &[InstallSelection { id: self_prev.candidates[0].id.clone(), target_name: "my-7z-mod".into(), replace_existing: true }],
+        )
+        .is_err());
+        assert!(existing_mod.join("romfs/a.bin").is_file());
+
+        // Prefix widening across 99 -> 100 preserves name-sorted order
+        let base99 = mktemp("widen99");
+        let mods99 = base99.join("mods");
+        fs::create_dir_all(mods99.join("99-existing/romfs")).unwrap();
+        let new_src = base99.join("new-mod");
+        fs::create_dir_all(new_src.join("romfs")).unwrap();
+        fs::write(new_src.join("romfs/x.bin"), b"x").unwrap();
+        let prev99 = inspect_source(&mods99, &new_src).unwrap();
+        install_session(
+            &mods99,
+            &prev99.session_id,
+            &[InstallSelection { id: prev99.candidates[0].id.clone(), target_name: "new-mod".into(), replace_existing: false }],
+        )
+        .unwrap();
+        assert!(mods99.join("099-existing").is_dir());
+        assert!(mods99.join("100-new-mod/romfs/x.bin").is_file());
+        assert!("099-existing" < "100-new-mod");
+        let _ = fs::remove_dir_all(&base99);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

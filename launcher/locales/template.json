@@ -530,6 +530,22 @@
     "mods.details.noExtra": "",
     "mods.conflict.overriddenBy": "",
     "mods.conflict.overrides": "",
-    "mods.conflict.more": ""
+    "mods.conflict.more": "",
+    "mods.install.button": "",
+    "mods.install.fromArchive": "",
+    "mods.install.fromFolder": "",
+    "mods.install.pickFolderTitle": "",
+    "mods.install.dropPrompt": "",
+    "mods.install.modalTitle": "",
+    "mods.install.dllWarning": "",
+    "mods.install.folderNameLabel": "",
+    "mods.install.alreadyInstalled": "",
+    "mods.install.replaceExisting": "",
+    "mods.install.selectedOne": "",
+    "mods.install.selectedMany": "",
+    "mods.install.selectOne": "",
+    "mods.install.confirm": "",
+    "mods.install.doneOne": "",
+    "mods.install.doneMany": ""
   }
 }

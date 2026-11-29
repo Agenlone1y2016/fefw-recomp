@@ -530,6 +530,22 @@
     "mods.details.noExtra": "Sem metadados adicionais ou conflitos de arquivos.",
     "mods.conflict.overriddenBy": "Sobrescrito por {mod} (carrega depois):",
     "mods.conflict.overrides": "Sobrescreve {mod}:",
-    "mods.conflict.more": "+{count} mais"
+    "mods.conflict.more": "+{count} mais",
+    "mods.install.button": "Instalar…",
+    "mods.install.fromArchive": "De arquivo (.zip, .7z, .rar)",
+    "mods.install.fromFolder": "De pasta…",
+    "mods.install.pickFolderTitle": "Escolha uma pasta de mod",
+    "mods.install.dropPrompt": "Solte um arquivo ou pasta de mod para instalar",
+    "mods.install.modalTitle": "Instalar de {source}",
+    "mods.install.dllWarning": "Este arquivo inclui um mod de código DLL. DLLs executam código nativo com as mesmas permissões do jogo — instale apenas mods em que você confia.",
+    "mods.install.folderNameLabel": "Nome da pasta do mod",
+    "mods.install.alreadyInstalled": "Já instalado ({folder})",
+    "mods.install.replaceExisting": "Substituir existente",
+    "mods.install.selectedOne": "1 mod selecionado",
+    "mods.install.selectedMany": "{count} mods selecionados",
+    "mods.install.selectOne": "Selecione pelo menos um mod para instalar.",
+    "mods.install.confirm": "Instalar",
+    "mods.install.doneOne": "1 mod instalado.",
+    "mods.install.doneMany": "{count} mods instalados."
   }
 }
