@@ -99,7 +99,7 @@ fn load_config(app: &AppHandle) -> Config {
     cfg
 }
 
-fn is_package_dir(dir: &Path) -> bool {
+pub(crate) fn is_package_dir(dir: &Path) -> bool {
     dir.join("tools").join("build").join("fefw_build.py").is_file()
 }
 
