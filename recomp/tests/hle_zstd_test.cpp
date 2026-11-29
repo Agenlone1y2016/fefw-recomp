@@ -19,15 +19,18 @@ extern "C" void nx_hle_zstd_multiframe(Ctx* c, void (*orig)(Ctx*));
 namespace {
 
 int g_traps = 0;
+int g_orig_calls = 0;
 std::string g_last_trap_msg;
 uint64_t g_last_trap_addr = 0;
 
 void fail_orig(Ctx* c) {
+    ++g_orig_calls;
     // ZSTD_error_corruption_detected (-20)
     c->x[0] = static_cast<uint64_t>(-20LL);
 }
 
 void ok_orig(Ctx* c) {
+    ++g_orig_calls;
     c->x[0] = 4;
 }
 
@@ -114,6 +117,28 @@ int main() {
         nx_hle_zstd_multiframe(&c, &ok_orig);
         CHECK(c.x[0] == 4);
         CHECK(g_traps == 0);
+    }
+    for (int i = 0; i < 3; ++i) {
+        Ctx c = make_ctx(dctx, dst, sizeof(dst), bad1, sizeof(bad1));
+        nx_hle_zstd_multiframe(&c, &fail_orig);
+        CHECK(g_traps == 0);
+    }
+
+    // 4. A valid native decode does not call orig and resets the failure streak.
+    // Minimal zstd frame: magic (4B) + FHD=0x20 (single-segment, 1B FCS) + FCS=5 +
+    // raw last block header (size=5 -> (5<<3)|1 = 0x29, 0x00, 0x00) + "hello".
+    const uint8_t valid_frame[] = {
+        0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x05, 0x29, 0x00, 0x00, 'h', 'e', 'l', 'l', 'o',
+    };
+    {
+        std::memset(dst, 0, sizeof(dst));
+        g_orig_calls = 0;
+        Ctx c = make_ctx(dctx, dst, sizeof(dst), valid_frame, sizeof(valid_frame));
+        nx_hle_zstd_multiframe(&c, &fail_orig);
+        CHECK(g_orig_calls == 0);
+        CHECK(g_traps == 0);
+        CHECK(c.x[0] == 5);
+        CHECK(std::memcmp(dst, "hello", 5) == 0);
     }
     for (int i = 0; i < 3; ++i) {
         Ctx c = make_ctx(dctx, dst, sizeof(dst), bad1, sizeof(bad1));
