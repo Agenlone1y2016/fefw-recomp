@@ -213,7 +213,7 @@ function Content({ sleep }: { sleep: () => SleepStatus }) {
                 strDefaultLabel="Custom"
                 rgOptions={setting.options.map((o) => ({ data: o.choice, label: o.label }))}
                 selectedOption={setting.current}
-                disabled={saving || checking || status?.busy === "job"}
+                disabled={saving || checking || status?.busy === "job" || !!setting.disabledReason}
                 onChange={(option) => {
                   const chosen = setting.options.find((o) => o.choice === option.data);
                   // picking the one in force again still offers its files when they are missing

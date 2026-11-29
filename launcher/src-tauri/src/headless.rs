@@ -416,6 +416,31 @@ fn upscaler_files(cfg: &Config, ini: &Ini, game_dir: &Path) -> Result<crate::Ups
     )
 }
 
+/// Whether `[fefw] output` can be wider than 16:9 (so `[fefw] ultrawide` has an effect).
+fn output_allows_ultrawide(raw: &str) -> bool {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "" | "console" | "720p" | "1080p" | "1440p" | "2160p" | "4k" => false,
+        "window" => true,
+        _ => s
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)))
+            .is_some_and(|(w, h)| w > 0.0 && h > 0.0 && w * 9.0 > h * 16.0 * 1.01),
+    }
+}
+
+fn disabled_reason_for(id: &str, cfg: &Config, ini: &Ini) -> Option<&'static str> {
+    match id {
+        "ultrawide" if !output_allows_ultrawide(&ini.get("fefw", "output").unwrap_or_default()) => {
+            Some("Only applies to ultrawide outputs (21:9, 32:9, or a wide window).")
+        }
+        "frame_gen" if cfg!(target_os = "linux") && cfg.lsfg => {
+            Some("Turned off automatically while LSFG-VK frame generation is enabled in the launcher.")
+        }
+        _ => None,
+    }
+}
+
 fn list_settings(cfg: &Config) -> Result<Value, String> {
     let (all, ini, game_dir) = settings_and_ini(cfg)?;
     let files = upscaler_files(cfg, &ini, &game_dir)?;
@@ -436,7 +461,16 @@ fn list_settings(cfg: &Config) -> Result<Value, String> {
                     json!({ "label": c.label, "available": available, "download": download })
                 })
                 .collect();
-            json!({ "id": s.id, "label": s.label, "help": s.help, "group": s.group, "current": manifest::current(s, &ini).map(|c| &c.label), "choices": choices })
+            json!({
+                "id": s.id,
+                "label": s.label,
+                "help": s.help,
+                "group": s.group,
+                "advanced": s.advanced,
+                "disabled_reason": disabled_reason_for(&s.id, cfg, &ini),
+                "current": manifest::current(s, &ini).map(|c| &c.label),
+                "choices": choices,
+            })
         })
         .collect();
     let consent: serde_json::Map<String, Value> = ["fsr", "xess"].iter().filter_map(|k| Some((k.to_string(), fetch::consent(k)?.into()))).collect();
@@ -1008,5 +1042,23 @@ mod tests {
         fs::write(&path, "{").unwrap();
         assert!(read_config(&path).is_err());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ultrawide_and_frame_gen_disabled_reasons() {
+        assert!(!output_allows_ultrawide(""));
+        assert!(!output_allows_ultrawide("console"));
+        assert!(!output_allows_ultrawide("1440p"));
+        assert!(!output_allows_ultrawide("1920x1080"));
+        assert!(output_allows_ultrawide("window"));
+        assert!(output_allows_ultrawide("2560x1080"));
+        assert!(output_allows_ultrawide("3440x1440"));
+        assert!(output_allows_ultrawide("5120x1440"));
+
+        let cfg = Config { lsfg: true, ..Config::default() };
+        assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 1440p\n")).is_some());
+        assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 3440x1440\n")).is_none());
+        assert_eq!(disabled_reason_for("frame_gen", &cfg, &Ini::parse("")).is_some(), cfg!(target_os = "linux"));
+        assert!(disabled_reason_for("frame_gen", &Config::default(), &Ini::parse("")).is_none());
     }
 }

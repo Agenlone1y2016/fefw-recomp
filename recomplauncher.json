@@ -8,7 +8,6 @@
         "exit_codes",
         "settings.ini",
         "settings.choices",
-        "settings.slider",
         "settings.groups"
     ],
     "system": {
@@ -112,12 +111,12 @@
         {
             "id": "preset",
             "label": "Graphics preset",
-            "help": "Sets render scale, shadow map size, quality, and graphics detail together. Applies at the next start.",
-            "group": "Picture",
+            "help": "Sets render scale, shadows, detail, and effect profile together. Output resolution and upscaler stay as set.",
+            "group": "Graphics",
             "defaults": {
-                "fefw/render_ratio": "0",
-                "fefw/shadow_size": "0",
-                "fefw/quality": "console",
+                "fefw/render_ratio": "0.5",
+                "fefw/shadow_size": "2048",
+                "fefw/quality": "docked",
                 "fefw/reflections": "full",
                 "fefw/ambient_occlusion": "1",
                 "fefw/crowd_detail": "full",
@@ -139,9 +138,9 @@
                 {
                     "label": "Medium (console)",
                     "set": {
-                        "fefw/render_ratio": "0",
-                        "fefw/shadow_size": "0",
-                        "fefw/quality": "console",
+                        "fefw/render_ratio": "0.5",
+                        "fefw/shadow_size": "2048",
+                        "fefw/quality": "docked",
                         "fefw/reflections": "full",
                         "fefw/ambient_occlusion": "1",
                         "fefw/crowd_detail": "full",
@@ -175,20 +174,108 @@
             ]
         },
         {
-            "id": "output",
-            "label": "Output resolution",
-            "help": "The size the game draws at. Applies at the next start.",
-            "group": "Picture",
+            "id": "upscaler",
+            "label": "Upscaler",
+            "help": "TAAU works out of the box with no extra files. FSR 3 and XeSS download their vendor files on demand; DLSS needs NVIDIA's Streamline files. If a file is missing the game falls back to TAAU.",
+            "group": "Graphics",
             "defaults": {
-                "fefw/output": "console"
+                "dlss/upscaler": "taau"
             },
             "choices": [
                 {
-                    "label": "Console (docked 1440p)",
+                    "label": "Built-in temporal (TAAU)",
                     "set": {
-                        "fefw/output": "console"
+                        "dlss/upscaler": "taau"
                     }
                 },
+                {
+                    "label": "NVIDIA DLSS (needs Streamline files)",
+                    "set": {
+                        "dlss/upscaler": "dlss"
+                    }
+                },
+                {
+                    "label": "AMD FSR 3 (needs AMD's files)",
+                    "set": {
+                        "dlss/upscaler": "fsr3"
+                    }
+                },
+                {
+                    "label": "Intel XeSS (needs libxess.dll)",
+                    "set": {
+                        "dlss/upscaler": "xess"
+                    }
+                },
+                {
+                    "label": "Automatic",
+                    "set": {
+                        "dlss/upscaler": "auto"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "render_ratio",
+            "label": "Render scale",
+            "help": "3D render size per side as a share of the output resolution; the upscaler fills in the rest.",
+            "group": "Graphics",
+            "defaults": {
+                "fefw/render_ratio": "0.5"
+            },
+            "choices": [
+                {
+                    "label": "33% (Ultra Performance)",
+                    "set": {
+                        "fefw/render_ratio": "0.33"
+                    }
+                },
+                {
+                    "label": "50% (Performance / console)",
+                    "set": {
+                        "fefw/render_ratio": "0.5"
+                    }
+                },
+                {
+                    "label": "59% (Balanced)",
+                    "set": {
+                        "fefw/render_ratio": "0.59"
+                    }
+                },
+                {
+                    "label": "67% (Quality)",
+                    "set": {
+                        "fefw/render_ratio": "0.67"
+                    }
+                },
+                {
+                    "label": "75% (Ultra Quality)",
+                    "set": {
+                        "fefw/render_ratio": "0.75"
+                    }
+                },
+                {
+                    "label": "85% (High Quality)",
+                    "set": {
+                        "fefw/render_ratio": "0.85"
+                    }
+                },
+                {
+                    "label": "100% (Native)",
+                    "set": {
+                        "fefw/render_ratio": "1.0"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "output",
+            "label": "Output resolution",
+            "help": "The size the game draws its picture, UI, and effects at.",
+            "group": "Display",
+            "defaults": {
+                "fefw/output": "1440p"
+            },
+            "choices": [
                 {
                     "label": "720p",
                     "set": {
@@ -202,7 +289,7 @@
                     }
                 },
                 {
-                    "label": "1440p",
+                    "label": "1440p (console)",
                     "set": {
                         "fefw/output": "1440p"
                     }
@@ -243,7 +330,8 @@
             "id": "ultrawide",
             "label": "Ultrawide",
             "help": "With an output wider than 16:9 the 3D view widens; menus and HUD stay centred at 16:9.",
-            "group": "Picture",
+            "group": "Display",
+            "advanced": true,
             "defaults": {
                 "fefw/ultrawide": "auto"
             },
@@ -258,361 +346,6 @@
                     "label": "Off (stretch 16:9)",
                     "set": {
                         "fefw/ultrawide": "off"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "render_ratio",
-            "label": "Render scale",
-            "help": "3D render size per side as a share of the output; the upscaler fills in the rest.",
-            "group": "Picture",
-            "defaults": {
-                "fefw/render_ratio": "0"
-            },
-            "choices": [
-                {
-                    "label": "Game's own (50%)",
-                    "set": {
-                        "fefw/render_ratio": "0"
-                    }
-                },
-                {
-                    "label": "33% (Ultra Performance)",
-                    "set": {
-                        "fefw/render_ratio": "0.33"
-                    }
-                },
-                {
-                    "label": "50% (Performance)",
-                    "set": {
-                        "fefw/render_ratio": "0.5"
-                    }
-                },
-                {
-                    "label": "59% (Balanced)",
-                    "set": {
-                        "fefw/render_ratio": "0.59"
-                    }
-                },
-                {
-                    "label": "67% (Quality)",
-                    "set": {
-                        "fefw/render_ratio": "0.67"
-                    }
-                },
-                {
-                    "label": "75% (Ultra Quality)",
-                    "set": {
-                        "fefw/render_ratio": "0.75"
-                    }
-                },
-                {
-                    "label": "85% (High Quality)",
-                    "set": {
-                        "fefw/render_ratio": "0.85"
-                    }
-                },
-                {
-                    "label": "100% (Native)",
-                    "set": {
-                        "fefw/render_ratio": "1.0"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "upscaler",
-            "label": "Upscaler",
-            "help": "TAAU needs no extra files. The others need their vendor's DLLs: download them in fefw-launcher (Settings > Graphics) or see docs/UPSCALERS.md on GitHub. If one is missing the game falls back to TAAU.",
-            "group": "Picture",
-            "defaults": {
-                "dlss/upscaler": "taau"
-            },
-            "choices": [
-                {
-                    "label": "Built-in temporal (TAAU)",
-                    "set": {
-                        "dlss/upscaler": "taau"
-                    }
-                },
-                {
-                    "label": "NVIDIA DLSS (needs Streamline files)",
-                    "set": {
-                        "dlss/upscaler": "dlss"
-                    }
-                },
-                {
-                    "label": "AMD FSR 3 (needs AMD's files)",
-                    "set": {
-                        "dlss/upscaler": "fsr3"
-                    }
-                },
-                {
-                    "label": "Intel XeSS (needs libxess.dll)",
-                    "set": {
-                        "dlss/upscaler": "xess"
-                    }
-                },
-                {
-                    "label": "Bilinear",
-                    "set": {
-                        "dlss/upscaler": "bilinear"
-                    }
-                },
-                {
-                    "label": "Automatic",
-                    "set": {
-                        "dlss/upscaler": "auto"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "quality",
-            "label": "Quality",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "fefw/quality": "console"
-            },
-            "choices": [
-                {
-                    "label": "As the console picks",
-                    "set": {
-                        "fefw/quality": "console"
-                    }
-                },
-                {
-                    "label": "Always docked quality",
-                    "set": {
-                        "fefw/quality": "docked"
-                    }
-                },
-                {
-                    "label": "Always handheld quality",
-                    "set": {
-                        "fefw/quality": "handheld"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "shadow_size",
-            "label": "Shadow map size",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "fefw/shadow_size": "0"
-            },
-            "choices": [
-                {
-                    "label": "Game's own",
-                    "set": {
-                        "fefw/shadow_size": "0"
-                    }
-                },
-                {
-                    "label": "1024",
-                    "set": {
-                        "fefw/shadow_size": "1024"
-                    }
-                },
-                {
-                    "label": "2048",
-                    "set": {
-                        "fefw/shadow_size": "2048"
-                    }
-                },
-                {
-                    "label": "4096",
-                    "set": {
-                        "fefw/shadow_size": "4096"
-                    }
-                },
-                {
-                    "label": "8192",
-                    "set": {
-                        "fefw/shadow_size": "8192"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "reflections",
-            "label": "Reflections",
-            "help": "Screen-space and planar reflections. Applies at the next start.",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "fefw/reflections": "full"
-            },
-            "choices": [
-                {
-                    "label": "Full",
-                    "set": {
-                        "fefw/reflections": "full"
-                    }
-                },
-                {
-                    "label": "Reduced",
-                    "set": {
-                        "fefw/reflections": "reduced"
-                    }
-                },
-                {
-                    "label": "Off",
-                    "set": {
-                        "fefw/reflections": "off"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "ambient_occlusion",
-            "label": "Ambient occlusion",
-            "help": "Applies at the next start.",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "fefw/ambient_occlusion": "1"
-            },
-            "choices": [
-                {
-                    "label": "On",
-                    "set": {
-                        "fefw/ambient_occlusion": "1"
-                    }
-                },
-                {
-                    "label": "Off",
-                    "set": {
-                        "fefw/ambient_occlusion": "0"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "crowd_detail",
-            "label": "Crowd detail",
-            "help": "Applies at the next start.",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "fefw/crowd_detail": "full"
-            },
-            "choices": [
-                {
-                    "label": "Full",
-                    "set": {
-                        "fefw/crowd_detail": "full"
-                    }
-                },
-                {
-                    "label": "Reduced",
-                    "set": {
-                        "fefw/crowd_detail": "reduced"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "scenery_detail",
-            "label": "Scenery detail",
-            "help": "Applies at the next start.",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "fefw/scenery_detail": "full"
-            },
-            "choices": [
-                {
-                    "label": "Full",
-                    "set": {
-                        "fefw/scenery_detail": "full"
-                    }
-                },
-                {
-                    "label": "Reduced",
-                    "set": {
-                        "fefw/scenery_detail": "reduced"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "npc_distance",
-            "label": "Hub NPC draw distance",
-            "help": "Multiplies hub townspeople model limit, distance, and draw budget (1 = game default). Higher values use more CPU and memory. Applies at the next start.",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "fefw/npc_distance": "1"
-            },
-            "slider": {
-                "key": "fefw/npc_distance",
-                "min": 1,
-                "max": 4,
-                "step": 0.5,
-                "format": "%g"
-            }
-        },
-        {
-            "id": "texture_detail",
-            "label": "Texture detail",
-            "help": "Pick Half if the game slows down in big areas. Applies at the next start.",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "gfx/texture_detail": "auto"
-            },
-            "choices": [
-                {
-                    "label": "Automatic (half under 9 GB video memory)",
-                    "set": {
-                        "gfx/texture_detail": "auto"
-                    }
-                },
-                {
-                    "label": "Full",
-                    "set": {
-                        "gfx/texture_detail": "full"
-                    }
-                },
-                {
-                    "label": "Half (about 2 GB less video memory)",
-                    "set": {
-                        "gfx/texture_detail": "half"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "astc_bc",
-            "label": "Compact textures",
-            "help": "Stores opaque ASTC textures as BC1 instead of BC7, saving ~1 GB of video memory with slight loss on smooth gradients. Applies at the next start.",
-            "group": "Picture",
-            "advanced": true,
-            "defaults": {
-                "gfx/astc_bc": "auto"
-            },
-            "choices": [
-                {
-                    "label": "Automatic (on under 7 GB video memory)",
-                    "set": {
-                        "gfx/astc_bc": "auto"
-                    }
-                },
-                {
-                    "label": "Off (BC7)",
-                    "set": {
-                        "gfx/astc_bc": "off"
-                    }
-                },
-                {
-                    "label": "On (BC1 for opaque)",
-                    "set": {
-                        "gfx/astc_bc": "bc1"
                     }
                 }
             ]
@@ -681,10 +414,275 @@
             ]
         },
         {
+            "id": "shadow_size",
+            "label": "Shadow map size",
+            "help": "Base shadow resolution. Higher is sharper but costs GPU time and video memory (8192 uses ~1.3 GB extra).",
+            "group": "Detail",
+            "advanced": true,
+            "defaults": {
+                "fefw/shadow_size": "2048"
+            },
+            "choices": [
+                {
+                    "label": "1024",
+                    "set": {
+                        "fefw/shadow_size": "1024"
+                    }
+                },
+                {
+                    "label": "2048 (console)",
+                    "set": {
+                        "fefw/shadow_size": "2048"
+                    }
+                },
+                {
+                    "label": "4096",
+                    "set": {
+                        "fefw/shadow_size": "4096"
+                    }
+                },
+                {
+                    "label": "8192",
+                    "set": {
+                        "fefw/shadow_size": "8192"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "reflections",
+            "label": "Reflections",
+            "help": "Screen-space reflections on floors and water. Reduced takes 8 rays instead of 32 and mostly helps in hubs.",
+            "group": "Detail",
+            "advanced": true,
+            "defaults": {
+                "fefw/reflections": "full"
+            },
+            "choices": [
+                {
+                    "label": "Full",
+                    "set": {
+                        "fefw/reflections": "full"
+                    }
+                },
+                {
+                    "label": "Reduced",
+                    "set": {
+                        "fefw/reflections": "reduced"
+                    }
+                },
+                {
+                    "label": "Off",
+                    "set": {
+                        "fefw/reflections": "off"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "ambient_occlusion",
+            "label": "Ambient occlusion",
+            "help": "Soft shading in corners. Off saves GPU time everywhere, with flatter lighting.",
+            "group": "Detail",
+            "advanced": true,
+            "defaults": {
+                "fefw/ambient_occlusion": "1"
+            },
+            "choices": [
+                {
+                    "label": "On",
+                    "set": {
+                        "fefw/ambient_occlusion": "1"
+                    }
+                },
+                {
+                    "label": "Off",
+                    "set": {
+                        "fefw/ambient_occlusion": "0"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "crowd_detail",
+            "label": "Crowd detail",
+            "help": "Reduced switches crowd characters to simpler models sooner in busy towns and battles.",
+            "group": "Detail",
+            "advanced": true,
+            "defaults": {
+                "fefw/crowd_detail": "full"
+            },
+            "choices": [
+                {
+                    "label": "Full",
+                    "set": {
+                        "fefw/crowd_detail": "full"
+                    }
+                },
+                {
+                    "label": "Reduced",
+                    "set": {
+                        "fefw/crowd_detail": "reduced"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "scenery_detail",
+            "label": "Scenery detail",
+            "help": "Reduced switches distant scenery to simpler models sooner.",
+            "group": "Detail",
+            "advanced": true,
+            "defaults": {
+                "fefw/scenery_detail": "full"
+            },
+            "choices": [
+                {
+                    "label": "Full",
+                    "set": {
+                        "fefw/scenery_detail": "full"
+                    }
+                },
+                {
+                    "label": "Reduced",
+                    "set": {
+                        "fefw/scenery_detail": "reduced"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "quality",
+            "label": "Effect profile",
+            "help": "Handheld uses lighter post-processing effects for slower GPUs (also set by the Low preset).",
+            "group": "Detail",
+            "advanced": true,
+            "defaults": {
+                "fefw/quality": "docked"
+            },
+            "choices": [
+                {
+                    "label": "Docked (console)",
+                    "set": {
+                        "fefw/quality": "docked"
+                    }
+                },
+                {
+                    "label": "Handheld (lighter)",
+                    "set": {
+                        "fefw/quality": "handheld"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "npc_distance",
+            "label": "Hub NPC draw distance",
+            "help": "Multiplies hub townspeople model limit, distance, and draw budget (1x = game default). Higher values use more CPU and memory.",
+            "group": "Detail",
+            "advanced": true,
+            "defaults": {
+                "fefw/npc_distance": "1"
+            },
+            "choices": [
+                {
+                    "label": "Console (1x)",
+                    "set": {
+                        "fefw/npc_distance": "1"
+                    }
+                },
+                {
+                    "label": "1.5x",
+                    "set": {
+                        "fefw/npc_distance": "1.5"
+                    }
+                },
+                {
+                    "label": "2x",
+                    "set": {
+                        "fefw/npc_distance": "2"
+                    }
+                },
+                {
+                    "label": "3x",
+                    "set": {
+                        "fefw/npc_distance": "3"
+                    }
+                },
+                {
+                    "label": "4x",
+                    "set": {
+                        "fefw/npc_distance": "4"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "texture_detail",
+            "label": "Texture detail",
+            "help": "Pick Half if the game slows down in big areas.",
+            "group": "Video memory",
+            "advanced": true,
+            "defaults": {
+                "gfx/texture_detail": "auto"
+            },
+            "choices": [
+                {
+                    "label": "Automatic (half under 9 GB video memory)",
+                    "set": {
+                        "gfx/texture_detail": "auto"
+                    }
+                },
+                {
+                    "label": "Full",
+                    "set": {
+                        "gfx/texture_detail": "full"
+                    }
+                },
+                {
+                    "label": "Half (about 2 GB less video memory)",
+                    "set": {
+                        "gfx/texture_detail": "half"
+                    }
+                }
+            ]
+        },
+        {
+            "id": "astc_bc",
+            "label": "Compact textures",
+            "help": "Stores opaque ASTC textures as BC1 instead of BC7, saving ~1 GB of video memory with slight banding on smooth gradients.",
+            "group": "Video memory",
+            "advanced": true,
+            "defaults": {
+                "gfx/astc_bc": "auto"
+            },
+            "choices": [
+                {
+                    "label": "Automatic (on under 7 GB video memory)",
+                    "set": {
+                        "gfx/astc_bc": "auto"
+                    }
+                },
+                {
+                    "label": "Off (BC7)",
+                    "set": {
+                        "gfx/astc_bc": "off"
+                    }
+                },
+                {
+                    "label": "On (BC1 for opaque)",
+                    "set": {
+                        "gfx/astc_bc": "bc1"
+                    }
+                }
+            ]
+        },
+        {
             "id": "jc2_mouse",
             "label": "Mouse controls",
             "help": "Moving or clicking the mouse switches the game to its mouse controls; a key or the controller switches back.",
-            "group": "Input",
+            "group": "Controls",
+            "advanced": true,
             "defaults": {
                 "input/jc2_mouse": "auto"
             },

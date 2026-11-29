@@ -55,9 +55,20 @@ inline bool on(const std::string& v) {
     const std::string l = lower(v);
     return !(l == "0" || l == "false" || l == "off" || l == "no");
 }
-// Compares by meaning: render_ratio and shadow_size as numbers, ambient_occlusion as a switch, the rest as text in any case.
+// Compares by meaning: render_ratio (0 == 0.5), shadow_size (0 == 2048), quality (console == docked), ambient_occlusion as a switch, the rest as text.
 inline bool same(int key, const std::string& have, const char* want) {
-    if (key == 0 || key == 1) return std::atof(have.c_str()) == std::atof(want);
+    if (key == 0) {
+        const double a = std::atof(have.c_str()), b = std::atof(want);
+        return (a == 0.0 ? 0.5 : a) == (b == 0.0 ? 0.5 : b);
+    }
+    if (key == 1) {
+        const double a = std::atof(have.c_str()), b = std::atof(want);
+        return (a == 0.0 ? 2048.0 : a) == (b == 0.0 ? 2048.0 : b);
+    }
+    if (key == 2) {
+        const std::string a = lower(have), b = lower(want);
+        return (a == "console" ? "docked" : a) == (b == "console" ? "docked" : b);
+    }
     if (key == 4) return on(have) == (want[0] == '1');
     return lower(have) == want;
 }

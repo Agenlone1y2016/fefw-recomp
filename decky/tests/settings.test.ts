@@ -2,7 +2,7 @@
 // The panel's choice of settings: node --test tests/*.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { allSettings, groupedSettings, shownSettings, type SettingsList } from "../src/settings.ts";
+import { allSettings, groupedSettings, partitionedSettings, shownSettings, type SettingsList } from "../src/settings.ts";
 
 const choice = (label: string, available = true, download: string | null = null) => ({ label, available, download });
 const list: SettingsList = {
@@ -14,7 +14,7 @@ const list: SettingsList = {
       choice("AMD FSR 3 (needs AMD's files)", true, "fsr"),
       choice("Intel XeSS (needs libxess.dll)", false),
     ] },
-    { id: "reflections", label: "Reflections", help: "Water and floor reflections.", current: null, choices: [choice("Full"), choice("Off")] },
+    { id: "reflections", label: "Reflections", help: "Water and floor reflections.", advanced: true, current: null, choices: [choice("Full"), choice("Off")] },
     { id: "preset", label: "Graphics preset", current: null, choices: [choice("Low"), choice("High")] },
     { id: "npc_distance", label: "Hub NPC draw distance", current: null, choices: [] },
   ],
@@ -62,19 +62,48 @@ test("groupedSettings follows the manifest's groups, in its order", () => {
   const groups = groupedSettings({
     consent: {},
     settings: [
-      { id: "preset", label: "Preset", group: "Picture", current: null, choices: two },
+      { id: "preset", label: "Preset", group: "Graphics", current: null, choices: two },
       { id: "fps_target", label: "Frame rate", group: "Frame rate", current: null, choices: two },
-      { id: "upscaler", label: "Upscaler", group: "Picture", current: null, choices: two },
+      { id: "upscaler", label: "Upscaler", group: "Graphics", current: null, choices: two },
       { id: "future_opt", label: "Future option", current: null, choices: two },
-      { id: "single", label: "Single", group: "Input", current: null, choices: [choice("Only")] },
+      { id: "single", label: "Single", group: "Controls", current: null, choices: [choice("Only")] },
     ],
   });
   assert.deepEqual(
     groups.map((g) => [g.title, g.settings.map((s) => s.id)]),
     [
-      ["Picture", ["preset", "upscaler"]],
+      ["Graphics", ["preset", "upscaler"]],
       ["Frame rate", ["fps_target"]],
       ["Settings", ["future_opt"]],
     ],
   );
+});
+
+test("partitionedSettings splits basic and advanced groups and carries disabledReason", () => {
+  const two = [choice("A"), choice("B")];
+  const part = partitionedSettings({
+    consent: {},
+    settings: [
+      { id: "preset", label: "Preset", group: "Graphics", current: "A", choices: two },
+      { id: "output", label: "Output", group: "Display", current: "A", choices: two },
+      { id: "ultrawide", label: "Ultrawide", group: "Display", advanced: true, disabled_reason: "16:9 only", current: "A", choices: two },
+      { id: "shadow_size", label: "Shadows", group: "Detail", advanced: true, current: "A", choices: two },
+    ],
+  });
+  assert.deepEqual(
+    part.basic.map((g) => [g.title, g.settings.map((s) => s.id)]),
+    [
+      ["Graphics", ["preset"]],
+      ["Display", ["output"]],
+    ],
+  );
+  assert.deepEqual(
+    part.advanced.map((g) => [g.title, g.settings.map((s) => s.id)]),
+    [
+      ["Display", ["ultrawide"]],
+      ["Detail", ["shadow_size"]],
+    ],
+  );
+  assert.equal(part.advanced[0].settings[0].disabledReason, "16:9 only");
+  assert.equal(part.advanced[1].settings[0].disabledReason, null);
 });
