@@ -59,9 +59,6 @@ const TABS = [
           // one choice over the game's two switches ([fefw] fps60 and fps120; 120 wins when both are on)
           { id: 'fps_target', type: 'rate', label: 'settings.fpsTarget.label', sec: 'fefw', keys: ['fps60', 'fps120'],
             options: [['30', 'settings.fpsTarget.30'], ['60', 'settings.fpsTarget.60'], ['120', 'settings.fpsTarget.120']], hint: 'settings.fpsTarget.hint' },
-          { id: 'smooth_step', type: 'toggle', label: 'settings.smoothStep.label', sec: 'fefw', key: 'smooth_step', def: '0', hint: 'settings.smoothStep.hint' },
-          { id: 'fps_limit', type: 'autonum', label: 'settings.fpsLimit.label', file: 'controls', sec: 'display', key: 'fps_limit', def: 'auto',
-            min: 0, max: 1000, numDefault: 60, unit: 'settings.fpsLimit.unit', autoLabel: 'settings.fpsLimit.auto', hint: 'settings.fpsLimit.hint' },
           { id: 'vsync', type: 'toggle', label: 'settings.vsync.label', file: 'controls', sec: 'display', key: 'vsync', def: '1' },
         ],
       },
@@ -312,6 +309,15 @@ export async function render(el, ctx) {
   const keyOf = (f, k) => (f.file === 'config' ? k : `${f.sec}.${k}`);
   const get = (f, k, def) => files[f.file][keyOf(f, k)] ?? def;
   const fixedRender = String(files.game['fefw.render'] ?? '').trim() !== '';
+  const readCustomFpsLimit = () => {
+    if (!data.controls_exists) return '';
+    for (const k of ['display.fps_limit', 'display.fps_cap']) {
+      const raw = String(files.controls[k] ?? '').trim();
+      if (raw && raw.toLowerCase() !== 'auto') return raw;
+    }
+    return '';
+  };
+  let customFpsLimit = readCustomFpsLimit();
 
   // ----- model: one UI value per field -----
   const READ = {
@@ -397,6 +403,22 @@ export async function render(el, ctx) {
     const s = t(k);
     return s === k || s === t(f.hint) ? '' : s;
   };
+  const fpsLimitPromptHtml = () => {
+    if (!customFpsLimit) return '';
+    const value = customFpsLimit === '0'
+      ? t('settings.fpsLimitPrompt.unlimited')
+      : /^\d+$/.test(customFpsLimit) ? `${customFpsLimit} fps` : customFpsLimit;
+    return `
+      <div class="field-banner">
+        <div class="banner info">
+          ${icon('info')}
+          <div class="banner-body">
+            <span>${esc(t('settings.fpsLimitPrompt.text', { value }))}</span>
+            <button class="btn" data-fps-limit-auto>${esc(t('settings.fpsLimitPrompt.button'))}</button>
+          </div>
+        </div>
+      </div>`;
+  };
   const fieldHtml = (f) => {
     const short = shortOf(f);
     const open = openHints.has(f.id);
@@ -413,6 +435,7 @@ export async function render(el, ctx) {
       </div>
       <div class="control">${CONTROL[f.type](f, model[f.id])}</div>
       ${short ? `<div class="hint-full" id="hint-${f.id}" ${open ? '' : 'hidden'}>${esc(t(f.hint))}</div>` : ''}
+      ${f.id === 'fps_target' ? fpsLimitPromptHtml() : ''}
       ${f.status ? `<div class="fetch" data-fetch="${f.status}"></div>` : ''}
     </div>`;
   };
@@ -721,6 +744,25 @@ export async function render(el, ctx) {
         }
       }),
     );
+    el.querySelector('[data-fps-limit-auto]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      const edits = [{ file: 'controls', section: 'display', key: 'fps_limit', value: 'auto' }];
+      if ('display.fps_cap' in files.controls) {
+        edits.push({ file: 'controls', section: 'display', key: 'fps_cap', value: 'auto' });
+      }
+      try {
+        await api('write_settings', { edits });
+        files.controls['display.fps_limit'] = 'auto';
+        if ('display.fps_cap' in files.controls) files.controls['display.fps_cap'] = 'auto';
+        customFpsLimit = '';
+        toast(t('settings.fpsLimitPrompt.done'), 'ok');
+        if (live()) draw();
+      } catch (e) {
+        btn.disabled = false;
+        toast(errText(e), 'error');
+      }
+    });
     el.querySelector('#revert').addEventListener('click', () => {
       for (const f of all) model[f.id] = JSON.parse(orig[f.id]);
       draw();

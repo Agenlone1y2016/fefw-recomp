@@ -173,7 +173,7 @@ struct DisplaySettings {
     bool vsync = false;            // false: no forced vsync (immediate / mailbox, VRR friendly) with the frame cap below
     // [display] fps_limit (older name fps_cap): 0 = unlimited (with vsync on: mailbox presents), -1 = auto (the display's refresh rate),
     // else the cap; with vsync on, a cap only applies when it is below the refresh rate
-    int fps_cap = 60;
+    int fps_cap = -1;
     int width = 1280, height = 720;    // windowed client size, remembered
     bool keep_aspect = true;       // letterbox instead of stretching
     // ---- S10 display options (play_display.h). The first four only apply at the next start: the game builds its render targets once.

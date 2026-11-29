@@ -619,8 +619,8 @@
         },
         {
             "id": "fps_target",
-            "label": "Frame rate target",
-            "help": "The game runs at 30 on the console. 120 fps needs a fast CPU.",
+            "label": "Gameplay frame rate",
+            "help": "Real frames per second the game simulates and renders. 30 matches the console; 60 is smoother; 120 needs a fast CPU and a 120 Hz or higher display. With frame generation on, extra frames are inserted between these, so the displayed frame rate is higher.",
             "group": "Frame rate",
             "defaults": {
                 "fefw/fps60": "0",
@@ -646,30 +646,6 @@
                     "set": {
                         "fefw/fps60": "0",
                         "fefw/fps120": "1"
-                    }
-                }
-            ]
-        },
-        {
-            "id": "smooth_step",
-            "label": "Exact game clock",
-            "help": "Keeps game time exact when frame times vary.",
-            "group": "Frame rate",
-            "advanced": true,
-            "defaults": {
-                "fefw/smooth_step": "0"
-            },
-            "choices": [
-                {
-                    "label": "Off",
-                    "set": {
-                        "fefw/smooth_step": "0"
-                    }
-                },
-                {
-                    "label": "On",
-                    "set": {
-                        "fefw/smooth_step": "1"
                     }
                 }
             ]

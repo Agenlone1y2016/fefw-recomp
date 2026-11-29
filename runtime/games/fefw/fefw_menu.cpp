@@ -105,7 +105,6 @@ constexpr IniKey kIni[] = {
     {"fefw", "npc_distance", "1", Norm::Number, true, "NPC limit"},
     {"fefw", "fps60", "0", Norm::Bool, true, "60 fps"},
     {"fefw", "fps120", "0", Norm::Bool, true, "120 fps"},
-    {"fefw", "smooth_step", "auto", Norm::Text, true, "smooth time step"},
     {"fefw", "frame_fixes", "1", Norm::Bool, false, "frame-rate fixes"},
     {"fefw", "clock_log", "10", Norm::Number, false, "game clock log"},
     {"dlss", "upscaler", "taau", Norm::Text, true, "upscaler"},
@@ -974,8 +973,8 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
         const IniKey& k60 = *ini_key("fefw", "fps60");
         const IniKey& k120 = *ini_key("fefw", "fps120");
         row(m, "Gameplay frame rate", When::Restart,
-            "30 is the game's own. 60 runs gameplay at 60 at the right speed. 120 needs a frame limit of 120 or more and a fast PC. "
-            "Frame-rate fixes below keep frame-counted effects at their 30 fps speed.");
+            "Real frames per second the game simulates and renders. 30 matches the console; 60 is smoother; 120 needs a fast CPU and a 120 Hz or higher display. "
+            "With frame generation on, extra frames are inserted between these, so the displayed frame rate is higher.");
         if (!(ini_env(k60) || ini_env(k120))) {
             const auto is_on = [](const IniKey& k) { return normalized(k, ini_now(k)) == "1"; };
             int idx = is_on(k120) ? 2 : is_on(k60) ? 1 : 0;
@@ -992,11 +991,6 @@ void framerate_page(UiHost& host, Menu& m, const play::LiveStatus& live, gfx::Ov
         } else {
             ImGui::TextDisabled(tr("set by the environment (%s / %s)"), config_env_name("fefw", "fps60").c_str(), config_env_name("fefw", "fps120").c_str());
         }
-        constexpr const char* kSmooth[] = {"Auto (on at 60 and 120)", "On", "Off"};
-        constexpr const char* kSmoothVals[] = {"auto", "1", "0"};
-        ini_combo_row(m, *ini_key("fefw", "smooth_step"), "Smooth time step",
-                      "Keeps the game clock exact when frames are uneven: the game's step plus a quarter of the time it still owes.", kSmooth,
-                      kSmoothVals, 3);
         const IniKey& kfix = *ini_key("fefw", "frame_fixes");
         row(m, "Frame-rate fixes", When::Live,
             "At 60 and 120 fps: physics, capes and hair, cutscene shakes, map markers, menu animations and dialogue typing that count frames move at "
