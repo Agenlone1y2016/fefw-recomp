@@ -319,6 +319,7 @@ class Controller:
         self._mods_rev = 0  # bumped whenever self.mods changes, so watch() can omit large base64 thumbnails
         self._mods_lock = asyncio.Lock()  # serializes --mods-list reads with mod mutations
         self._install_sessions = {}  # session_id -> install_dir it was inspected against
+        self._mod_downloading = False  # allows at most one remote mod download at a time
         self.job = None
         self.result = None
         self.error = None
@@ -622,9 +623,11 @@ class Controller:
             "files": answer.get("files") or [],
         }
 
-    async def download_mod(self, item, file, on_progress=None):
+    async def download_mod(self, item, file, on_progress=None, download_id=""):
         if self.job:
             raise LauncherError("Wait for the running job to finish.")
+        if self._mod_downloading:
+            raise LauncherError("Another mod download is already in progress.")
         if not self.install_dir:
             raise LauncherError("Choose the game's folder first.")
         folder = self.install_dir
@@ -633,13 +636,18 @@ class Controller:
         def handle_progress(line):
             if on_progress:
                 on_progress({
+                    "download_id": str(download_id or ""),
                     "file_id": line.get("file_id") or (file.get("id") if isinstance(file, dict) else ""),
                     "done": int(line.get("done") or 0),
                     "total": int(line.get("total") or 0),
                     "message": line.get("message") or "",
                 })
 
-        answer = await self._run(self._new("--mods-download", NO_DISPLAY, [payload]), handle_progress, timeout=None)
+        self._mod_downloading = True
+        try:
+            answer = await self._run(self._new("--mods-download", NO_DISPLAY, [payload]), handle_progress, timeout=None)
+        finally:
+            self._mod_downloading = False
         if answer.get("state") != "done":
             raise LauncherError(answer.get("message") or "Could not download mod.")
         session_id = answer["session_id"]

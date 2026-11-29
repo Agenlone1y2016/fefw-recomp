@@ -10,6 +10,7 @@ import {
   formatCount,
   initialInstallDraft,
   installedStatusFor,
+  mergeBrowseItems,
   modBadges,
   sanitizeFolderName,
   stripFolderPrefixes,
@@ -220,4 +221,26 @@ test("formatCount and installedStatusFor detect installed mods and updates", () 
     installedStatusFor({ source: "gamebanana", id: "999", version: "1.0", updated_at: 1000 }, installed),
     { installed: false, updateAvailable: false, folder: null },
   );
+
+  // mergeBrowseItems deduplicates Featured GameBanana wrappers on later pages
+  const featured = {
+    source: "registry",
+    id: "featured-501",
+    gamebanana_id: "501",
+    name: "Featured Portraits",
+    author: "Team",
+    version: "1.0",
+    category: null,
+    summary: "",
+    thumbnail_url: null,
+    page_url: "https://gamebanana.com/mods/501",
+    updated_at: 1000,
+    downloads: 10,
+    likes: 2,
+    views: 50,
+  };
+  const gbDup = { ...featured, source: "gamebanana", id: "501", name: "GB Portraits" };
+  const gbNew = { ...featured, source: "gamebanana", id: "777", gamebanana_id: "777", name: "Other Mod" };
+  const merged = mergeBrowseItems([featured], [gbDup, gbNew]);
+  assert.deepEqual(merged.map((m) => `${m.source}:${m.id}`), ["registry:featured-501", "gamebanana:777"]);
 });

@@ -842,9 +842,12 @@ class Mods(Case):
         self.assertEqual(detail["description"], "Full text")
 
         seen = []
-        preview = await self.controller.download_mod(item, file_obj, on_progress=seen.append)
+        preview = await self.controller.download_mod(item, file_obj, on_progress=seen.append, download_id="dl-7")
         self.assertEqual(preview["session_id"], "s-dl-1")
-        self.assertEqual(seen, [{"file_id": "f-1", "done": 500, "total": 1000, "message": "Downloading portraits.zip"}])
+        self.assertEqual(
+            seen,
+            [{"download_id": "dl-7", "file_id": "f-1", "done": 500, "total": 1000, "message": "Downloading portraits.zip"}],
+        )
 
 
 class Display(unittest.TestCase):

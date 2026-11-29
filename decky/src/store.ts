@@ -97,7 +97,7 @@ export const modDetail = callable<
   { detail: BrowseModDetail | null; error: string | null }
 >("mod_detail");
 export const downloadMod = callable<
-  [item: BrowseModItem, file: BrowseFile],
+  [item: BrowseModItem, file: BrowseFile, download_id: string],
   { preview: InstallPreview | null; error: string | null }
 >("download_mod");
 export const download = callable<[kind: string, setting: string, choice: string], State>("download");

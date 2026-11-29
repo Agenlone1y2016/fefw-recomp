@@ -127,10 +127,42 @@ export interface BrowseModDetail {
 }
 
 export interface ModDownloadProgress {
+  download_id?: string;
   file_id: string;
   done: number;
   total: number;
   message?: string;
+}
+
+/**
+ * Appends a new page of browse results while deduplicating against existing entries
+ * by both `(source, id)` and GameBanana ID so Featured mods never reappear on later pages.
+ */
+export function mergeBrowseItems(
+  existing: readonly BrowseModItem[],
+  incoming: readonly BrowseModItem[],
+): BrowseModItem[] {
+  const seenKeys = new Set<string>();
+  const seenGbIds = new Set<string>();
+  const gbIdOf = (item: BrowseModItem): string | null =>
+    item.gamebanana_id || (item.source === "gamebanana" ? item.id : null);
+
+  const out: BrowseModItem[] = [];
+  for (const item of existing) {
+    seenKeys.add(`${item.source}:${item.id}`);
+    const gb = gbIdOf(item);
+    if (gb) seenGbIds.add(gb);
+    out.push(item);
+  }
+  for (const item of incoming) {
+    const key = `${item.source}:${item.id}`;
+    const gb = gbIdOf(item);
+    if (seenKeys.has(key) || (gb && seenGbIds.has(gb))) continue;
+    seenKeys.add(key);
+    if (gb) seenGbIds.add(gb);
+    out.push(item);
+  }
+  return out;
 }
 
 export function formatCount(n: number): string {

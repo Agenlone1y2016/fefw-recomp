@@ -28,6 +28,7 @@ import {
   formatBytes,
   formatCount,
   installedStatusFor,
+  mergeBrowseItems,
   type BrowseFile,
   type BrowseModDetail,
   type BrowseModItem,
@@ -53,6 +54,7 @@ const SORT_OPTIONS = [
 
 const COMPACT_BTN = { width: "auto", minWidth: "unset", whiteSpace: "nowrap" as const };
 const DESC_COLLAPSE_CHARS = 260;
+let nextDownloadSeq = 1;
 
 function truncateDescription(text: string): { shown: string; truncated: boolean } {
   const trimmed = text.trim();
@@ -97,6 +99,7 @@ function BrowseDetailModal({
   const [descExpanded, setDescExpanded] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [progress, setProgress] = useState<ModDownloadProgress | null>(null);
+  const activeDownloadReqRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
   const topAnchorRef = useRef<HTMLDivElement | null>(null);
 
@@ -141,6 +144,7 @@ function BrowseDetailModal({
   useEffect(() => {
     const listener = (prog: ModDownloadProgress) => {
       if (!mountedRef.current) return;
+      if (!activeDownloadReqRef.current || prog.download_id !== activeDownloadReqRef.current) return;
       setProgress(prog);
     };
     addEventListener<[ModDownloadProgress]>("fefw_mod_download_progress", listener);
@@ -155,10 +159,15 @@ function BrowseDetailModal({
 
   const handleDownload = async (file: BrowseFile) => {
     if (downloadingId || busyJob) return;
+    const reqId = `dl-${nextDownloadSeq++}`;
+    activeDownloadReqRef.current = reqId;
     setError(null);
     setDownloadingId(file.id);
-    setProgress({ file_id: file.id, done: 0, total: file.size_bytes, message: `Downloading ${file.name}` });
-    const res = await downloadMod(detail?.item ?? item, file);
+    setProgress({ download_id: reqId, file_id: file.id, done: 0, total: file.size_bytes, message: `Downloading ${file.name}` });
+    const res = await downloadMod(detail?.item ?? item, file, reqId);
+    if (activeDownloadReqRef.current === reqId) {
+      activeDownloadReqRef.current = null;
+    }
     if (!mountedRef.current) {
       if (res.preview) void discardModInstall(res.preview.session_id);
       return;
@@ -420,7 +429,7 @@ export function ModsBrowsePage() {
     const p = res.page;
     setPage(p.page);
     setHasMore(p.has_more);
-    setItems((prev) => (append ? [...prev, ...p.items] : p.items));
+    setItems((prev) => (append ? mergeBrowseItems(prev, p.items) : mergeBrowseItems([], p.items)));
     const warnings = [p.registry_error, p.gamebanana_error].filter(Boolean) as string[];
     setWarning(warnings.length > 0 ? warnings.join(" · ") : null);
   };

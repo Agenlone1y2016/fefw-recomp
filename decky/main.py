@@ -153,12 +153,12 @@ class Plugin:
         except fefw_launcher.LauncherError as e:
             return {"detail": None, "error": str(e)}
 
-    async def download_mod(self, item: dict, file: dict):
+    async def download_mod(self, item: dict, file: dict, download_id: str = ""):
         def on_progress(prog):
             asyncio.ensure_future(decky.emit("fefw_mod_download_progress", prog))
 
         try:
-            preview = await self.controller.download_mod(item, file, on_progress=on_progress)
+            preview = await self.controller.download_mod(item, file, on_progress=on_progress, download_id=download_id)
             return {"preview": preview, "error": None}
         except fefw_launcher.LauncherError as e:
             return {"preview": None, "error": str(e)}
