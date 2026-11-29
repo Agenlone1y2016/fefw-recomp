@@ -87,6 +87,38 @@ class Plugin:
             self.controller.error = str(e)
         return self._answer()
 
+    async def list_mods(self):
+        await self.controller.list_mods()
+        return self._answer()
+
+    async def toggle_mod(self, folder: str, enable: bool):
+        try:
+            await self.controller.toggle_mod(folder, enable)
+        except fefw_launcher.LauncherError as e:
+            self.controller.error = str(e)
+        return self._answer()
+
+    async def reorder_mods(self, folders: list):
+        try:
+            await self.controller.reorder_mods(folders)
+        except fefw_launcher.LauncherError as e:
+            self.controller.error = str(e)
+        return self._answer()
+
+    async def delete_mod(self, folder: str):
+        try:
+            await self.controller.delete_mod(folder)
+        except fefw_launcher.LauncherError as e:
+            self.controller.error = str(e)
+        return self._answer()
+
+    async def set_dll_mods(self, enabled: bool):
+        try:
+            await self.controller.set_dll_mods(enabled)
+        except fefw_launcher.LauncherError as e:
+            self.controller.error = str(e)
+        return self._answer()
+
     async def download(self, kind: str, setting: str, choice: str):
         return self._answer(lambda: self.controller.download(kind, setting, choice))
 

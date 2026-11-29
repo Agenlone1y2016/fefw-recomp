@@ -4,6 +4,7 @@ import { callable, FileSelectionType, openFilePicker } from "@decky/api";
 import { useSyncExternalStore } from "react";
 import { needsRebuild, playButtonKey, resolvePlayButton, type PlayButtonState } from "./play-button";
 import { askToUpdate, type DeckyRoutes, type PluginOffer } from "./self_update";
+import type { ModsSnapshot } from "./mods";
 import type { SettingsList } from "./settings";
 import { isShortcutAppId } from "./shortcuts";
 import type { SleepStatus, Timers } from "./sleep";
@@ -51,6 +52,7 @@ export interface State {
   status: InstallStatus | null;
   update: { newer: boolean; latest: UpdateRelease | null } | null;
   settings: SettingsList | null;
+  mods: ModsSnapshot | null;
   job: JobState | null;
   result: Result | null;
   error: string | null;
@@ -67,6 +69,11 @@ export const reread = callable<[], State>("reread");
 export const start = callable<[kind: "update" | "rebuild"], State>("start");
 export const cancel = callable<[], State>("cancel");
 export const setSetting = callable<[setting: string, choice: string], State>("set_setting");
+export const listMods = callable<[], State>("list_mods");
+export const toggleMod = callable<[folder: string, enable: boolean], State>("toggle_mod");
+export const reorderMods = callable<[folders: string[]], State>("reorder_mods");
+export const deleteMod = callable<[folder: string], State>("delete_mod");
+export const setDllMods = callable<[enabled: boolean], State>("set_dll_mods");
 export const download = callable<[kind: string, setting: string, choice: string], State>("download");
 export const setKeepAwake = callable<[on: boolean], State>("set_keep_awake");
 export const holdSleep = callable<[battery: number, ac: number], void>("hold_sleep");
@@ -197,6 +204,51 @@ export async function applySetting(setting: string, choice: string) {
   updateSnapshot({ saving: true });
   try {
     updateSnapshot({ state: await setSetting(setting, choice) });
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function refreshMods() {
+  updateSnapshot({ saving: true });
+  try {
+    updateSnapshot({ state: await listMods() });
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function applyToggleMod(folder: string, enable: boolean) {
+  updateSnapshot({ saving: true });
+  try {
+    updateSnapshot({ state: await toggleMod(folder, enable) });
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function applyReorderMods(folders: string[]) {
+  updateSnapshot({ saving: true });
+  try {
+    updateSnapshot({ state: await reorderMods(folders) });
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function applyDeleteMod(folder: string) {
+  updateSnapshot({ saving: true });
+  try {
+    updateSnapshot({ state: await deleteMod(folder) });
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function applySetDllMods(enabled: boolean) {
+  updateSnapshot({ saving: true });
+  try {
+    updateSnapshot({ state: await setDllMods(enabled) });
   } finally {
     updateSnapshot({ saving: false });
   }

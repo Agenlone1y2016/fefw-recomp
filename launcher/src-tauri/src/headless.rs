@@ -4,7 +4,7 @@
 //! one JSON object: any number with "event": "progress", then one with "event": "end" and "state": "done", "error" or "cancelled".
 //! Exit code 0 for "done", else 1. A line "cancel" on stdin stops --update or --rebuild.
 
-use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, settings, setup, steam, update, Config};
+use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, mods, settings, setup, steam, update, Config};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::BufRead;
@@ -34,11 +34,20 @@ pub enum Command {
         before_setup: bool,
         close_steam: bool,
     },
+    ModsList,
+    ModsToggle {
+        folder: String,
+        enable: String,
+    },
+    ModsReorder(String),
+    ModsDelete(String),
+    ModsSetDll(String),
 }
 
 pub fn command(args: &[String]) -> Option<Command> {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
+    let value2 = |i: usize| args.get(i + 2).cloned().unwrap_or_default();
     args.iter().enumerate().find_map(|(i, a)| match a.as_str() {
         "--status" => Some(Command::Status),
         "--check-update" => Some(Command::CheckUpdate),
@@ -48,6 +57,11 @@ pub fn command(args: &[String]) -> Option<Command> {
         "--set" => Some(Command::Set(value(i))),
         "--fetch-upscaler" => Some(Command::Fetch(value(i), flag("--accept-licence"))),
         "--add-to-steam" => Some(Command::AddToSteam { before_setup: flag("--before-setup"), close_steam: flag("--close-steam") }),
+        "--mods-list" => Some(Command::ModsList),
+        "--mods-toggle" => Some(Command::ModsToggle { folder: value(i), enable: value2(i) }),
+        "--mods-reorder" => Some(Command::ModsReorder(value(i))),
+        "--mods-delete" => Some(Command::ModsDelete(value(i))),
+        "--mods-set-dll" => Some(Command::ModsSetDll(value(i))),
         _ => None,
     })
 }
@@ -63,6 +77,11 @@ pub fn run(cmd: Command) -> i32 {
         Command::Set(pick) => set_setting(&cfg, &pick),
         Command::Fetch(kind, accepted) => fetch_upscaler(&cfg, &kind, accepted),
         Command::AddToSteam { before_setup, close_steam } => add_to_steam(&cfg, before_setup, close_steam),
+        Command::ModsList => mods_list(&cfg),
+        Command::ModsToggle { folder, enable } => mods_toggle(&cfg, &folder, &enable),
+        Command::ModsReorder(folders_json) => mods_reorder(&cfg, &folders_json),
+        Command::ModsDelete(folder) => mods_delete(&cfg, &folder),
+        Command::ModsSetDll(enabled) => mods_set_dll(&cfg, &enabled),
     });
     let end = result.unwrap_or_else(|message| json!({ "state": "error", "message": message }));
     let code = if end["state"] == "done" { 0 } else { 1 };
@@ -464,6 +483,73 @@ fn add_to_steam(cfg: &Config, before_setup: bool, close_steam: bool) -> Result<V
     Ok(json!({ "state": "done", "message": message, "steam_shortcuts": steam::shortcut_ids(&exe) }))
 }
 
+fn parse_bool_flag(raw: &str, usage: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        _ => Err(usage.into()),
+    }
+}
+
+fn mods_snapshot_value(cfg: &Config) -> Result<Value, String> {
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let setup_paths = crate::paths(cfg).ok();
+    let snap = mods::list_mods(&game_dir, setup_paths.as_ref());
+    let mut val = serde_json::to_value(snap).map_err(|e| format!("cannot serialize mods: {e}"))?;
+    val["state"] = "done".into();
+    Ok(val)
+}
+
+fn mods_list(cfg: &Config) -> Result<Value, String> {
+    mods_snapshot_value(cfg)
+}
+
+fn mods_toggle(cfg: &Config, folder: &str, enable: &str) -> Result<Value, String> {
+    if folder.is_empty() {
+        return Err("--mods-toggle needs <folder> <on|off>.".into());
+    }
+    let on = parse_bool_flag(enable, "--mods-toggle needs <folder> <on|off>.")?;
+    let _lock = lock::acquire(&crate::exe_dir())?;
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let _guard = mods::write_lock();
+    mods::toggle_mod(&game_dir.join("mods"), folder, on)?;
+    mods_snapshot_value(cfg)
+}
+
+fn mods_reorder(cfg: &Config, folders_json: &str) -> Result<Value, String> {
+    let folders: Vec<String> = serde_json::from_str(folders_json).map_err(|e| format!("--mods-reorder needs a JSON array of folder names: {e}"))?;
+    let _lock = lock::acquire(&crate::exe_dir())?;
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let _guard = mods::write_lock();
+    mods::reorder_top_level(&game_dir.join("mods"), &folders)?;
+    mods_snapshot_value(cfg)
+}
+
+fn mods_delete(cfg: &Config, folder: &str) -> Result<Value, String> {
+    if folder.is_empty() {
+        return Err("--mods-delete needs <folder>.".into());
+    }
+    let _lock = lock::acquire(&crate::exe_dir())?;
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let _guard = mods::write_lock();
+    mods::delete_mod(&game_dir.join("mods"), folder)?;
+    mods_snapshot_value(cfg)
+}
+
+fn mods_set_dll(cfg: &Config, enabled: &str) -> Result<Value, String> {
+    let on = parse_bool_flag(enabled, "--mods-set-dll needs <on|off>.")?;
+    let _lock = lock::acquire(&crate::exe_dir())?;
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let _guard = mods::write_lock();
+    mods::set_dll_mods(&game_dir, on)?;
+    mods_snapshot_value(cfg)
+}
+
 /// The parts fefw_build.py runs, in order, each counting from 0 again: the build step's share is split between them, so that a part
 /// that cannot count (linking says 0 of 1 until it ends) starts where the one before ended instead of at the step's start.
 const BUILD_PARTS: [&str; 5] = ["verify", "lift", "compile", "link", "finish"];
@@ -608,6 +694,17 @@ mod tests {
         assert_eq!(command(&args(&["--set"])), Some(Command::Set(String::new())));
         assert_eq!(command(&args(&["--fetch-upscaler", "fsr"])), Some(Command::Fetch("fsr".into(), false)));
         assert_eq!(command(&args(&["--fetch-upscaler", "fsr", "--accept-licence"])), Some(Command::Fetch("fsr".into(), true)));
+        assert_eq!(command(&args(&["--mods-list"])), Some(Command::ModsList));
+        assert_eq!(
+            command(&args(&["--mods-toggle", "-01-camera", "on"])),
+            Some(Command::ModsToggle { folder: "-01-camera".into(), enable: "on".into() })
+        );
+        assert_eq!(command(&args(&["--mods-reorder", r#"["a","b"]"#])), Some(Command::ModsReorder(r#"["a","b"]"#.into())));
+        assert_eq!(command(&args(&["--mods-delete", "_02-old"])), Some(Command::ModsDelete("_02-old".into())));
+        assert_eq!(command(&args(&["--mods-set-dll", "on"])), Some(Command::ModsSetDll("on".into())));
+        assert_eq!(parse_bool_flag("on", "err"), Ok(true));
+        assert_eq!(parse_bool_flag("OFF", "err"), Ok(false));
+        assert!(parse_bool_flag("maybe", "err").is_err());
         // the window, and the setup RecompLauncher runs
         assert_eq!(command(&args(&[])), None);
         assert_eq!(command(&args(&["--game", "/dump"])), None);

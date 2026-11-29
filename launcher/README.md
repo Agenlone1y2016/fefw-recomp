@@ -36,6 +36,11 @@ the install the launcher is in, with the settings the window saved (`launcher.js
 | `--set <id>=<choice>` | Writes that choice into `fefw.ini`. The game reads it at its next start. | `message` |
 | `--add-to-steam [--before-setup] [--close-steam]` | The Play page's **Add to Steam** (Linux), with the library art. Refused while Steam runs unless `--close-steam`, which shuts it down and starts it again. `--before-setup`: also when `fefw.exe` is not built yet. | `message`, `steam_shortcuts` |
 | `--fetch-upscaler <fsr or xess> --accept-licence` | Downloads the vendor's files, as the Settings page's button does. Only for a player who was shown the `consent` text and accepted it. | `message` |
+| `--mods-list` | Lists installed mods in `<run folder>/mods`, their content types, conflicts, `.sites` errors, thumbnails, and `[fs] dll_mods`. | `mods_dir`, `dll_mods`, `rebuild_needed`, `exe_exists`, `mods` |
+| `--mods-toggle <folder> <on or off>` | Enables or disables an installed mod via the `_` / `-` folder prefix. | Same snapshot fields as `--mods-list` |
+| `--mods-reorder <json array>` | Reorders top-level mods by rewriting numeric folder prefixes. | Same snapshot fields as `--mods-list` |
+| `--mods-delete <folder>` | Removes an installed mod folder inside `<run folder>/mods`. | Same snapshot fields as `--mods-list` |
+| `--mods-set-dll <on or off>` | Sets `[fs] dll_mods` in `fefw.ini`. | Same snapshot fields as `--mods-list` |
 
 - Every line on stdout is a JSON object with `event` and `api` (this interface's version, 1). `--update`, `--rebuild` and `--fetch-upscaler` print
   `"event": "progress"` lines (`phase`, `done`, `total`, `message`; `--rebuild` also `fraction`, 0 to 1). Every command ends with one

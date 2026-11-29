@@ -12,6 +12,7 @@ import { ConfirmModal, createReactTreePatcher, findInReactTree, showModal } from
 import { cloneElement, useContext, type ComponentType, type Context, type ReactElement, type ReactNode } from "react";
 import { FaHammer, FaTimes } from "react-icons/fa";
 import { AboutTab, SettingsTab, SetupTab } from "./game-tabs";
+import { ModsTab } from "./mods-tab";
 import { ProgressTrack } from "./progress-bar";
 import { ACTIVITY_TAB_ID, replaceTabStrip, toUnsignedAppId } from "./shortcuts";
 import type { SleepStatus } from "./sleep";
@@ -26,6 +27,7 @@ import {
   usePlayButtonKey,
 } from "./store";
 
+const MODS_TAB_ID = "FefwMods";
 const SETTINGS_TAB_ID = "FefwSettings";
 const ABOUT_TAB_ID = "FefwAbout";
 
@@ -106,6 +108,7 @@ function createTabsPatcher(sleep: () => SleepStatus) {
         }
         const replacementTabs: Tab[] = [
           { id: ACTIVITY_TAB_ID, title: "Setup", content: <SetupTab sleep={sleep} /> },
+          { id: MODS_TAB_ID, title: "Mods", content: <ModsTab sleep={sleep} /> },
           { id: SETTINGS_TAB_ID, title: "Settings", content: <SettingsTab sleep={sleep} /> },
           { id: ABOUT_TAB_ID, title: hasUpdateAvailable() ? "About •" : "About", content: <AboutTab sleep={sleep} /> },
         ];

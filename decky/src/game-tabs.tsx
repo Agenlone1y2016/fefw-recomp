@@ -96,7 +96,7 @@ function clipHorizontalOverflow(el: HTMLElement | null): () => void {
   return () => {};
 }
 
-function TabContainer({ children }: { children: ReactNode }) {
+export function TabContainer({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => retainPolling("page"), []);
@@ -111,7 +111,7 @@ function TabContainer({ children }: { children: ReactNode }) {
   );
 }
 
-function JobProgress({ state, sleep }: { state: State; sleep: () => SleepStatus }) {
+export function JobProgress({ state, sleep }: { state: State; sleep: () => SleepStatus }) {
   const job = state.job;
   if (!job) return null;
   const pct = job.fraction !== null ? Math.max(0, Math.min(100, Math.round(job.fraction * 100))) : null;

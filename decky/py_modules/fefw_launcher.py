@@ -24,8 +24,18 @@ LOADER_VARIABLES = ("LD_LIBRARY_PATH", "LD_PRELOAD", "PYTHONHOME", "PYTHONPATH",
 DISPLAY_VARIABLES = ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "GAMESCOPE_WAYLAND_DISPLAY")
 # For the questions: with WAYLAND_DISPLAY unset a window toolkit still tries the session's wayland-0, so a name that is not there.
 NO_DISPLAY = {"WAYLAND_DISPLAY": "fefw-plugin-no-display"}
-QUESTIONS = ("--status", "--check-update", "--settings", "--set")  # these do not listen for "cancel"
-LINE_LIMIT = 4 * 1024 * 1024  # the release notes come as one line
+QUESTIONS = (
+    "--status",
+    "--check-update",
+    "--settings",
+    "--set",
+    "--mods-list",
+    "--mods-toggle",
+    "--mods-reorder",
+    "--mods-delete",
+    "--mods-set-dll",
+)  # these do not listen for "cancel"
+LINE_LIMIT = 32 * 1024 * 1024  # the release notes and mod list (with thumbnails) come as one line
 QUERY_TIMEOUT = 120.0
 # The shader preparation runs the game. A display that does not work can leave it waiting for ever, with nothing said.
 PREPARE_TIMEOUT = 600.0
@@ -304,6 +314,7 @@ class Controller:
         self.status = None
         self.update = None
         self.settings = None  # None until read, and with a launcher that lists none
+        self.mods = None  # None until read, and with a launcher from before --mods-list
         self.job = None
         self.result = None
         self.error = None
@@ -311,7 +322,7 @@ class Controller:
         self._command = None  # the job's
         self._running = set()  # every command under way, the panel's questions too
         # the latest status read and update check: an earlier one that answers late says nothing
-        self._status_number = self._check_number = self._settings_number = 0
+        self._status_number = self._check_number = self._settings_number = self._mods_number = 0
         self.busy_again = BUSY_AGAIN
         self._status_at = 0.0  # when the status was last asked for
         self._looking = 0  # refreshes under way
@@ -364,7 +375,7 @@ class Controller:
         # counted here, so that it is right when the panel is opened again
         job = self.job and dict(self.job, elapsed=int(time.monotonic() - self._started))
         return {"install_dir": self.install_dir, "home": str(self.home), "status": self.status, "update": self.update,
-                "settings": self.settings, "job": job, "result": self.result, "error": self.error,
+                "settings": self.settings, "mods": self.mods, "job": job, "result": self.result, "error": self.error,
                 "keep_awake": self.keep_awake, "held_sleep": self.held_sleep, "plugin_update": self.plugin_update}
 
     def set_install(self, folder):
@@ -374,7 +385,7 @@ class Controller:
             raise LauncherError("That folder is not the game's: choose the one with fefw-launcher.AppImage in it.")
         self.install_dir = str(folder)
         self._save()
-        self.status = self.update = self.settings = self.result = self.error = None
+        self.status = self.update = self.settings = self.mods = self.result = self.error = None
         self.plugin_update = None
 
     def _new(self, argument, display=None, extra=()):
@@ -401,6 +412,7 @@ class Controller:
         try:
             if await self._read_status(quietly=True):
                 await self._read_settings()
+                await self._read_mods()
         finally:
             self._looking -= 1
 
@@ -431,6 +443,7 @@ class Controller:
         try:
             if await self._read_status():
                 await self._read_settings()
+                await self._read_mods()
                 await self._check_update()
         finally:
             self._looking -= 1
@@ -463,6 +476,54 @@ class Controller:
         await self._read_settings()
         if answer.get("state") != "done":
             raise LauncherError(answer.get("message") or "The setting could not be changed.")
+
+    async def _read_mods(self):
+        """Installed mods in <run folder>/mods. A launcher from before --mods-list is not an error: there are none to show."""
+        if self._closing:
+            return
+        folder = self.install_dir
+        self._mods_number += 1
+        number = self._mods_number
+        try:
+            answer = await self._run(self._new("--mods-list", NO_DISPLAY), timeout=QUERY_TIMEOUT)
+        except LauncherError:
+            answer = None
+        if number == self._mods_number and folder == self.install_dir:
+            self.mods = answer if answer and answer.get("state") == "done" else None
+
+    async def list_mods(self):
+        """Refreshes installed mods on demand (when opening the Mods tab). Not during a job."""
+        if not self.job and self.install_dir:
+            await self._read_mods()
+
+    async def _mutate_mods(self, argument, extra, fallback_error):
+        if self.job:
+            raise LauncherError("Wait for the running job to finish.")
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        self.error = None
+        folder = self.install_dir
+        self._mods_number += 1
+        number = self._mods_number
+        answer = await self._run(self._new(argument, NO_DISPLAY, extra), timeout=QUERY_TIMEOUT)
+        if answer.get("state") != "done":
+            await self._read_mods()
+            raise LauncherError(answer.get("message") or fallback_error)
+        if number == self._mods_number and folder == self.install_dir:
+            self.mods = answer
+        await self._read_status(quietly=True)
+
+    async def toggle_mod(self, folder, enable):
+        await self._mutate_mods("--mods-toggle", [str(folder), "on" if enable else "off"], "The mod could not be toggled.")
+
+    async def reorder_mods(self, folders):
+        await self._mutate_mods("--mods-reorder", [json.dumps(list(folders))], "The mods could not be reordered.")
+
+    async def delete_mod(self, folder):
+        await self._mutate_mods("--mods-delete", [str(folder)], "The mod could not be deleted.")
+
+    async def set_dll_mods(self, enabled):
+        await self._mutate_mods("--mods-set-dll", ["on" if enabled else "off"], "The DLL mods setting could not be changed.")
 
     async def _read_status(self, quietly=False):
         """Reads the install's status, which stays on this device. False when it cannot be read, with the reason in `error`.
@@ -514,7 +575,7 @@ class Controller:
             self.update = check
 
     def _forget_everything(self):
-        self.status = self.update = self.settings = None
+        self.status = self.update = self.settings = self.mods = None
 
     def _forget(self, folder):
         """What was read before is not shown for an install that can no longer be read: it may have changed."""
@@ -543,6 +604,7 @@ class Controller:
         self._status_number += 1
         self._check_number += 1
         self._settings_number += 1
+        self._mods_number += 1
         self._download = download
         self._updated, self.plugin_update = False, None
         self._started = time.monotonic()
@@ -561,6 +623,7 @@ class Controller:
         read = await self._read_status()  # still the job's: another cannot start on what was true before this one
         if read:
             await self._read_settings()
+            await self._read_mods()
         self.update = None  # nor is an update from before it offered again
         if result["message"].endswith(NEW_TOO_OLD):
             self.error = None  # the result says it, without advising the update that was just made
