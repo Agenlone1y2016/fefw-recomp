@@ -222,6 +222,9 @@ fn ensure_play_paths_on(dir: &Path, p: &Paths, screen: impl FnOnce() -> Option<(
     let first = ini.get("fs", "exefs").is_none();
     let mut note = None;
     let _ = fs::create_dir_all(p.mods());
+    if let Some(install) = p.package.as_deref().and_then(Path::parent) {
+        crate::play::sync_runtime_files(install, dir)?;
+    }
     install_locales(dir, &p.repo, p.package.as_deref());
     changed |= sync_menu_language(dir, &mut ini, &p.lang);
     changed |= sync_update_opt_out(&mut ini, p.skip_update_check);
@@ -446,5 +449,20 @@ mod tests {
         fs::write(game.join("locales").join("zh.ini"), "the player's own").unwrap();
         install_locales(&game, &p.repo, None);
         assert_eq!(fs::read_to_string(game.join("locales").join("zh.ini")).unwrap(), "the player's own");
+    }
+
+    #[test]
+    fn ensure_play_paths_syncs_package_runtime_into_separate_game_dir() {
+        let install = tmp("pkg-install");
+        let game = tmp("pkg-game");
+        let tools = install.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(install.join("fefw_rt.dll"), b"0.5.2-dll").unwrap();
+        fs::write(game.join("fefw_rt.dll"), b"0.2.13-dll").unwrap();
+        let mut p = paths_with(&game, &game);
+        p.package = Some(tools);
+
+        ensure_play_paths_on(&game, &p, || None).unwrap();
+        assert_eq!(fs::read(game.join("fefw_rt.dll")).unwrap(), b"0.5.2-dll");
     }
 }

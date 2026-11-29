@@ -261,6 +261,100 @@ pub fn exe_command(exe: &Path, game_dir: &Path, runner: &[String], extra_env: &[
     cmd
 }
 
+fn same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn files_equal(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    let mut ba = [0u8; 64 * 1024];
+    let mut bb = [0u8; 64 * 1024];
+    loop {
+        let Ok(na) = fa.read(&mut ba) else { return false };
+        if na == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut bb[..na]).is_err() || ba[..na] != bb[..na] {
+            return false;
+        }
+    }
+}
+
+fn sync_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if files_equal(src, dst) {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", crate::dump::fwd(parent)))?;
+    }
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("runtime");
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dst.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::copy(src, &tmp).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot copy {} to {}: {e}", crate::dump::fwd(src), crate::dump::fwd(dst))
+    })?;
+    crate::update::rename_retry(&tmp, dst).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot update {} (is the game still running?): {e}", crate::dump::fwd(dst))
+    })
+}
+
+/// Copies the release package's runtime files (`fefw_rt.dll`, `renhdrum.dll`, any `astcdec-*-shared.dll`, and
+/// `fonts/DejaVuSans.ttf`) from `install_dir` into `game_dir` when they are separate folders, so `fefw.exe` in a custom
+/// Run folder never runs with a missing or stale `fefw_rt.dll` after an update or zip extraction.
+pub fn sync_runtime_files(install_dir: &Path, game_dir: &Path) -> Result<(), String> {
+    if same_dir(install_dir, game_dir) {
+        return Ok(());
+    }
+    let rt_src = install_dir.join("fefw_rt.dll");
+    if !rt_src.is_file() {
+        return Err(format!("fefw_rt.dll was not found in {}. Extract the release package again.", crate::dump::fwd(install_dir)));
+    }
+    sync_file(&rt_src, &game_dir.join("fefw_rt.dll"))?;
+
+    let renhdrum = install_dir.join("renhdrum.dll");
+    if renhdrum.is_file() {
+        sync_file(&renhdrum, &game_dir.join("renhdrum.dll"))?;
+    }
+
+    if let Ok(rd) = std::fs::read_dir(install_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = e.file_name().into_string().ok() else { continue };
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("astcdec-") && lower.ends_with("-shared.dll") {
+                sync_file(&p, &game_dir.join(&name))?;
+            }
+        }
+    }
+
+    let font = install_dir.join("fonts").join("DejaVuSans.ttf");
+    if font.is_file() {
+        sync_file(&font, &game_dir.join("fonts").join("DejaVuSans.ttf"))?;
+    }
+    Ok(())
+}
+
 fn check_runtime_dll(exe: &Path, is_package: bool) -> Result<(), String> {
     if !is_package {
         return Ok(());
@@ -295,7 +389,13 @@ pub fn start(
     if !exe.is_file() {
         return Err(format!("fefw.exe was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
     }
-    check_runtime_dll(exe, crate::is_package_dir(launcher_dir))?;
+    let is_pkg = crate::is_package_dir(launcher_dir);
+    if is_pkg {
+        if let Some(exe_dir) = exe.parent() {
+            sync_runtime_files(launcher_dir, exe_dir)?;
+        }
+    }
+    check_runtime_dll(exe, is_pkg)?;
     let runner = runner(runner_setting)?;
     let app2 = app.clone();
     let dir = game_dir.to_path_buf();
@@ -585,5 +685,68 @@ mod tests {
         assert!(check_runtime_dll(&exe, true).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_runtime_files_copies_and_updates_separate_game_dir() {
+        let root = std::env::temp_dir().join(format!("fefw_sync_rt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let game = root.join("game");
+        std::fs::create_dir_all(install.join("fonts")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+
+        std::fs::write(install.join("fefw_rt.dll"), b"new-rt-dll").unwrap();
+        std::fs::write(install.join("renhdrum.dll"), b"renhdrum-v06").unwrap();
+        std::fs::write(install.join("astcdec-avx2-shared.dll"), b"astc-dll").unwrap();
+        std::fs::write(install.join("fonts/DejaVuSans.ttf"), b"ttf-bytes").unwrap();
+        std::fs::write(install.join("unrelated.dll"), b"skip-me").unwrap();
+
+        // Pre-existing stale runtime DLL and player files in the custom Run folder.
+        std::fs::write(game.join("fefw_rt.dll"), b"stale-0213-dll").unwrap();
+        std::fs::write(game.join("fefw.ini"), b"[log]\npath = fefw.log\n").unwrap();
+
+        sync_runtime_files(&install, &game).unwrap();
+        assert_eq!(std::fs::read(game.join("fefw_rt.dll")).unwrap(), b"new-rt-dll");
+        assert_eq!(std::fs::read(game.join("renhdrum.dll")).unwrap(), b"renhdrum-v06");
+        assert_eq!(std::fs::read(game.join("astcdec-avx2-shared.dll")).unwrap(), b"astc-dll");
+        assert_eq!(std::fs::read(game.join("fonts/DejaVuSans.ttf")).unwrap(), b"ttf-bytes");
+        assert!(!game.join("unrelated.dll").exists());
+        assert_eq!(std::fs::read(game.join("fefw.ini")).unwrap(), b"[log]\npath = fefw.log\n");
+
+        // Second sync when already up to date is a clean no-op.
+        sync_runtime_files(&install, &game).unwrap();
+        assert_eq!(std::fs::read(game.join("fefw_rt.dll")).unwrap(), b"new-rt-dll");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_runtime_files_is_noop_when_same_dir() {
+        let root = std::env::temp_dir().join(format!("fefw_sync_same_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("fefw_rt.dll"), b"in-place").unwrap();
+
+        sync_runtime_files(&root, &root).unwrap();
+        sync_runtime_files(&root, &root.join(".")).unwrap();
+        assert_eq!(std::fs::read(root.join("fefw_rt.dll")).unwrap(), b"in-place");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_runtime_files_errors_when_package_dll_missing() {
+        let root = std::env::temp_dir().join(format!("fefw_sync_miss_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = root.join("install");
+        let game = root.join("game");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+
+        let err = sync_runtime_files(&install, &game).unwrap_err();
+        assert!(err.contains("fefw_rt.dll"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

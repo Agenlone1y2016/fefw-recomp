@@ -71,6 +71,8 @@ pub struct Status {
     /// after an install: whether Set up has to build fefw.exe again (None: could not tell)
     pub rebuild: Option<bool>,
     pub rebuild_reason: String,
+    /// non-fatal post-install warning (e.g. syncing runtime files into a separate game_dir failed)
+    pub warning: String,
 }
 
 #[derive(Default)]
@@ -211,6 +213,7 @@ impl Run<'_> {
         (self.ready)()?;
         self.set("install", 0, 0, "Installing");
         install(&self.install, &top, &work.join("old"))?;
+        let warning = sync_after_install(&self.install, &self.game_dir);
         let _ = fs::remove_file(&zip);
         let _ = fs::remove_dir_all(work.join("stage"));
         self.set("check", 0, 0, "Checking whether the game has to be built again");
@@ -222,6 +225,7 @@ impl Run<'_> {
             version: rel.version.clone(),
             rebuild,
             rebuild_reason: reason,
+            warning,
             ..Default::default()
         };
         Ok(st)
@@ -346,7 +350,7 @@ fn walk(root: &Path) -> Vec<PathBuf> {
 }
 
 /// fs::rename with a few retries: antivirus scanners and the search indexer hold new files open for a moment.
-fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut wait = 100;
     loop {
         match fs::rename(from, to) {
@@ -435,6 +439,18 @@ pub fn install(install: &Path, top: &Path, old: &Path) -> Result<(), String> {
         return Err(format!("{e} Nothing was changed."));
     }
     Ok(())
+}
+
+/// Brings a separate Run folder's runtime files in step with the newly installed package. Failures are reported as a
+/// warning rather than failing the update, because the package itself is already installed and Play / Set up retry the sync.
+fn sync_after_install(install: &Path, game_dir: &Path) -> String {
+    if !game_dir.is_dir() {
+        return String::new();
+    }
+    match crate::play::sync_runtime_files(install, game_dir) {
+        Ok(()) => String::new(),
+        Err(e) => format!("Could not update runtime files in {}: {e}", crate::dump::fwd(game_dir)),
+    }
 }
 
 /// Whether the installed package's tools would rebuild fefw.exe: the package's own `fefw_build.py --check`.
@@ -581,6 +597,24 @@ mod tests {
         assert_eq!(get(inst.join("tools/a.py")), "old a");
         assert_eq!(get(inst.join("tools/gone.py")), "stale");
         assert_eq!(get(inst.join("zz")), "a file where the new package has a folder");
+    }
+
+    #[test]
+    fn sync_after_install_reports_failure_as_warning() {
+        let (inst, game) = (tmp("si"), tmp("sg"));
+        // Missing fefw_rt.dll in install_dir produces a warning rather than failing the update.
+        let warn = sync_after_install(&inst, &game);
+        assert!(warn.contains("Could not update runtime files"));
+        assert!(warn.contains("fefw_rt.dll"));
+
+        // With fefw_rt.dll present, the separate game_dir is updated with no warning.
+        put(inst.join("fefw_rt.dll"), "new dll");
+        put(game.join("fefw_rt.dll"), "old dll");
+        assert_eq!(sync_after_install(&inst, &game), "");
+        assert_eq!(get(game.join("fefw_rt.dll")), "new dll");
+
+        // A non-existent game_dir is skipped with no warning.
+        assert_eq!(sync_after_install(&inst, &inst.join("does-not-exist")), "");
     }
 
     /// End to end against GitHub: FEFW_UPDATE_TEST_DIR = an unpacked older package (fefw-recomp-<old>/ contents).

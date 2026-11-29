@@ -292,6 +292,7 @@ fn run_update(cfg: &Config) -> Result<Value, String> {
             "version": s.version,
             "rebuild": s.rebuild,
             "rebuild_reason": s.rebuild_reason,
+            "warning": s.warning,
             "message": format!("Version {} is installed.", release.version),
         })),
         Err(message) if message == update::CANCELLED => Ok(json!({ "state": "cancelled", "message": message })),
@@ -449,6 +450,9 @@ fn add_to_steam(cfg: &Config, before_setup: bool, close_steam: bool) -> Result<V
     }
     let _lock = lock::acquire(&crate::exe_dir())?;
     fs::create_dir_all(&game_dir).map_err(|e| format!("cannot create {}: {e}", game_dir.display()))?;
+    if crate::package_tools().is_some() {
+        crate::play::sync_runtime_files(&crate::exe_dir(), &game_dir)?;
+    }
     let vars = crate::steam_vars(cfg, &game_dir)?;
     // what fefw.ini points the game at, for Flatpak Steam's sandbox; the dump only once one is chosen
     let mut reads = vec![game_dir.clone(), crate::exe_dir()];
