@@ -551,6 +551,8 @@
     "mods.tab.installed": "Instalados",
     "mods.tab.browse": "Explorar",
     "mods.browse.intro": "Descubra mods recomendados ou explore pacotes do GameBanana para instalar diretamente.",
+    "mods.browse.compatLabel": "Aviso de compatibilidade",
+    "mods.browse.compatBody": "Nem todos os mods mostrados aqui funcionam com o recomp. Verifique a descrição e os arquivos do mod quanto à compatibilidade antes de instalar.",
     "mods.browse.searchLabel": "Pesquisar mods",
     "mods.browse.searchPlaceholder": "Pesquisar mods…",
     "mods.browse.sortLabel": "Ordenar",
