@@ -1163,10 +1163,8 @@ fn prepare_step(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Res
     }
 }
 
-/// File count of the complete RomFS for the supported version (matches `game-build/fefw/src/fefw_main.cpp` and `runtime/src/services/fs.cpp`).
+/// File count of the complete RomFS for the supported version (matches `game-build/fefw/src/fefw_main.cpp`).
 const EXPECTED_ROMFS_FILES: u64 = 252_686;
-/// Same 95% threshold as `runtime/src/services/fs.cpp`: catches an unmerged update RomFS or an interrupted dump/copy before the long build starts.
-const MIN_ROMFS_FILES: u64 = EXPECTED_ROMFS_FILES * 95 / 100;
 
 /// Counts regular files under `root`, stopping once `limit` is reached. Returns `Ok(None)` if `cancel` is set.
 fn count_dir_files(root: &Path, limit: u64, cancel: &AtomicBool) -> Result<Option<u64>, String> {
@@ -1198,9 +1196,9 @@ fn count_dir_files(root: &Path, limit: u64, cancel: &AtomicBool) -> Result<Optio
     Ok(Some(files))
 }
 
-/// Checks that `p.romfs` (a folder or a direct `.nup` package) has at least `min_files` files.
+/// Checks that `p.romfs` (a folder or a direct `.nup` package) has at least `expected` files.
 /// Returns `Ok(false)` if cancelled, `Ok(true)` if complete, `Err` if missing or incomplete.
-fn verify_romfs_with_min(r: &Runner, p: &Paths, expected: u64, min_files: u64) -> Result<bool, String> {
+fn verify_romfs_expected(r: &Runner, p: &Paths, expected: u64) -> Result<bool, String> {
     let (step, part) = if p.package.is_some() {
         if !package_build_ok(p) {
             ("build", "verify")
@@ -1219,7 +1217,7 @@ fn verify_romfs_with_min(r: &Runner, p: &Paths, expected: u64, min_files: u64) -
     r.progress(step, part, 0, 0, "Checking the RomFS files");
 
     let count = if p.romfs.is_dir() {
-        match count_dir_files(&p.romfs, min_files, &r.shared.cancel)? {
+        match count_dir_files(&p.romfs, expected, &r.shared.cancel)? {
             Some(n) => n,
             None => return Ok(false),
         }
@@ -1232,7 +1230,7 @@ fn verify_romfs_with_min(r: &Runner, p: &Paths, expected: u64, min_files: u64) -
         ));
     };
 
-    if count < min_files {
+    if count < expected {
         return Err(format!(
             "The game's RomFS is incomplete: {} has {} files, but the complete RomFS of this version has {}. \
              Make sure the dump or copy finished and that updates/<version>/romfs has the base game's files merged in (update files overwriting base files), then run Set up again.",
@@ -1246,7 +1244,7 @@ fn verify_romfs_with_min(r: &Runner, p: &Paths, expected: u64, min_files: u64) -
 }
 
 fn verify_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
-    verify_romfs_with_min(r, p, EXPECTED_ROMFS_FILES, MIN_ROMFS_FILES)
+    verify_romfs_expected(r, p, EXPECTED_ROMFS_FILES)
 }
 
 fn run_steps(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Result<bool, String> {
@@ -1718,7 +1716,7 @@ mod tests {
         let r = Runner { shared: &shared, emit: &|_| {}, emit_log: &|_| {}, log_file: Mutex::new(None), log_path: p.log() };
 
         // Missing path
-        let err = verify_romfs_with_min(&r, &p, 10, 9).unwrap_err();
+        let err = verify_romfs_expected(&r, &p, 5).unwrap_err();
         assert!(err.contains("was not found"), "unexpected error: {err}");
 
         // Incomplete directory (3 files across subdirs, need 5)
@@ -1726,18 +1724,18 @@ mod tests {
         fs::write(romfs.join("f1"), b"1").unwrap();
         fs::write(romfs.join("a/f2"), b"2").unwrap();
         fs::write(romfs.join("a/b/f3"), b"3").unwrap();
-        let err = verify_romfs_with_min(&r, &p, 6, 5).unwrap_err();
-        assert!(err.contains("has 3 files") && err.contains("has 6"), "unexpected error: {err}");
+        let err = verify_romfs_expected(&r, &p, 5).unwrap_err();
+        assert!(err.contains("has 3 files") && err.contains("has 5"), "unexpected error: {err}");
 
-        // Complete directory (reaches threshold of 5, stops early)
+        // Complete directory (reaches expected 5, stops early)
         fs::write(romfs.join("a/f4"), b"4").unwrap();
         fs::write(romfs.join("a/b/f5"), b"5").unwrap();
         fs::write(romfs.join("a/b/f6"), b"6").unwrap();
-        assert_eq!(verify_romfs_with_min(&r, &p, 6, 5), Ok(true));
+        assert_eq!(verify_romfs_expected(&r, &p, 5), Ok(true));
 
         // Cancelled
         shared.cancel.store(true, Ordering::SeqCst);
-        assert_eq!(verify_romfs_with_min(&r, &p, 6, 5), Ok(false));
+        assert_eq!(verify_romfs_expected(&r, &p, 5), Ok(false));
 
         let _ = fs::remove_dir_all(&root);
     }
