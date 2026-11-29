@@ -8,7 +8,15 @@ page lists the DLC it found. RecompLauncher's Easy Setup can also take a folder 
 
 ## Mods
 
-RomFS mods go in the `mods\` folder next to the launcher (**Play** > **Open mods folder**), in the layout emulators use:
+The launcher's **Mods** page manages mods in the `mods\` folder next to the launcher:
+
+- **Installed**: toggle mods on or off, reorder top-level mods, see file conflicts and rebuild warnings, and toggle DLL mods.
+- **Install**: click **Install** (or drag and drop a `.zip`, `.7z`, `.rar` archive or folder onto the **Mods** page) to preview and
+  install mods into the expected `romfs\` / `exefs\` layout.
+- **Browse**: search and install curated featured mods and [GameBanana](https://gamebanana.com/games/26274) mods directly, with
+  update badges when newer versions are posted.
+
+You can also manage `mods\` by hand (**Play** > **Open mods folder**). RomFS mods use the layout emulators use:
 `mods\<mod name>\romfs\...`. Files in a mod replace the game's files at the same path. If two mods change the same file, the mod
 whose name sorts last wins, so you can name them `01-...` and `02-...`. Rename a mod to start with `-` or `_` to turn it off.
 
