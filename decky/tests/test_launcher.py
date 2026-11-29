@@ -815,6 +815,37 @@ class Mods(Case):
             ("--mods-cancel", ["s-99"]),
         ])
 
+    async def test_mod_browse_detail_and_download_progress(self):
+        item = {"source": "gamebanana", "id": "501", "name": "Portraits", "author": "Team",
+                "version": "1.0", "category": None, "summary": "HD", "thumbnail_url": None,
+                "page_url": "https://gamebanana.com/mods/501", "updated_at": 1700000000,
+                "downloads": 120, "likes": 15, "views": 800}
+        file_obj = {"id": "f-1", "name": "portraits.zip", "url": "https://files.gamebanana.com/f-1",
+                    "size_bytes": 1000, "sha256": None, "description": None, "added_at": 1700000000}
+        browse_end = {"state": "done", "items": [item], "has_more": True, "page": 1,
+                      "registry_error": None, "gamebanana_error": None}
+        detail_end = {"state": "done", "item": item, "description": "Full text", "screenshots": [], "files": [file_obj]}
+        download_steps = [
+            ["progress", {"phase": "download", "file_id": "f-1", "done": 500, "total": 1000, "message": "Downloading portraits.zip"}],
+            ["end", {"state": "done", "session_id": "s-dl-1", "source_name": "portraits.zip", "has_any_dll": False, "candidates": []}],
+        ]
+        await self.ready(
+            mods_browse=[["end", browse_end]],
+            mods_detail=[["end", detail_end]],
+            mods_download=download_steps,
+        )
+        page = await self.controller.browse_mods("gamebanana", "updated", "hd", 2)
+        self.assertEqual(len(page["items"]), 1)
+        self.assertTrue(page["has_more"])
+
+        detail = await self.controller.mod_detail("gamebanana", "501")
+        self.assertEqual(detail["description"], "Full text")
+
+        seen = []
+        preview = await self.controller.download_mod(item, file_obj, on_progress=seen.append)
+        self.assertEqual(preview["session_id"], "s-dl-1")
+        self.assertEqual(seen, [{"file_id": "f-1", "done": 500, "total": 1000, "message": "Downloading portraits.zip"}])
+
 
 class Display(unittest.TestCase):
     def test_the_steam_clients_display_is_taken(self):

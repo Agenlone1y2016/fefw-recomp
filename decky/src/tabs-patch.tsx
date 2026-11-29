@@ -18,6 +18,7 @@ import { ACTIVITY_TAB_ID, replaceTabStrip, toUnsignedAppId } from "./shortcuts";
 import type { SleepStatus } from "./sleep";
 import {
   cancelJob,
+  consumeReturnToModsTab,
   getPlayButtonState,
   hasUpdateAvailable,
   setTabsPatchActive,
@@ -112,7 +113,8 @@ function createTabsPatcher(sleep: () => SleepStatus) {
           { id: SETTINGS_TAB_ID, title: "Settings", content: <SettingsTab sleep={sleep} /> },
           { id: ABOUT_TAB_ID, title: hasUpdateAvailable() ? "About •" : "About", content: <AboutTab sleep={sleep} /> },
         ];
-        const next = replaceTabStrip(replacementTabs, strip.props.activeTab);
+        const requestedTab = consumeReturnToModsTab() ? MODS_TAB_ID : strip.props.activeTab;
+        const next = replaceTabStrip(replacementTabs, requestedTab);
         strip.props.tabs = next.tabs;
         if (next.activeTab !== undefined && "activeTab" in strip.props) {
           strip.props.activeTab = next.activeTab;

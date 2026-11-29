@@ -18,6 +18,7 @@ import { addEventListener, callable, definePlugin, removeEventListener, routerHo
 import { useEffect, useState, type ReactElement } from "react";
 import { FaDownload } from "react-icons/fa";
 import { pickSettingChoice } from "./game-tabs";
+import { ModsBrowsePage } from "./mods-browse";
 import { ProgressTrack, progressText } from "./progress-bar";
 import { AppStore, SteamApps, startGame } from "./play";
 import { askToUpdate } from "./self_update";
@@ -38,6 +39,7 @@ import {
   note,
   releaseSleep,
   isGameRunning,
+  MODS_BROWSE_ROUTE,
   rereadState,
   requestPluginUpdate,
   retainPolling,
@@ -331,6 +333,7 @@ export default definePlugin(() => {
       return tree;
     },
   );
+  routerHook.addRoute(MODS_BROWSE_ROUTE, ModsBrowsePage);
 
   return {
     name: "FEFW Recomp",
@@ -348,6 +351,7 @@ export default definePlugin(() => {
       stopStore();
       renderPatch?.unpatch();
       routerHook.removePatch("/library/app/:appid", appPagePatch);
+      routerHook.removeRoute(MODS_BROWSE_ROUTE);
       // put the timers back now; if this is cut short the record stays, and the next load does it
       void getState()
         .then((state) => keeper.tick(false, state.held_sleep))

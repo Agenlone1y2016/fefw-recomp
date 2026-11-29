@@ -31,6 +31,8 @@ QUESTIONS = (
     "--set",
     "--mods-list",
     "--mods-cancel",
+    "--mods-browse",
+    "--mods-detail",
 )  # read-only / short commands that do not listen for "cancel"
 # Commands that move, rename, or delete files in the install and must not be SIGKILL'd mid-operation on plugin unload.
 LEAVE_ON_STOP = ("--update", "--mods-toggle", "--mods-reorder", "--mods-delete", "--mods-set-dll", "--mods-install")
@@ -591,6 +593,66 @@ class Controller:
             await self._run(self._new("--mods-cancel", NO_DISPLAY, [str(session_id)]), timeout=QUERY_TIMEOUT)
         except LauncherError:
             pass
+
+    async def browse_mods(self, source="all", sort="popular", query="", page=1):
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        extra = [str(source or "all"), str(sort or "popular"), str(max(1, int(page or 1))), str(query or "")]
+        answer = await self._run(self._new("--mods-browse", NO_DISPLAY, extra), timeout=QUERY_TIMEOUT)
+        if answer.get("state") != "done":
+            raise LauncherError(answer.get("message") or "Could not browse mods.")
+        return {
+            "items": answer.get("items") or [],
+            "has_more": bool(answer.get("has_more")),
+            "page": int(answer.get("page") or 1),
+            "registry_error": answer.get("registry_error"),
+            "gamebanana_error": answer.get("gamebanana_error"),
+        }
+
+    async def mod_detail(self, source, mod_id):
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        answer = await self._run(self._new("--mods-detail", NO_DISPLAY, [str(source), str(mod_id)]), timeout=QUERY_TIMEOUT)
+        if answer.get("state") != "done":
+            raise LauncherError(answer.get("message") or "Could not load mod details.")
+        return {
+            "item": answer.get("item"),
+            "description": answer.get("description") or "",
+            "screenshots": answer.get("screenshots") or [],
+            "files": answer.get("files") or [],
+        }
+
+    async def download_mod(self, item, file, on_progress=None):
+        if self.job:
+            raise LauncherError("Wait for the running job to finish.")
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        folder = self.install_dir
+        payload = json.dumps({"item": item, "file": file})
+
+        def handle_progress(line):
+            if on_progress:
+                on_progress({
+                    "file_id": line.get("file_id") or (file.get("id") if isinstance(file, dict) else ""),
+                    "done": int(line.get("done") or 0),
+                    "total": int(line.get("total") or 0),
+                    "message": line.get("message") or "",
+                })
+
+        answer = await self._run(self._new("--mods-download", NO_DISPLAY, [payload]), handle_progress, timeout=None)
+        if answer.get("state") != "done":
+            raise LauncherError(answer.get("message") or "Could not download mod.")
+        session_id = answer["session_id"]
+        if self.install_dir != folder:
+            await self.cancel_mod_install(session_id)
+            raise LauncherError("The game folder changed while downloading the mod. Please try again.")
+        self._install_sessions[session_id] = folder
+        return {
+            "session_id": session_id,
+            "source_name": answer["source_name"],
+            "has_any_dll": bool(answer.get("has_any_dll")),
+            "candidates": answer.get("candidates") or [],
+        }
 
     async def _read_status(self, quietly=False):
         """Reads the install's status, which stays on this device. False when it cannot be read, with the reason in `error`.

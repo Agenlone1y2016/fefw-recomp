@@ -44,6 +44,9 @@ the install the launcher is in, with the settings the window saved (`launcher.js
 | `--mods-inspect <path>` | Extracts (if archive) and inspects a `.zip`, `.7z`, `.rar`, or folder, staging a disk-backed install session. | `session_id`, `source_name`, `has_any_dll`, `candidates` |
 | `--mods-install <session_id> <selections_json>` | Installs the selected candidates from a staged session into `<run folder>/mods` and cleans up the session. | `installed` plus the snapshot fields of `--mods-list` |
 | `--mods-cancel <session_id>` | Cancels a staged install session and removes its temporary files. | — |
+| `--mods-browse <source> <sort> <page> [query]` | Queries the curated registry and/or GameBanana for mods. | `items`, `has_more`, `page`, `registry_error`, `gamebanana_error` |
+| `--mods-detail <source> <id>` | Fetches full description, screenshots, and downloadable files for a mod. | `item`, `description`, `screenshots`, `files` |
+| `--mods-download <json>` | Downloads a remote mod archive (emitting progress lines) + thumbnail and stages an install session. | `session_id`, `source_name`, `has_any_dll`, `candidates` |
 
 - Every line on stdout is a JSON object with `event` and `api` (this interface's version, 1). `--update`, `--rebuild` and `--fetch-upscaler` print
   `"event": "progress"` lines (`phase`, `done`, `total`, `message`; `--rebuild` also `fraction`, 0 to 1). Every command ends with one
