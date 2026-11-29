@@ -84,6 +84,115 @@ export interface InstallDraftItem {
   replace_existing: boolean;
 }
 
+export interface BrowseModItem {
+  source: string;
+  id: string;
+  gamebanana_id?: string | null;
+  name: string;
+  author: string;
+  version: string | null;
+  category: string | null;
+  summary: string;
+  thumbnail_url: string | null;
+  page_url: string;
+  updated_at: number;
+  downloads: number | null;
+  likes: number | null;
+  views: number | null;
+}
+
+export interface BrowsePage {
+  items: BrowseModItem[];
+  has_more: boolean;
+  page: number;
+  registry_error: string | null;
+  gamebanana_error: string | null;
+}
+
+export interface BrowseFile {
+  id: string;
+  name: string;
+  url: string;
+  size_bytes: number;
+  sha256: string | null;
+  description: string | null;
+  added_at: number;
+}
+
+export interface BrowseModDetail {
+  item: BrowseModItem;
+  description: string;
+  screenshots: string[];
+  files: BrowseFile[];
+}
+
+export interface ModDownloadProgress {
+  download_id?: string;
+  file_id: string;
+  done: number;
+  total: number;
+  message?: string;
+}
+
+/**
+ * Appends a new page of browse results while deduplicating against existing entries
+ * by both `(source, id)` and GameBanana ID so Featured mods never reappear on later pages.
+ */
+export function mergeBrowseItems(
+  existing: readonly BrowseModItem[],
+  incoming: readonly BrowseModItem[],
+): BrowseModItem[] {
+  const seenKeys = new Set<string>();
+  const seenGbIds = new Set<string>();
+  const gbIdOf = (item: BrowseModItem): string | null =>
+    item.gamebanana_id || (item.source === "gamebanana" ? item.id : null);
+
+  const out: BrowseModItem[] = [];
+  for (const item of existing) {
+    seenKeys.add(`${item.source}:${item.id}`);
+    const gb = gbIdOf(item);
+    if (gb) seenGbIds.add(gb);
+    out.push(item);
+  }
+  for (const item of incoming) {
+    const key = `${item.source}:${item.id}`;
+    const gb = gbIdOf(item);
+    if (seenKeys.has(key) || (gb && seenGbIds.has(gb))) continue;
+    seenKeys.add(key);
+    if (gb) seenGbIds.add(gb);
+    out.push(item);
+  }
+  return out;
+}
+
+export function formatCount(n: number): string {
+  if (!Number.isFinite(n) || n < 0) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(Math.round(n));
+}
+
+export function installedStatusFor(
+  item: Pick<BrowseModItem, "source" | "id" | "gamebanana_id" | "updated_at" | "version">,
+  installedMods: readonly Pick<ModEntry, "folder" | "version" | "source">[],
+): { installed: boolean; updateAvailable: boolean; folder: string | null } {
+  const gbId = item.gamebanana_id || (item.source === "gamebanana" ? item.id : null);
+  const matches = installedMods.filter(
+    (m) =>
+      m.source &&
+      ((m.source.kind === item.source && m.source.id === item.id) ||
+        (gbId && (m.source.gamebanana_id === gbId || (m.source.kind === "gamebanana" && m.source.id === gbId)))),
+  );
+  if (matches.length === 0) return { installed: false, updateAvailable: false, folder: null };
+  const updateAvailable = matches.some((m) => {
+    const newerTime = Boolean(item.updated_at && m.source?.updated_at && item.updated_at > m.source.updated_at);
+    const savedVer = m.source?.catalog_version ?? m.version;
+    const newerVer = Boolean(item.version && savedVer && item.version.trim() !== savedVer.trim());
+    return newerTime || newerVer;
+  });
+  return { installed: true, updateAvailable, folder: matches[0].folder };
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
   const kb = bytes / 1024;

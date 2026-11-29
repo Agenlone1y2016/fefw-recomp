@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The Decky plugin's backend: the panel's calls, handed to py_modules/fefw_launcher.py."""
 
+import asyncio
 import os
 
 import decky
@@ -137,6 +138,30 @@ class Plugin:
 
     async def cancel_mod_install(self, session_id: str):
         await self.controller.cancel_mod_install(session_id)
+
+    async def browse_mods(self, source: str = "all", sort: str = "popular", query: str = "", page: int = 1):
+        try:
+            data = await self.controller.browse_mods(source, sort, query, page)
+            return {"page": data, "error": None}
+        except fefw_launcher.LauncherError as e:
+            return {"page": None, "error": str(e)}
+
+    async def mod_detail(self, source: str, mod_id: str):
+        try:
+            data = await self.controller.mod_detail(source, mod_id)
+            return {"detail": data, "error": None}
+        except fefw_launcher.LauncherError as e:
+            return {"detail": None, "error": str(e)}
+
+    async def download_mod(self, item: dict, file: dict, download_id: str = ""):
+        def on_progress(prog):
+            asyncio.ensure_future(decky.emit("fefw_mod_download_progress", prog))
+
+        try:
+            preview = await self.controller.download_mod(item, file, on_progress=on_progress, download_id=download_id)
+            return {"preview": preview, "error": None}
+        except fefw_launcher.LauncherError as e:
+            return {"preview": None, "error": str(e)}
 
     async def download(self, kind: str, setting: str, choice: str):
         return self._answer(lambda: self.controller.download(kind, setting, choice))

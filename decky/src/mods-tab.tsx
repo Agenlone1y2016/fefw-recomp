@@ -5,18 +5,18 @@ import {
   DialogBody,
   DialogButton,
   DialogControlsSection,
-  DialogControlsSectionHeader,
   DialogHeader,
   Field,
   Focusable,
   ModalRoot,
+  Navigation,
   showModal,
   TextField,
   ToggleField,
 } from "@decky/ui";
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
-import { FaArrowDown, FaArrowUp, FaExclamationTriangle, FaFileArchive, FaFolderOpen, FaPuzzlePiece, FaTrash } from "react-icons/fa";
-import { JobProgress, TabContainer } from "./game-tabs";
+import { FaArrowDown, FaArrowUp, FaExclamationTriangle, FaFileArchive, FaFolderOpen, FaGlobe, FaPuzzlePiece, FaTrash } from "react-icons/fa";
+import { JobProgress, SectionHeading, TabContainer } from "./game-tabs";
 import {
   applyFolderRename,
   conflictCount,
@@ -41,6 +41,8 @@ import {
   applyToggleMod,
   busyText,
   discardModInstall,
+  markReturnToModsTab,
+  MODS_BROWSE_ROUTE,
   pickAndInspectMod,
   refreshMods,
   startJob,
@@ -48,6 +50,7 @@ import {
 } from "./store";
 
 const MAX_SHOWN_CONFLICT_FILES = 5;
+const COMPACT_BTN = { width: "auto", minWidth: "unset", whiteSpace: "nowrap" as const };
 
 function badgeStyle(accent: "default" | "warn" | "error" | "muted" = "default") {
   const palette = {
@@ -263,7 +266,7 @@ function ModDetailsModal({ initialFolder, closeModal }: { initialFolder: string;
           >
             <Focusable flow-children="row" style={{ display: "flex", gap: "8px" }}>
               <DialogButton
-                style={{ minWidth: "unset", padding: "8px 14px" }}
+                style={{ ...COMPACT_BTN, padding: "8px 14px" }}
                 disabled={disabled || !moveUpOrder}
                 onClick={() => {
                   if (!moveUpOrder) return;
@@ -275,7 +278,7 @@ function ModDetailsModal({ initialFolder, closeModal }: { initialFolder: string;
                 Up
               </DialogButton>
               <DialogButton
-                style={{ minWidth: "unset", padding: "8px 14px" }}
+                style={{ ...COMPACT_BTN, padding: "8px 14px" }}
                 disabled={disabled || !moveDownOrder}
                 onClick={() => {
                   if (!moveDownOrder) return;
@@ -299,14 +302,14 @@ function ModDetailsModal({ initialFolder, closeModal }: { initialFolder: string;
 
         <Focusable flow-children="row" style={{ display: "flex", gap: "10px", marginTop: "12px", justifyContent: "space-between" }}>
           <DialogButton
-            style={{ minWidth: "unset", padding: "8px 16px" }}
+            style={{ ...COMPACT_BTN, padding: "8px 16px" }}
             disabled={disabled}
             onClick={confirmDelete}
           >
             <FaTrash style={{ marginRight: "6px" }} />
             Delete
           </DialogButton>
-          <DialogButton style={{ minWidth: "unset", padding: "8px 20px" }} onClick={() => closeModal?.()}>
+          <DialogButton style={{ ...COMPACT_BTN, padding: "8px 20px" }} onClick={() => closeModal?.()}>
             Close
           </DialogButton>
         </Focusable>
@@ -385,7 +388,7 @@ function ModRow({ mod, disabled, isLast }: { mod: ModEntry; disabled: boolean; i
       bottomSeparator={isLast ? "none" : "standard"}
     >
       <DialogButton
-        style={{ minWidth: "unset", padding: "8px 16px" }}
+        style={{ ...COMPACT_BTN, padding: "8px 16px" }}
         disabled={disabled}
         onClick={() => showModal(<ModDetailsModal initialFolder={mod.folder} />)}
       >
@@ -565,11 +568,11 @@ export function InstallPreviewModal({
         )}
 
         <Focusable flow-children="row" style={{ display: "flex", gap: "10px", justifyContent: "flex-end", marginTop: "12px" }}>
-          <DialogButton style={{ minWidth: "unset", padding: "8px 16px" }} disabled={saving} onClick={handleCancel}>
+          <DialogButton style={{ ...COMPACT_BTN, padding: "8px 16px" }} disabled={saving} onClick={handleCancel}>
             Cancel
           </DialogButton>
           <DialogButton
-            style={{ minWidth: "unset", padding: "8px 20px" }}
+            style={{ ...COMPACT_BTN, padding: "8px 20px" }}
             disabled={saving || !!validationError}
             onClick={() => void handleInstall()}
           >
@@ -644,7 +647,7 @@ export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
         <>
           {mods.rebuild_needed && !job && (
             <DialogControlsSection>
-              <DialogControlsSectionHeader>Rebuild needed</DialogControlsSectionHeader>
+              <SectionHeading first>Rebuild needed</SectionHeading>
               <Field
                 label="Enabled mods require a rebuild"
                 description="One or more enabled mods include hook sites or ExeFS patches that are not yet in fefw.exe."
@@ -658,58 +661,59 @@ export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
           )}
 
           <DialogControlsSection>
-            <DialogControlsSectionHeader>Install mods</DialogControlsSectionHeader>
+            <SectionHeading first={!mods.rebuild_needed && !job && !error && !inspectError}>Get mods</SectionHeading>
             <Field
-              label={inspecting ? "Inspecting mod package…" : "Add from local files"}
+              label="Browse online catalog"
+              description="Discover and install mods from the Featured registry and GameBanana."
+              bottomSeparator="standard"
+            >
+              <DialogButton
+                style={{ ...COMPACT_BTN, padding: "8px 16px" }}
+                disabled={controlsDisabled}
+                onClick={() => {
+                  markReturnToModsTab();
+                  Navigation.Navigate(MODS_BROWSE_ROUTE);
+                }}
+              >
+                <FaGlobe style={{ marginRight: "6px" }} />
+                Browse mods
+              </DialogButton>
+            </Field>
+            <Field
+              label={inspecting ? "Inspecting mod package…" : "Install from local files"}
               description="Install from a .zip, .7z, or .rar archive, or an extracted mod folder."
+              childrenContainerWidth="max"
               bottomSeparator="none"
             >
-              <Focusable flow-children="row" style={{ display: "flex", gap: "8px" }}>
+              <Focusable flow-children="row" style={{ display: "flex", gap: "8px", justifyContent: "flex-end" }}>
                 <DialogButton
-                  style={{ minWidth: "unset", padding: "8px 14px" }}
+                  style={{ ...COMPACT_BTN, padding: "8px 14px", flexShrink: 0 }}
                   disabled={controlsDisabled}
                   onClick={() => void handleInstallPick("archive")}
                 >
-                  <FaFileArchive style={{ marginRight: "6px" }} />
-                  From archive
+                  <span style={{ display: "inline-flex", alignItems: "center", whiteSpace: "nowrap" }}>
+                    <FaFileArchive style={{ marginRight: "6px", flexShrink: 0 }} />
+                    From archive
+                  </span>
                 </DialogButton>
                 <DialogButton
-                  style={{ minWidth: "unset", padding: "8px 14px" }}
+                  style={{ ...COMPACT_BTN, padding: "8px 14px", flexShrink: 0 }}
                   disabled={controlsDisabled}
                   onClick={() => void handleInstallPick("folder")}
                 >
-                  <FaFolderOpen style={{ marginRight: "6px" }} />
-                  From folder
+                  <span style={{ display: "inline-flex", alignItems: "center", whiteSpace: "nowrap" }}>
+                    <FaFolderOpen style={{ marginRight: "6px", flexShrink: 0 }} />
+                    From folder
+                  </span>
                 </DialogButton>
               </Focusable>
             </Field>
           </DialogControlsSection>
 
           <DialogControlsSection>
-            <DialogControlsSectionHeader>Mod settings</DialogControlsSectionHeader>
-            <ToggleField
-              label="Allow DLL mods"
-              description="Enables [fs] dll_mods in fefw.ini. Only turn this on for DLL mods you trust."
-              checked={mods.dll_mods}
-              disabled={controlsDisabled}
-              onChange={(on: boolean) => void applySetDllMods(on)}
-              bottomSeparator="standard"
-            />
-            <Field label="Mods folder" description={mods.mods_dir} bottomSeparator="none">
-              <DialogButton
-                style={{ minWidth: "unset", padding: "8px 16px" }}
-                disabled={controlsDisabled}
-                onClick={() => void refreshMods()}
-              >
-                {saving ? "Refreshing…" : "Refresh"}
-              </DialogButton>
-            </Field>
-          </DialogControlsSection>
-
-          <DialogControlsSection>
-            <DialogControlsSectionHeader>
+            <SectionHeading>
               {mods.mods.length > 0 ? `Installed mods (${mods.mods.length})` : "Installed mods"}
-            </DialogControlsSectionHeader>
+            </SectionHeading>
             {mods.mods.length > 0 ? (
               mods.mods.map((mod, idx) => (
                 <ModRow
@@ -722,15 +726,36 @@ export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
             ) : (
               <Field
                 label="No mods installed"
-                description={`Add mod folders to ${mods.mods_dir} or install them from the launcher in Desktop Mode.`}
+                description={`Add mod folders to ${mods.mods_dir} or install them above.`}
                 bottomSeparator="none"
               />
             )}
           </DialogControlsSection>
+
+          <DialogControlsSection>
+            <SectionHeading>Mod settings</SectionHeading>
+            <ToggleField
+              label="Allow DLL mods"
+              description="Enables [fs] dll_mods in fefw.ini. Only turn this on for DLL mods you trust."
+              checked={mods.dll_mods}
+              disabled={controlsDisabled}
+              onChange={(on: boolean) => void applySetDllMods(on)}
+              bottomSeparator="standard"
+            />
+            <Field label="Mods folder" description={mods.mods_dir} bottomSeparator="none">
+              <DialogButton
+                style={{ ...COMPACT_BTN, padding: "8px 16px" }}
+                disabled={controlsDisabled}
+                onClick={() => void refreshMods()}
+              >
+                {saving ? "Refreshing…" : "Refresh"}
+              </DialogButton>
+            </Field>
+          </DialogControlsSection>
         </>
       ) : (
         <DialogControlsSection>
-          <DialogControlsSectionHeader>Mods</DialogControlsSectionHeader>
+          <SectionHeading first={!job && !error && !inspectError}>Mods</SectionHeading>
           <Field
             label={checking || saving ? "Loading mods" : "Mods unavailable"}
             description={unavailableDescription}

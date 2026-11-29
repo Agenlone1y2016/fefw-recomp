@@ -5,7 +5,6 @@ import {
   ConfirmModal,
   DialogButton,
   DialogControlsSection,
-  DialogControlsSectionHeader,
   DropdownItem,
   Field,
   Focusable,
@@ -96,6 +95,24 @@ function clipHorizontalOverflow(el: HTMLElement | null): () => void {
   return () => {};
 }
 
+// Matches Steam's native game-page section heading (e.g. "Activity"): 18px, weight 500, 22px line-height, white.
+export function SectionHeading({ children, first = false }: { children: ReactNode; first?: boolean }) {
+  return (
+    <div
+      style={{
+        fontSize: "18px",
+        fontWeight: 500,
+        lineHeight: "22px",
+        color: "#ffffff",
+        margin: first ? "0 0 10px" : "20px 0 10px",
+        padding: 0,
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 export function TabContainer({ children }: { children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
 
@@ -119,7 +136,7 @@ export function JobProgress({ state, sleep }: { state: State; sleep: () => Sleep
 
   return (
     <DialogControlsSection>
-      <DialogControlsSectionHeader>{jobStepTitle(job.step)}</DialogControlsSectionHeader>
+      <SectionHeading first>{jobStepTitle(job.step)}</SectionHeading>
       <Field
         label={job.cancelling ? "Cancelling" : job.message}
         description={`Time elapsed: ${clock(job.elapsed)}${job.step === "rebuild" ? " · Some steps take several minutes without moving." : ""}`}
@@ -182,7 +199,7 @@ export function SetupTab({ sleep }: { sleep: () => SleepStatus }) {
         <JobProgress state={state} sleep={sleep} />
       ) : (
         <DialogControlsSection>
-          <DialogControlsSectionHeader>Setup</DialogControlsSectionHeader>
+          <SectionHeading first>Setup</SectionHeading>
           <Field label="Status" description={statusSummary} bottomSeparator="standard">
             {rebuildNeeded && (
               <DialogButton onClick={() => void startJob("rebuild")} disabled={!!busy || checking}>
@@ -220,7 +237,7 @@ export function SetupTab({ sleep }: { sleep: () => SleepStatus }) {
       )}
 
       <DialogControlsSection>
-        <DialogControlsSectionHeader>Installation</DialogControlsSectionHeader>
+        <SectionHeading>Installation</SectionHeading>
         <Field label="Installed version" description={state.install_dir ?? "No folder chosen"} bottomSeparator="standard">
           {status?.version ?? "—"}
         </Field>
@@ -273,9 +290,9 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
 
       {groups.length > 0 ? (
         <>
-          {groups.map((group) => (
+          {groups.map((group, groupIdx) => (
             <DialogControlsSection key={group.title}>
-              <DialogControlsSectionHeader>{group.title}</DialogControlsSectionHeader>
+              <SectionHeading first={groupIdx === 0 && job?.step !== "download" && !error}>{group.title}</SectionHeading>
               {group.settings.map((setting, idx) => (
                 <DropdownItem
                   key={setting.id}
@@ -303,7 +320,7 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
         </>
       ) : (
         <DialogControlsSection>
-          <DialogControlsSectionHeader>Settings</DialogControlsSectionHeader>
+          <SectionHeading first={job?.step !== "download" && !error}>Settings</SectionHeading>
           <Field
             label={checking ? "Loading settings" : "Settings unavailable"}
             description={unavailableDescription}
@@ -337,7 +354,7 @@ export function AboutTab({ sleep }: { sleep: () => SleepStatus }) {
         <JobProgress state={state} sleep={sleep} />
       ) : (
         <DialogControlsSection>
-          <DialogControlsSectionHeader>Updates</DialogControlsSectionHeader>
+          <SectionHeading first>Updates</SectionHeading>
           {result && <Field label="Last action" description={result.message} bottomSeparator="standard" />}
           {error && <Field label="Error" description={error} bottomSeparator="standard" />}
           {busy && <Field label="Busy" description={busy} bottomSeparator="standard" />}
@@ -385,7 +402,7 @@ export function AboutTab({ sleep }: { sleep: () => SleepStatus }) {
       )}
 
       <DialogControlsSection>
-        <DialogControlsSectionHeader>About</DialogControlsSectionHeader>
+        <SectionHeading>About</SectionHeading>
         <Field label="Installed version" bottomSeparator="standard">
           {status?.version ?? "—"}
         </Field>

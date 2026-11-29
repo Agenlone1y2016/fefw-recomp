@@ -4,7 +4,15 @@ import { callable, FileSelectionType, openFilePicker } from "@decky/api";
 import { useSyncExternalStore } from "react";
 import { needsRebuild, playButtonKey, resolvePlayButton, type PlayButtonState } from "./play-button";
 import { askToUpdate, type DeckyRoutes, type PluginOffer } from "./self_update";
-import type { InstallPreview, InstallSelection, ModsSnapshot } from "./mods";
+import type {
+  BrowseFile,
+  BrowseModDetail,
+  BrowseModItem,
+  BrowsePage,
+  InstallPreview,
+  InstallSelection,
+  ModsSnapshot,
+} from "./mods";
 import type { SettingsList } from "./settings";
 import { isShortcutAppId } from "./shortcuts";
 import type { SleepStatus, Timers } from "./sleep";
@@ -80,7 +88,32 @@ export const setDllMods = callable<[enabled: boolean], State>("set_dll_mods");
 export const inspectModSource = callable<[path: string], { preview: InstallPreview | null; error: string | null }>("inspect_mod_source");
 export const installStagedMods = callable<[session_id: string, selections: InstallSelection[]], State>("install_staged_mods");
 export const cancelModInstall = callable<[session_id: string], void>("cancel_mod_install");
+export const browseMods = callable<
+  [source: string, sort: string, query: string, page: number],
+  { page: BrowsePage | null; error: string | null }
+>("browse_mods");
+export const modDetail = callable<
+  [source: string, mod_id: string],
+  { detail: BrowseModDetail | null; error: string | null }
+>("mod_detail");
+export const downloadMod = callable<
+  [item: BrowseModItem, file: BrowseFile, download_id: string],
+  { preview: InstallPreview | null; error: string | null }
+>("download_mod");
 export const download = callable<[kind: string, setting: string, choice: string], State>("download");
+
+export const MODS_BROWSE_ROUTE = "/fefw-recomp/mods/browse";
+let returnToModsTabPending = false;
+
+export function markReturnToModsTab() {
+  returnToModsTabPending = true;
+}
+
+export function consumeReturnToModsTab(): boolean {
+  if (!returnToModsTabPending) return false;
+  returnToModsTabPending = false;
+  return true;
+}
 export const setKeepAwake = callable<[on: boolean], State>("set_keep_awake");
 export const holdSleep = callable<[battery: number, ac: number], void>("hold_sleep");
 export const releaseSleep = callable<[], void>("release_sleep");
@@ -301,7 +334,7 @@ export async function pickAndInspectMod(
   try {
     picked =
       mode === "archive"
-        ? await openFilePicker(FileSelectionType.FILE, startPath, true, false, undefined, ["zip", "7z", "rar"])
+        ? await openFilePicker(FileSelectionType.FILE, startPath, true, true, undefined, ["zip", "7z", "rar"])
         : await openFilePicker(FileSelectionType.FOLDER, startPath, false, true);
   } catch {
     return { preview: null, error: null, cancelled: true };

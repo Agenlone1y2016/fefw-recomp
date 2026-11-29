@@ -4,7 +4,7 @@
 //! one JSON object: any number with "event": "progress", then one with "event": "end" and "state": "done", "error" or "cancelled".
 //! Exit code 0 for "done", else 1. A line "cancel" on stdin stops --update or --rebuild.
 
-use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, mod_install, mods, settings, setup, steam, update, Config};
+use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, mod_browse, mod_install, mods, settings, setup, steam, update, Config};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::BufRead;
@@ -48,12 +48,25 @@ pub enum Command {
         selections: String,
     },
     ModsCancel(String),
+    ModsBrowse {
+        source: String,
+        sort: String,
+        page: String,
+        query: String,
+    },
+    ModsDetail {
+        source: String,
+        id: String,
+    },
+    ModsDownload(String),
 }
 
 pub fn command(args: &[String]) -> Option<Command> {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |i: usize| args.get(i + 1).cloned().unwrap_or_default();
     let value2 = |i: usize| args.get(i + 2).cloned().unwrap_or_default();
+    let value3 = |i: usize| args.get(i + 3).cloned().unwrap_or_default();
+    let value4 = |i: usize| args.get(i + 4).cloned().unwrap_or_default();
     args.iter().enumerate().find_map(|(i, a)| match a.as_str() {
         "--status" => Some(Command::Status),
         "--check-update" => Some(Command::CheckUpdate),
@@ -71,6 +84,9 @@ pub fn command(args: &[String]) -> Option<Command> {
         "--mods-inspect" => Some(Command::ModsInspect(value(i))),
         "--mods-install" => Some(Command::ModsInstall { session_id: value(i), selections: value2(i) }),
         "--mods-cancel" => Some(Command::ModsCancel(value(i))),
+        "--mods-browse" => Some(Command::ModsBrowse { source: value(i), sort: value2(i), page: value3(i), query: value4(i) }),
+        "--mods-detail" => Some(Command::ModsDetail { source: value(i), id: value2(i) }),
+        "--mods-download" => Some(Command::ModsDownload(value(i))),
         _ => None,
     })
 }
@@ -94,6 +110,9 @@ pub fn run(cmd: Command) -> i32 {
         Command::ModsInspect(path) => mods_inspect(&cfg, &path),
         Command::ModsInstall { session_id, selections } => mods_install(&cfg, &session_id, &selections),
         Command::ModsCancel(session_id) => mods_cancel(&session_id),
+        Command::ModsBrowse { source, sort, page, query } => mods_browse(&source, &sort, &page, &query),
+        Command::ModsDetail { source, id } => mods_detail(&source, &id),
+        Command::ModsDownload(payload_json) => mods_download(&cfg, &payload_json),
     });
     let end = result.unwrap_or_else(|message| json!({ "state": "error", "message": message }));
     let code = if end["state"] == "done" { 0 } else { 1 };
@@ -619,6 +638,57 @@ fn mods_cancel(session_id: &str) -> Result<Value, String> {
     Ok(json!({ "state": "done" }))
 }
 
+fn mods_browse(source: &str, sort: &str, page: &str, query: &str) -> Result<Value, String> {
+    let src = if source.is_empty() { "all" } else { source };
+    let srt = if sort.is_empty() { "popular" } else { sort };
+    let page_num: u32 =
+        if page.is_empty() { 1 } else { page.parse::<u32>().map_err(|_| "--mods-browse page must be a positive integer.".to_string())?.max(1) };
+    let res = mod_browse::browse_mods(src, srt, query, page_num);
+    let mut val = serde_json::to_value(res).map_err(|e| format!("cannot serialize browse page: {e}"))?;
+    val["state"] = "done".into();
+    Ok(val)
+}
+
+fn mods_detail(source: &str, id: &str) -> Result<Value, String> {
+    if source.is_empty() || id.is_empty() {
+        return Err("--mods-detail needs <source> <id>.".into());
+    }
+    let detail = mod_browse::fetch_mod_detail(source, id)?;
+    let mut val = serde_json::to_value(detail).map_err(|e| format!("cannot serialize mod detail: {e}"))?;
+    val["state"] = "done".into();
+    Ok(val)
+}
+
+#[derive(serde::Deserialize)]
+struct ModDownloadPayload {
+    item: mod_browse::BrowseModItem,
+    file: mod_browse::BrowseFile,
+}
+
+fn mods_download(cfg: &Config, payload_json: &str) -> Result<Value, String> {
+    let payload: ModDownloadPayload =
+        serde_json::from_str(payload_json).map_err(|e| format!("--mods-download needs JSON with item and file: {e}"))?;
+    mod_install::cleanup_abandoned_staging();
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let file_name = payload.file.name.clone();
+    let preview = mod_browse::download_and_inspect(&game_dir.join("mods"), &payload.item, &payload.file, |prog| {
+        emit(
+            "progress",
+            json!({
+                "phase": "download",
+                "file_id": prog.file_id,
+                "done": prog.done,
+                "total": prog.total,
+                "message": format!("Downloading {file_name}"),
+            }),
+        );
+    })?;
+    let mut val = serde_json::to_value(preview).map_err(|e| format!("cannot serialize install preview: {e}"))?;
+    val["state"] = "done".into();
+    Ok(val)
+}
+
 /// The parts fefw_build.py runs, in order, each counting from 0 again: the build step's share is split between them, so that a part
 /// that cannot count (linking says 0 of 1 until it ends) starts where the one before ended instead of at the step's start.
 const BUILD_PARTS: [&str; 5] = ["verify", "lift", "compile", "link", "finish"];
@@ -777,6 +847,15 @@ mod tests {
             Some(Command::ModsInstall { session_id: "s-1".into(), selections: r#"[{"id":".","target_name":"a","replace_existing":false}]"#.into() })
         );
         assert_eq!(command(&args(&["--mods-cancel", "s-1"])), Some(Command::ModsCancel("s-1".into())));
+        assert_eq!(
+            command(&args(&["--mods-browse", "gamebanana", "updated", "2", "portraits"])),
+            Some(Command::ModsBrowse { source: "gamebanana".into(), sort: "updated".into(), page: "2".into(), query: "portraits".into() })
+        );
+        assert_eq!(
+            command(&args(&["--mods-detail", "registry", "classic-ui"])),
+            Some(Command::ModsDetail { source: "registry".into(), id: "classic-ui".into() })
+        );
+        assert_eq!(command(&args(&["--mods-download", r#"{"item":{},"file":{}}"#])), Some(Command::ModsDownload(r#"{"item":{},"file":{}}"#.into())));
         assert_eq!(parse_bool_flag("on", "err"), Ok(true));
         assert_eq!(parse_bool_flag("OFF", "err"), Ok(false));
         assert!(parse_bool_flag("maybe", "err").is_err());
