@@ -202,13 +202,37 @@ pub fn html_to_plain_text(html: &str) -> String {
             out.push(ch);
         }
     }
-    let decoded =
-        out.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ");
+    // Decode entities with `&amp;` last so double-encoded entities (e.g. `&amp;lt;`) are not decoded twice.
+    let decoded = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+
+    // Strip any complete `<...>` tag-like sequences introduced by decoding `&lt;`/`&gt;`, while preserving
+    // standalone comparisons such as `2 < 3` that have no matching `>`.
+    let mut sanitized = String::with_capacity(decoded.len());
+    let mut rest = decoded.as_str();
+    while let Some(open) = rest.find('<') {
+        sanitized.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('>') {
+            rest = &after[close + 1..];
+        } else {
+            sanitized.push('<');
+            rest = after;
+        }
+    }
+    sanitized.push_str(rest);
 
     // Collapse excessive blank lines while preserving paragraphs.
     let mut cleaned = Vec::new();
     let mut blank_run = 0usize;
-    for line in decoded.lines() {
+    for line in sanitized.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             blank_run += 1;
@@ -729,6 +753,8 @@ mod tests {
     fn strips_html_to_clean_plain_text() {
         let html = "<p>Hello &amp; <b>world</b>!</p><p>Second<br>line &quot;quoted&quot;</p>";
         assert_eq!(html_to_plain_text(html), "Hello & world!\nSecond\nline \"quoted\"");
+        assert_eq!(html_to_plain_text("&lt;img src=x onerror=alert(1)&gt; safe"), "safe");
+        assert_eq!(html_to_plain_text("2 &lt; 3"), "2 < 3");
     }
 
     #[test]

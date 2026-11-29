@@ -68,6 +68,7 @@ export async function render(el, ctx) {
   let browseHasMore = false;
   let browseItems = [];
   let browseError = null;
+  let browseRetryPage = null;
   let browseReqSeq = 0;
   let searchTimer = null;
 
@@ -90,29 +91,34 @@ export async function render(el, ctx) {
 
   function installedStateFor(item) {
     const gbId = item.gamebanana_id || (item.source === 'gamebanana' ? item.id : null);
-    const match = snap.mods.find(
+    const matches = snap.mods.filter(
       (m) =>
         m.source &&
         ((m.source.kind === item.source && m.source.id === item.id) ||
           (gbId && (m.source.gamebanana_id === gbId || (m.source.kind === 'gamebanana' && m.source.id === gbId)))),
     );
-    if (!match) return { installed: false, updateAvailable: false, folder: null };
-    const newerTime = Boolean(item.updated_at && match.source.updated_at && item.updated_at > match.source.updated_at);
-    const savedVer = match.source.catalog_version ?? match.version;
-    const newerVer = Boolean(item.version && savedVer && item.version.trim() !== savedVer.trim());
-    return { installed: true, updateAvailable: newerTime || newerVer, folder: match.folder };
+    if (matches.length === 0) return { installed: false, updateAvailable: false, folder: null };
+    const updateAvailable = matches.some((m) => {
+      const newerTime = Boolean(item.updated_at && m.source.updated_at && item.updated_at > m.source.updated_at);
+      const savedVer = m.source.catalog_version ?? m.version;
+      const newerVer = Boolean(item.version && savedVer && item.version.trim() !== savedVer.trim());
+      return newerTime || newerVer;
+    });
+    return { installed: true, updateAvailable, folder: matches[0].folder };
   }
 
-  async function loadBrowse(reset = true) {
+  async function loadBrowse(reset = true, pageOverride = null) {
     const req = ++browseReqSeq;
-    const nextPage = reset ? 1 : browsePage + 1;
+    const nextPage = pageOverride ?? (reset ? 1 : browsePage + 1);
     if (reset) {
       browseLoading = true;
       browseError = null;
+      browseRetryPage = null;
       browseItems = [];
       browseHasMore = false;
     } else {
       browseLoadingMore = true;
+      browseError = null;
     }
     draw();
     try {
@@ -124,12 +130,13 @@ export async function render(el, ctx) {
       });
       if (!isActive() || req !== browseReqSeq) return;
       const errMsg = res.gamebanana_error || res.registry_error || null;
-      if (!reset && errMsg && res.items.length === 0) {
+      if (!reset && pageOverride == null && errMsg && res.items.length === 0) {
         // Keep current page and Load more state so the user can retry without losing remaining pages.
         browseError = errMsg;
+        browseRetryPage = nextPage;
       } else {
         browseLoaded = true;
-        browsePage = res.page;
+        browsePage = reset ? res.page : Math.max(browsePage, res.page);
         browseHasMore = res.has_more;
         if (reset) {
           browseItems = res.items;
@@ -143,10 +150,12 @@ export async function render(el, ctx) {
           }
         }
         browseError = browseItems.length === 0 ? errMsg : res.gamebanana_error || null;
+        browseRetryPage = browseError ? nextPage : null;
       }
     } catch (e) {
       if (!isActive() || req !== browseReqSeq) return;
       browseError = errText(e);
+      browseRetryPage = nextPage;
     } finally {
       if (isActive() && req === browseReqSeq) {
         browseLoading = false;
@@ -422,6 +431,19 @@ export async function render(el, ctx) {
       else unlistenDrop = fn;
     })
     .catch(() => {});
+
+  ctx.onLeave?.(() => {
+    if (unlistenProg) {
+      unlistenProg();
+      unlistenProg = null;
+    }
+    if (unlistenDrop) {
+      unlistenDrop();
+      unlistenDrop = null;
+    }
+    clearTimeout(searchTimer);
+    closeMenu();
+  });
 
   function topLevelFolders() {
     return snap.mods.filter((m) => m.top_level).map((m) => m.folder);
@@ -1171,7 +1193,10 @@ export async function render(el, ctx) {
         loadBrowse(true);
       });
     });
-    el.querySelector('#browse-retry')?.addEventListener('click', () => loadBrowse(browseItems.length === 0));
+    el.querySelector('#browse-retry')?.addEventListener('click', () => {
+      if (browseItems.length === 0) loadBrowse(true);
+      else loadBrowse(false, browseRetryPage ?? browsePage);
+    });
     el.querySelector('#browse-more')?.addEventListener('click', () => loadBrowse(false));
     el.querySelectorAll('[data-browse-detail]').forEach((btn) => {
       btn.addEventListener('click', () => {
