@@ -1163,7 +1163,94 @@ fn prepare_step(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Res
     }
 }
 
+/// File count of the complete RomFS for the supported version (matches `game-build/fefw/src/fefw_main.cpp`).
+const EXPECTED_ROMFS_FILES: u64 = 252_686;
+
+/// Counts regular files under `root`, stopping once `limit` is reached. Returns `Ok(None)` if `cancel` is set.
+fn count_dir_files(root: &Path, limit: u64, cancel: &AtomicBool) -> Result<Option<u64>, String> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = 0u64;
+    let mut visited = 0u64;
+    while let Some(dir) = stack.pop() {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", crate::dump::fwd(&dir)))?;
+        for entry in entries {
+            visited += 1;
+            if visited.is_multiple_of(1024) && cancel.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", crate::dump::fwd(&dir)))?;
+            let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", crate::dump::fwd(&entry.path())))?;
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
+                files += 1;
+                if files >= limit {
+                    return Ok(Some(files));
+                }
+            }
+        }
+    }
+    Ok(Some(files))
+}
+
+/// Checks that `p.romfs` (a folder or a direct `.nup` package) has at least `expected` files.
+/// Returns `Ok(false)` if cancelled, `Ok(true)` if complete, `Err` if missing or incomplete.
+fn verify_romfs_expected(r: &Runner, p: &Paths, expected: u64) -> Result<bool, String> {
+    let (step, part) = if p.package.is_some() {
+        if !package_build_ok(p) {
+            ("build", "verify")
+        } else if !shaders_ok(p) {
+            ("shaders", "")
+        } else {
+            ("ini", "")
+        }
+    } else if !exefs_ok(p) {
+        ("exefs", "")
+    } else if !shaders_ok(p) {
+        ("shaders", "")
+    } else {
+        ("ini", "")
+    };
+    r.progress(step, part, 0, 0, "Checking the RomFS files");
+
+    let count = if p.romfs.is_dir() {
+        match count_dir_files(&p.romfs, expected, &r.shared.cancel)? {
+            Some(n) => n,
+            None => return Ok(false),
+        }
+    } else if p.romfs.is_file() {
+        crate::nup::romfs_file_count(&p.romfs)?
+    } else {
+        return Err(format!(
+            "The RomFS folder or package was not found ({}). Check your game dump and run Set up again.",
+            crate::dump::fwd(&p.romfs)
+        ));
+    };
+
+    if count < expected {
+        return Err(format!(
+            "The game's RomFS is incomplete: {} has {} files, but the complete RomFS of this version has {}. \
+             Make sure the dump or copy finished and that updates/<version>/romfs has the base game's files merged in (update files overwriting base files), then run Set up again.",
+            crate::dump::fwd(&p.romfs),
+            count,
+            expected
+        ));
+    }
+    r.log(vec![format!("romfs: verified {} ({}+ files)", crate::dump::fwd(&p.romfs), count)]);
+    Ok(true)
+}
+
+fn verify_romfs(r: &Runner, p: &Paths) -> Result<bool, String> {
+    verify_romfs_expected(r, p, EXPECTED_ROMFS_FILES)
+}
+
 fn run_steps(r: &Runner, p: &Paths, jobs: usize, runner_setting: &str) -> Result<bool, String> {
+    if !verify_romfs(r, p)? {
+        return Ok(false);
+    }
     if let Some(tools) = &p.package {
         return run_package_steps(r, p, tools, jobs, runner_setting);
     }
@@ -1607,6 +1694,49 @@ mod tests {
         let args = fs::read_to_string(game.join("args.txt")).unwrap();
         let lines: Vec<&str> = args.lines().collect();
         assert_eq!(lines, [p.exe().to_str().unwrap(), "--prepare-shaders", "--if-needed"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_romfs_catches_missing_and_incomplete_dumps() {
+        let root = std::env::temp_dir().join(format!("fefw-verify-romfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let romfs = root.join("romfs");
+        let p = Paths {
+            repo: root.clone(),
+            exefs: root.join("exefs"),
+            romfs: romfs.clone(),
+            dlc: None,
+            game_dir: root.join("play"),
+            package: Some(root.join("tools")),
+            lang: String::new(),
+            skip_update_check: false,
+        };
+        let shared = Arc::new(Shared::default());
+        let r = Runner { shared: &shared, emit: &|_| {}, emit_log: &|_| {}, log_file: Mutex::new(None), log_path: p.log() };
+
+        // Missing path
+        let err = verify_romfs_expected(&r, &p, 5).unwrap_err();
+        assert!(err.contains("was not found"), "unexpected error: {err}");
+
+        // Incomplete directory (3 files across subdirs, need 5)
+        fs::create_dir_all(romfs.join("a/b")).unwrap();
+        fs::write(romfs.join("f1"), b"1").unwrap();
+        fs::write(romfs.join("a/f2"), b"2").unwrap();
+        fs::write(romfs.join("a/b/f3"), b"3").unwrap();
+        let err = verify_romfs_expected(&r, &p, 5).unwrap_err();
+        assert!(err.contains("has 3 files") && err.contains("has 5"), "unexpected error: {err}");
+
+        // Complete directory (reaches expected 5, stops early)
+        fs::write(romfs.join("a/f4"), b"4").unwrap();
+        fs::write(romfs.join("a/b/f5"), b"5").unwrap();
+        fs::write(romfs.join("a/b/f6"), b"6").unwrap();
+        assert_eq!(verify_romfs_expected(&r, &p, 5), Ok(true));
+
+        // Cancelled
+        shared.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(verify_romfs_expected(&r, &p, 5), Ok(false));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
