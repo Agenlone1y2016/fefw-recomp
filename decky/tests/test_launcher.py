@@ -783,6 +783,38 @@ class Mods(Case):
             await self.controller.delete_mod("missing")
         self.assertEqual(self.controller.mods["mods"][0]["folder"], "01-alpha")
 
+    async def test_mod_inspect_install_and_cancel(self):
+        preview_end = {
+            "state": "done",
+            "session_id": "s-42",
+            "source_name": "cool.zip",
+            "has_any_dll": False,
+            "candidates": [{"id": ".", "name": "Cool", "target_name": "Cool", "existing_folder": None,
+                            "has_romfs": True, "has_dll": False, "has_patch": False, "has_sites": False,
+                            "file_count": 1, "size_bytes": 512, "version": None, "author": None, "description": None}],
+        }
+        installed_end = dict(MODS, installed=1)
+        await self.ready(
+            mods_inspect=[["end", preview_end]],
+            mods_install=[["end", installed_end]],
+            mods_cancel=[["end", {"state": "done"}]],
+        )
+        preview = await self.controller.inspect_mod_source("/tmp/cool.zip")
+        self.assertEqual(preview["session_id"], "s-42")
+        self.assertEqual(len(preview["candidates"]), 1)
+
+        sels = [{"id": ".", "target_name": "Cool", "replace_existing": False}]
+        await self.controller.install_staged_mods("s-42", sels)
+        await self.controller.cancel_mod_install("s-99")
+
+        install_runs = [(r["argument"], r["extra"]) for r in self.runs()
+                        if r["argument"] in ("--mods-inspect", "--mods-install", "--mods-cancel")]
+        self.assertEqual(install_runs, [
+            ("--mods-inspect", ["/tmp/cool.zip"]),
+            ("--mods-install", ["s-42", json.dumps(sels)]),
+            ("--mods-cancel", ["s-99"]),
+        ])
+
 
 class Display(unittest.TestCase):
     def test_the_steam_clients_display_is_taken(self):

@@ -121,6 +121,23 @@ class Plugin:
             self.controller.error = str(e)
         return self._answer()
 
+    async def inspect_mod_source(self, path: str):
+        try:
+            preview = await self.controller.inspect_mod_source(path)
+            return {"preview": preview, "error": None}
+        except fefw_launcher.LauncherError as e:
+            return {"preview": None, "error": str(e)}
+
+    async def install_staged_mods(self, session_id: str, selections: list):
+        try:
+            await self.controller.install_staged_mods(session_id, selections)
+        except fefw_launcher.LauncherError as e:
+            self.controller.error = str(e)
+        return self._answer()
+
+    async def cancel_mod_install(self, session_id: str):
+        await self.controller.cancel_mod_install(session_id)
+
     async def download(self, kind: str, setting: str, choice: str):
         return self._answer(lambda: self.controller.download(kind, setting, choice))
 

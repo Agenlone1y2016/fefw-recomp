@@ -30,9 +30,10 @@ QUESTIONS = (
     "--settings",
     "--set",
     "--mods-list",
+    "--mods-cancel",
 )  # read-only / short commands that do not listen for "cancel"
 # Commands that move, rename, or delete files in the install and must not be SIGKILL'd mid-operation on plugin unload.
-LEAVE_ON_STOP = ("--update", "--mods-toggle", "--mods-reorder", "--mods-delete", "--mods-set-dll")
+LEAVE_ON_STOP = ("--update", "--mods-toggle", "--mods-reorder", "--mods-delete", "--mods-set-dll", "--mods-install")
 LINE_LIMIT = 32 * 1024 * 1024  # the release notes and mod list (with thumbnails) come as one line
 QUERY_TIMEOUT = 120.0
 # The shader preparation runs the game. A display that does not work can leave it waiting for ever, with nothing said.
@@ -545,6 +546,36 @@ class Controller:
 
     async def set_dll_mods(self, enabled):
         await self._mutate_mods("--mods-set-dll", ["on" if enabled else "off"], "The DLL mods setting could not be changed.")
+
+    async def inspect_mod_source(self, source_path):
+        if self.job:
+            raise LauncherError("Wait for the running job to finish.")
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        answer = await self._run(self._new("--mods-inspect", NO_DISPLAY, [str(source_path)]), timeout=QUERY_TIMEOUT)
+        if answer.get("state") != "done":
+            raise LauncherError(answer.get("message") or "Could not inspect mod source.")
+        return {
+            "session_id": answer["session_id"],
+            "source_name": answer["source_name"],
+            "has_any_dll": bool(answer.get("has_any_dll")),
+            "candidates": answer.get("candidates") or [],
+        }
+
+    async def install_staged_mods(self, session_id, selections):
+        await self._mutate_mods(
+            "--mods-install",
+            [str(session_id), json.dumps(list(selections))],
+            "Could not install selected mods.",
+        )
+
+    async def cancel_mod_install(self, session_id):
+        if not session_id or self._closing or not self.install_dir:
+            return
+        try:
+            await self._run(self._new("--mods-cancel", NO_DISPLAY, [str(session_id)]), timeout=QUERY_TIMEOUT)
+        except LauncherError:
+            pass
 
     async def _read_status(self, quietly=False):
         """Reads the install's status, which stays on this device. False when it cannot be read, with the reason in `error`.

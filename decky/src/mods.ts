@@ -48,6 +48,42 @@ export interface ModsSnapshot {
   mods: ModEntry[];
 }
 
+export interface InstallCandidate {
+  id: string;
+  name: string;
+  target_name: string;
+  existing_folder: string | null;
+  has_romfs: boolean;
+  has_dll: boolean;
+  has_patch: boolean;
+  has_sites: boolean;
+  file_count: number;
+  size_bytes: number;
+  version: string | null;
+  author: string | null;
+  description: string | null;
+}
+
+export interface InstallPreview {
+  session_id: string;
+  source_name: string;
+  has_any_dll: boolean;
+  candidates: InstallCandidate[];
+}
+
+export interface InstallSelection {
+  id: string;
+  target_name: string;
+  replace_existing: boolean;
+}
+
+export interface InstallDraftItem {
+  id: string;
+  checked: boolean;
+  target_name: string;
+  replace_existing: boolean;
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
   const kb = bytes / 1024;
@@ -117,4 +153,54 @@ export function topLevelPosition(
 export function applyFolderRename(folder: string, renames: Record<string, string> | null | undefined): string {
   if (!renames) return folder;
   return Object.prototype.hasOwnProperty.call(renames, folder) ? renames[folder] : folder;
+}
+
+/**
+ * Finds an existing top-level installed mod whose bare stem matches `targetName` (case-insensitive).
+ */
+export function findExistingModMatch(
+  mods: readonly Pick<ModEntry, "folder" | "top_level">[],
+  targetName: string,
+): string | null {
+  const key = targetName.trim().toLowerCase();
+  if (!key) return null;
+  const found = mods.find((m) => m.top_level && stripFolderPrefixes(m.folder).toLowerCase() === key);
+  return found ? found.folder : null;
+}
+
+export function initialInstallDraft(preview: InstallPreview): InstallDraftItem[] {
+  return preview.candidates.map((c) => ({
+    id: c.id,
+    checked: true,
+    target_name: c.target_name,
+    replace_existing: !!c.existing_folder,
+  }));
+}
+
+/**
+ * Validates draft install items before enabling the Install button.
+ * Returns null if ready to install, or a human-readable validation message.
+ */
+export function validateInstallDraft(
+  items: readonly InstallDraftItem[],
+  installedMods: readonly Pick<ModEntry, "folder" | "top_level">[],
+): string | null {
+  const selected = items.filter((i) => i.checked);
+  if (selected.length === 0) return "Select at least one mod to install.";
+  const seen = new Set<string>();
+  for (const item of selected) {
+    const trimmed = item.target_name.trim();
+    if (!trimmed) return "Folder name cannot be empty.";
+    if (trimmed.includes("/") || trimmed.includes("\\") || trimmed === "." || trimmed === "..") {
+      return `Invalid folder name: "${trimmed}".`;
+    }
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return `Duplicate folder name: "${trimmed}".`;
+    seen.add(key);
+    const existing = findExistingModMatch(installedMods, trimmed);
+    if (existing && !item.replace_existing) {
+      return `"${trimmed}" is already installed (${existing}). Enable Replace or rename it.`;
+    }
+  }
+  return null;
 }
