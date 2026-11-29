@@ -18,6 +18,7 @@
 #include "cull_fns.inc"
 
 extern "C" {
+void guest_trap(const char*, uint64_t) { std::abort(); }
 int nx_hle_cull_view_box_raw(uint64_t volume, uint64_t box);
 int nx_hle_cull_cylinder_box_raw(uint64_t volume, uint64_t box);
 }

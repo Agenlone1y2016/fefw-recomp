@@ -24,6 +24,43 @@ int zstd_enabled() {
     return v;
 }
 
+// Guard against the game's streaming zstd wrapper (f_710180a340) ignoring ZSTD_isError() from ZSTD_decompressStream() and retrying
+// the exact same failing ZSTD_decompressMultiFrame() call forever at 100% CPU (e.g. on a corrupt or truncated .zst asset in RomFS).
+// Both the native decoder and the lifted original must fail on the exact same arguments before this trips, so a frame that only the
+// lifted original can handle (or a one-off error handled by another caller) is unaffected.
+struct ZstdFailStreak {
+    uint64_t dctx = 0;
+    uint64_t dst = 0;
+    uint64_t dst_cap = 0;
+    uint64_t src = 0;
+    uint64_t src_size = 0;
+    uint32_t count = 0;
+};
+
+constexpr uint32_t kZstdRepeatTrapThreshold = 4;
+
+void note_zstd_result(ZstdFailStreak& streak, uint64_t dctx, uint64_t dst, uint64_t dst_cap, uint64_t src, uint64_t src_size,
+                      size_t result) {
+    if (!ZSTD_isError(result)) {
+        streak.count = 0;
+        return;
+    }
+    if (streak.count > 0 && streak.dctx == dctx && streak.dst == dst && streak.dst_cap == dst_cap && streak.src == src &&
+        streak.src_size == src_size) {
+        ++streak.count;
+    } else {
+        streak = {dctx, dst, dst_cap, src, src_size, 1};
+    }
+    if (streak.count >= kZstdRepeatTrapThreshold) {
+        streak.count = 0;
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "zstd decompression stuck in error loop (%s, src=%llu, dst=%llu): likely corrupt .zst asset in RomFS",
+                 ZSTD_getErrorName(result), static_cast<unsigned long long>(src_size), static_cast<unsigned long long>(dst_cap));
+        guest_trap(msg, 0x71000c6a60ULL);
+    }
+}
+
 }  // namespace
 
 // The game's zstd (1.5.x, statically linked in main): ZSTD_decompressMultiFrame(dctx, dst, dstCapacity, src, srcSize, dict, dictSize,
@@ -38,21 +75,30 @@ int zstd_enabled() {
 // set, the call stays with the original, so a window limit or format the native decoder does not share cannot change a result.
 extern "C" void nx_hle_zstd_multiframe(Ctx* c, void (*orig)(Ctx*)) {
     const uint64_t dctx = c->x[0];
+    const uint64_t dst = c->x[1];
+    const uint64_t dst_cap = c->x[2];
+    const uint64_t src = c->x[3];
+    const uint64_t src_size = c->x[4];
+    static thread_local ZstdFailStreak streak;
     if (!zstd_enabled() || c->x[5] || c->x[6] || c->x[7] || rd32(dctx + 0x7598) != 0 || rd64(dctx + 0x7638) != (1ull << 27) + 1) {
         orig(c);
+        note_zstd_result(streak, dctx, dst, dst_cap, src, src_size, static_cast<size_t>(c->x[0]));
         return;
     }
     static thread_local ZSTD_DCtx* d = nullptr;
     if (!d && !(d = ZSTD_createDCtx())) {
         orig(c);
+        note_zstd_result(streak, dctx, dst, dst_cap, src, src_size, static_cast<size_t>(c->x[0]));
         return;
     }
-    const size_t r = ZSTD_decompressDCtx(d, reinterpret_cast<void*>(c->x[1]), static_cast<size_t>(c->x[2]),
-                                         reinterpret_cast<const void*>(c->x[3]), static_cast<size_t>(c->x[4]));
+    const size_t r = ZSTD_decompressDCtx(d, reinterpret_cast<void*>(dst), static_cast<size_t>(dst_cap),
+                                         reinterpret_cast<const void*>(src), static_cast<size_t>(src_size));
     if (ZSTD_isError(r)) {
         orig(c);
+        note_zstd_result(streak, dctx, dst, dst_cap, src, src_size, static_cast<size_t>(c->x[0]));
         return;
     }
+    streak.count = 0;
     c->x[0] = r;
 }
 
