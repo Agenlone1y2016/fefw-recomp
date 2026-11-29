@@ -152,7 +152,7 @@ impl Paths {
 const MOD_SITE_KINDS: [&str; 3] = ["inline", "midhook", "entryhook"];
 
 /// A site list: its @nsobid (upper case, "" when it has none) and its (kind, address) lines.
-fn read_site_list(path: &Path) -> Option<(String, Vec<(String, u64)>)> {
+pub(crate) fn read_site_list(path: &Path) -> Option<(String, Vec<(String, u64)>)> {
     let text = fs::read_to_string(path).ok()?;
     let mut bid = String::new();
     let mut sites = Vec::new();
@@ -184,7 +184,7 @@ fn same_build(mod_bid: &str, main_bid: &str) -> bool {
 
 /// main's build ID (NSO header +0x40, 32 bytes) as hex and its code (.text memory offset and size, header +0x14 / +0x18); None
 /// when the file cannot be read.
-fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
+pub(crate) fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
     let mut head = [0u8; 0x60];
     fs::File::open(p.plain_exefs().join("main")).and_then(|mut f| f.read_exact(&mut head)).ok()?;
     let word = |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]) as u64;
@@ -192,7 +192,7 @@ fn main_header(p: &Paths) -> Option<(String, u64, u64)> {
 }
 
 /// One site a mod adds: the mod's name (`<folder>` or `<folder>/<subfolder>`), `<mod>/exefs/<file>:<line>`, kind, guest address.
-type ModSite = (String, String, String, u64);
+pub(crate) type ModSite = (String, String, String, u64);
 
 const MAIN_BASE: u64 = 0x71_0000_0000;
 const NEXT_MODULE: u64 = 0x75_0000_0000;
@@ -235,6 +235,65 @@ fn find_mod_dirs(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// Validates one mod directory's `exefs/*.sites` files against `header` (main's build ID and `.text` range).
+pub(crate) fn validate_mod_sites_dir(name: &str, d: &Path, header: Option<&(String, u64, u64)>) -> Result<Vec<ModSite>, String> {
+    let bid = header.map(|h| h.0.as_str()).unwrap_or("");
+    let mut out = Vec::new();
+    let Ok(files) = fs::read_dir(d.join("exefs")) else { return Ok(out) };
+    let mut files: Vec<PathBuf> =
+        files.flatten().map(|e| e.path()).filter(|f| f.is_file() && f.extension().is_some_and(|x| x.eq_ignore_ascii_case("sites"))).collect();
+    files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    for f in files {
+        let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let where_ = format!("{name}/exefs/{file}");
+        let Ok(text) = fs::read_to_string(&f) else { continue };
+        let mut mbid: Option<String> = None;
+        let mut recs = Vec::new();
+        for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let ln = i + 1;
+            let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
+            if t.is_empty() {
+                continue;
+            }
+            if t[0].eq_ignore_ascii_case("@nsobid") {
+                if t.len() != 2 {
+                    return Err(format!("{where_}:{ln}: @nsobid takes one build ID"));
+                }
+                mbid = Some(t[1].to_string());
+                continue;
+            }
+            if !MOD_SITE_KINDS.contains(&t[0]) {
+                // a kind another port defines, or a later one: skipped, as the release script does (issue #165)
+                continue;
+            }
+            let addr = (t.len() == 2)
+                .then(|| u64::from_str_radix(t[1].trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+                .flatten()
+                .ok_or_else(|| format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\""))?;
+            recs.push((ln, t[0].to_string(), addr));
+        }
+        let Some(mbid) = mbid else {
+            return Err(format!("{where_} has no @nsobid line (the build ID of the main its sites are for)"));
+        };
+        if !same_build(&mbid, bid) {
+            continue; // another version of the game
+        }
+        for (ln, kind, addr) in recs {
+            if addr % 4 != 0 || !(MAIN_BASE..NEXT_MODULE).contains(&addr) {
+                return Err(format!("{where_}:{ln}: 0x{addr:x} is not an instruction address in main (main is at 0x{MAIN_BASE:x})"));
+            }
+            if let Some((_, text_off, text_size)) = header {
+                let off = addr - MAIN_BASE;
+                if !(*text_off..text_off + text_size).contains(&off) {
+                    return Err(format!("{where_}:{ln}: 0x{addr:x} is outside main's code"));
+                }
+            }
+            out.push((name.to_string(), format!("{where_}:{ln}"), kind, addr));
+        }
+    }
+    Ok(out)
+}
+
 /// The installed mods' sites for this game build, checked as game-build/release/fefw_build.py collect_mod_sites and write_sites
 /// check them, with the same messages: a line that is not `<kind> <hex address>`, a file without @nsobid, an address that is not
 /// an instruction in main's code. Unknown site kinds are skipped (issue #165). The first problem is the error. A mod's exefs/
@@ -242,61 +301,9 @@ fn find_mod_dirs(root: &Path) -> Vec<(String, PathBuf)> {
 /// Set up).
 fn mod_sites(p: &Paths) -> Result<Vec<ModSite>, String> {
     let header = main_header(p);
-    let bid = header.as_ref().map(|h| h.0.clone()).unwrap_or_default();
     let mut out = Vec::new();
     for (name, d) in find_mod_dirs(&p.mods()) {
-        let Ok(files) = fs::read_dir(d.join("exefs")) else { continue };
-        let mut files: Vec<PathBuf> =
-            files.flatten().map(|e| e.path()).filter(|f| f.is_file() && f.extension().is_some_and(|x| x.eq_ignore_ascii_case("sites"))).collect();
-        files.sort_by_key(|f| f.file_name().map(|n| n.to_string_lossy().to_lowercase()));
-        for f in files {
-            let file = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let where_ = format!("{name}/exefs/{file}");
-            let Ok(text) = fs::read_to_string(&f) else { continue };
-            let mut mbid: Option<String> = None;
-            let mut recs = Vec::new();
-            for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
-                let ln = i + 1;
-                let t: Vec<&str> = line.split('#').next().unwrap_or("").split_whitespace().collect();
-                if t.is_empty() {
-                    continue;
-                }
-                if t[0].eq_ignore_ascii_case("@nsobid") {
-                    if t.len() != 2 {
-                        return Err(format!("{where_}:{ln}: @nsobid takes one build ID"));
-                    }
-                    mbid = Some(t[1].to_string());
-                    continue;
-                }
-                if !MOD_SITE_KINDS.contains(&t[0]) {
-                    // a kind another port defines, or a later one: skipped, as the release script does (issue #165)
-                    continue;
-                }
-                let addr = (t.len() == 2)
-                    .then(|| u64::from_str_radix(t[1].trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
-                    .flatten()
-                    .ok_or_else(|| format!("{where_}:{ln}: expected \"<kind> <guest address in hex>\""))?;
-                recs.push((ln, t[0].to_string(), addr));
-            }
-            let Some(mbid) = mbid else {
-                return Err(format!("{where_} has no @nsobid line (the build ID of the main its sites are for)"));
-            };
-            if !same_build(&mbid, &bid) {
-                continue; // another version of the game
-            }
-            for (ln, kind, addr) in recs {
-                if addr % 4 != 0 || !(MAIN_BASE..NEXT_MODULE).contains(&addr) {
-                    return Err(format!("{where_}:{ln}: 0x{addr:x} is not an instruction address in main (main is at 0x{MAIN_BASE:x})"));
-                }
-                if let Some((_, text_off, text_size)) = &header {
-                    let off = addr - MAIN_BASE;
-                    if !(*text_off..text_off + text_size).contains(&off) {
-                        return Err(format!("{where_}:{ln}: 0x{addr:x} is outside main's code"));
-                    }
-                }
-                out.push((name.clone(), format!("{where_}:{ln}"), kind, addr));
-            }
-        }
+        out.extend(validate_mod_sites_dir(&name, &d, header.as_ref())?);
     }
     Ok(out)
 }
@@ -440,7 +447,7 @@ fn mods_fingerprint(mods: &Path) -> u64 {
     h.finish()
 }
 
-fn package_build_ok(p: &Paths) -> bool {
+pub(crate) fn package_build_ok(p: &Paths) -> bool {
     let Some(tools) = &p.package else { return false };
     let done = p.in_game(&["build", "done.json"]);
     let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
