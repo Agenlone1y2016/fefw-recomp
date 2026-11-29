@@ -311,8 +311,11 @@ export async function render(el, ctx) {
   const fixedRender = String(files.game['fefw.render'] ?? '').trim() !== '';
   const readCustomFpsLimit = () => {
     if (!data.controls_exists) return '';
-    const raw = String(files.controls['display.fps_limit'] ?? files.controls['display.fps_cap'] ?? '').trim();
-    return raw && raw.toLowerCase() !== 'auto' ? raw : '';
+    for (const k of ['display.fps_limit', 'display.fps_cap']) {
+      const raw = String(files.controls[k] ?? '').trim();
+      if (raw && raw.toLowerCase() !== 'auto') return raw;
+    }
+    return '';
   };
   let customFpsLimit = readCustomFpsLimit();
 
