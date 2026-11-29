@@ -283,6 +283,11 @@ pub fn start(
     if !exe.is_file() {
         return Err(format!("fefw.exe was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
     }
+    if let Some(rt) = exe.parent().map(|d| d.join("fefw_rt.dll")) {
+        if !rt.is_file() {
+            return Err(format!("fefw_rt.dll was not found at {}. Run Set up again.", crate::dump::fwd(&rt)));
+        }
+    }
     let runner = runner(runner_setting)?;
     let app2 = app.clone();
     let dir = game_dir.to_path_buf();

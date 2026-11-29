@@ -478,6 +478,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
 }  // namespace
 
 [[noreturn]] void exit_process(int code, const char* verdict, const std::string& message) {
+    nxrt::watchdog_stop();                          // saving the pipeline cache on exit can exceed watchdog_seconds; don't write a freeze report
     G& st = g();
     NXLOG_I(kTag, "ending the process (%s): %s", verdict, message.c_str());
     NXLOG_I("runtime", "session: %s", nxrt::session_stamp().c_str());

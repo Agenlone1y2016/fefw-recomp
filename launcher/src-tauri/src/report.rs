@@ -184,7 +184,9 @@ pub fn prepare(opts: &Options, game_dir: &Path, code: Option<i32>, files: &[Repo
             }
         }
     }
-    let crash_cause = crash_cause.map(str::to_string).or_else(|| known_cause(code, found.get("fefw_crash.txt").map(String::as_str)));
+    let crash_cause = crash_cause
+        .map(str::to_string)
+        .or_else(|| known_cause(code, found.get("fefw_crash.txt").map(String::as_str), std::env::consts::OS, log_raw.is_empty()));
 
     let build_id =
         if !metrics.build_id.is_empty() { metrics.build_id.clone() } else { crate::update::BUILD_ID.unwrap_or(&opts.launcher_version).to_string() };
@@ -384,7 +386,7 @@ fn detect_trigger(code: Option<i32>, files: &[ReportFile], m: &LogMetrics) -> Op
 }
 
 /// A cause the exit code or the crash report shows plainly, for a run the launcher has no explanation of its own for.
-fn known_cause(code: Option<i32>, crash_report: Option<&str>) -> Option<String> {
+fn known_cause(code: Option<i32>, crash_report: Option<&str>, os: &str, empty_log: bool) -> Option<String> {
     if let Some(report) = crash_report {
         if report.contains("GPU DEVICE LOST") {
             return Some("GPU device lost".to_string());
@@ -398,6 +400,8 @@ fn known_cause(code: Option<i32>, crash_report: Option<&str>) -> Option<String> 
     }
     match code.map(|c| c as u32) {
         Some(0xC000_0135) => Some("a DLL was not found (0xC0000135)".to_string()),
+        // Wine truncates STATUS_DLL_NOT_FOUND (0xC0000135) to 8-bit POSIX exit status 0x35 (53) before fefw.exe starts.
+        Some(53) if os != "windows" && empty_log => Some("a DLL was not found (0xC0000135)".to_string()),
         Some(0xCFFF_FFFF) => Some("ended while not responding (0xCFFFFFFF)".to_string()),
         _ => None,
     }
@@ -949,13 +953,16 @@ mod tests {
 
     #[test]
     fn names_the_causes_it_can_tell() {
-        assert_eq!(known_cause(Some(5), Some("GPU DEVICE LOST (reason: x)\n")).as_deref(), Some("GPU device lost"));
+        assert_eq!(known_cause(Some(5), Some("GPU DEVICE LOST (reason: x)\n"), "windows", false).as_deref(), Some("GPU device lost"));
         let host = "HOST EXCEPTION 0xE0000003 (GUEST BREAK (svcBreak)) at host address 0x7fff2c15cf19 on thread main (tid 30488)\n  in x.dll\n";
-        assert_eq!(known_cause(Some(4), Some(host)).as_deref(), Some("host exception 0xE0000003 (GUEST BREAK (svcBreak))"));
-        assert_eq!(known_cause(Some(-1073741515), None).as_deref(), Some("a DLL was not found (0xC0000135)"));
-        assert_eq!(known_cause(Some(-805306369), None).as_deref(), Some("ended while not responding (0xCFFFFFFF)"));
-        assert_eq!(known_cause(Some(1), None), None);
-        assert_eq!(known_cause(None, None), None);
+        assert_eq!(known_cause(Some(4), Some(host), "windows", false).as_deref(), Some("host exception 0xE0000003 (GUEST BREAK (svcBreak))"));
+        assert_eq!(known_cause(Some(-1073741515), None, "windows", true).as_deref(), Some("a DLL was not found (0xC0000135)"));
+        assert_eq!(known_cause(Some(53), None, "linux", true).as_deref(), Some("a DLL was not found (0xC0000135)"));
+        assert_eq!(known_cause(Some(53), None, "linux", false), None);
+        assert_eq!(known_cause(Some(53), None, "windows", true), None);
+        assert_eq!(known_cause(Some(-805306369), None, "windows", false).as_deref(), Some("ended while not responding (0xCFFFFFFF)"));
+        assert_eq!(known_cause(Some(1), None, "windows", false), None);
+        assert_eq!(known_cause(None, None, "windows", false), None);
     }
 
     #[test]
