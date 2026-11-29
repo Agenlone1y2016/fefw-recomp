@@ -727,7 +727,10 @@ void unmap_physical_memory(::Ctx* c) {
                 return;
             }
     }
-    mem::prepare_host_restrict(addr, size);
+    if (!mem::prepare_host_restrict(addr, size)) {
+        fail(c, "UnmapPhysicalMemory (active direct GPU pool)", kernel::kInvalidMemoryState, addr, size, 0);
+        return;
+    }
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         auto it = g_phys.find(g);
         if (it == g_phys.end()) continue;

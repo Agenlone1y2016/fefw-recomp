@@ -811,6 +811,33 @@ NXTEST(restrict_hook_runs_before_protect_decommit_and_release) {
     CHECK_EQ(g_hook_addr, fixed);
     CHECK_EQ(g_hook_size, kGr);
 
+    // When the hook refuses (e.g. an active direct GPU pool still covers the range), the page restriction must fail and leave pages RW.
+    static bool g_hook_allow = true;
+    g_hook_allow = false;
+    mem::set_restrict_hook([](uint64_t addr, uint64_t size) -> bool {
+        g_hook_addr = addr;
+        g_hook_size = size;
+        ++g_hook_calls;
+        g_hook_saw_rw = touch(addr, true);
+        return g_hook_allow;
+    });
+    CHECK(!mem::protect(p0, kPg, mem::Prot::None));
+    CHECK(touch(p0, true));
+    CHECK(!mem::protect(p0, kPg, mem::Prot::R));
+    CHECK(touch(p0, true));
+    CHECK(!mem::heap_decommit(0, kPg));
+    CHECK(touch(p0, true));
+
+    const uint64_t fixed2 = mem::kMainBase + (80ull << 20);
+    CHECK(mem::reserve_fixed(fixed2, kGr, "restrict-deny-test"));
+    CHECK(mem::commit(fixed2, kPg, mem::Prot::RW));
+    CHECK(!mem::decommit(fixed2, kPg));
+    CHECK(touch(fixed2, true));
+    CHECK(!mem::release_fixed(fixed2));
+    CHECK(touch(fixed2, true));
+    g_hook_allow = true;
+    CHECK(mem::release_fixed(fixed2));
+
     mem::set_restrict_hook(nullptr);
     mem::shutdown();
 }

@@ -228,6 +228,7 @@ void retire() {
         drain_pending_destroy();
         const uint64_t done = read_completed();
         std::vector<std::function<void()>> ready;
+        ready.reserve(g->deferred.size());
         // Fast path: entries are usually in monotonic serial order at the front.
         while (!g->deferred.empty() && g->deferred.front().serial <= done) {
             ready.push_back(std::move(g->deferred.front().fn));

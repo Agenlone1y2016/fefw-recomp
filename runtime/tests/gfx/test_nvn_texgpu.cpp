@@ -1868,10 +1868,21 @@ NXTEST(host_restrict_retires_deferred_unviewed_pool) {
 
     bool imported_ok = false;
     gpu::run_on_render_thread([&] {
-        const gpu::BufRef br = gpu::resolve_buffer(addr, 4096);
+        (void)gpu::resolve_buffer(addr, 4096);
+        const gpu::BufRef br = gpu::resolve_buffer_imported(addr, 4096);
         imported_ok = br.ok && br.buffer != VK_NULL_HANDLE;
     });
-    CHECK(imported_ok);
+    if (!imported_ok) {
+        be::pool_unregister(mp.get());
+        mp->dead.store(true);
+        be::lifetime_pool_retired(mp.get());
+        mp = nullptr;
+        gpu::finish();
+        CHECK(mem::release_fixed(addr));
+        nxtest::skip("driver refused direct external_memory_host import");
+        teardown(r);
+        return;
+    }
 
     // While the direct pool is still live, prepare_host_restrict reports that an active import still covers the sub-range.
     CHECK(!mem::prepare_host_restrict(addr + 4096, 4096));

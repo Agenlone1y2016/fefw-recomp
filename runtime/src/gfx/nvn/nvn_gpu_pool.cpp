@@ -853,12 +853,24 @@ bool ranges_overlap(uint64_t a0, uint64_t asz, uint64_t b0, uint64_t bsz) {
 }
 
 bool has_direct_live_overlap(uint64_t addr, uint64_t size) {
-    std::lock_guard<std::mutex> lk(g_live_mu);
-    if (g_rt_import_size && ranges_overlap(g_rt_import_base, g_rt_import_size, addr, size)) return true;
-    for (const PoolGpu* p : g_live) {
-        if (!p || p->failed || !p->base || !p->size) continue;
-        if (p->viewed && !p->direct_import.load(std::memory_order_acquire)) continue;
-        if (ranges_overlap(reinterpret_cast<uint64_t>(p->base), p->size, addr, size)) return true;
+    {
+        std::lock_guard<std::mutex> lk(g_live_mu);
+        if (g_rt_import_size && ranges_overlap(g_rt_import_base, g_rt_import_size, addr, size)) return true;
+        for (const PoolGpu* p : g_live) {
+            if (!p || p->failed || !p->base || !p->size) continue;
+            if (!p->direct_import.load(std::memory_order_acquire)) continue;
+            if (ranges_overlap(reinterpret_cast<uint64_t>(p->base), p->size, addr, size)) return true;
+        }
+    }
+    {
+        // A shared slab whose private view failed falls back to a direct import covering the full slab, which extends beyond any
+        // single small PoolGpu referencing it (and stays live while any sibling pool in the slab is alive).
+        std::lock_guard<std::mutex> lk(g_slabs_mu);
+        for (const auto& kv : g_slabs) {
+            auto s = kv.second.lock();
+            if (!s || s->view || s->mem == VK_NULL_HANDLE) continue;
+            if (ranges_overlap(kv.first, s->size, addr, size)) return true;
+        }
     }
     return false;
 }

@@ -462,7 +462,7 @@ bool release_fixed(uint64_t addr) {
         }
         size = it->second.size;
     }
-    if (size) prepare_host_restrict(addr, size);
+    if (size && !prepare_host_restrict(addr, size)) return false;
     std::lock_guard lk(g_fixed_mu);
     auto it = g_fixed.find(addr);
     if (it == g_fixed.end()) {
@@ -497,7 +497,7 @@ bool decommit(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
-    prepare_host_restrict(start, end - start);
+    if (!prepare_host_restrict(start, end - start)) return false;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);
     if (!VirtualFree(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_DECOMMIT)) {
         DWORD e = GetLastError();
@@ -512,7 +512,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
-    if (p == Prot::None || p == Prot::R || p == Prot::RX) prepare_host_restrict(start, end - start);
+    if ((p == Prot::None || p == Prot::R || p == Prot::RX) && !prepare_host_restrict(start, end - start)) return false;
     const DWORD np = protect_of(p);
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // pages the write tracker armed get this protection, not its own
     {   // heap: the page table says whether every page is committed, so one VirtualProtect does it (no VirtualQuery over the view)
@@ -806,7 +806,7 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
         start = offset & ~(kPage - 1);
         end = align_up(offset + size, kPage);
     }
-    prepare_host_restrict(kHeapBase + start, end - start);
+    if (!prepare_host_restrict(kHeapBase + start, end - start)) return false;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start);   // before g_heap_mu, as in heap_commit
     std::lock_guard lk(g_heap_mu);
     if (!g_heap_size || end > g_heap_size) return false;   // the heap went away meanwhile
