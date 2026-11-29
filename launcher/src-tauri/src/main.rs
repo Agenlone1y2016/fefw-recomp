@@ -918,8 +918,16 @@ async fn list_mods(app: AppHandle) -> Result<mods::ModsSnapshot, String> {
     tauri::async_runtime::spawn_blocking(move || mods::list_mods(&game_dir, setup_paths.as_ref())).await.map_err(|e| e.to_string())
 }
 
+fn ensure_setup_idle(state: &State<'_, Arc<setup::Shared>>) -> Result<(), String> {
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Wait for Set up to finish before changing mods.".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-async fn toggle_mod(app: AppHandle, folder: String, enable: bool) -> Result<mods::ModsSnapshot, String> {
+async fn toggle_mod(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String, enable: bool) -> Result<mods::ModsSnapshot, String> {
+    ensure_setup_idle(&state)?;
     let _lock = lock::for_write(&exe_dir())?;
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
@@ -934,7 +942,8 @@ async fn toggle_mod(app: AppHandle, folder: String, enable: bool) -> Result<mods
 }
 
 #[tauri::command]
-async fn reorder_mods(app: AppHandle, folders: Vec<String>) -> Result<mods::ModsSnapshot, String> {
+async fn reorder_mods(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folders: Vec<String>) -> Result<mods::ModsSnapshot, String> {
+    ensure_setup_idle(&state)?;
     let _lock = lock::for_write(&exe_dir())?;
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
@@ -949,7 +958,8 @@ async fn reorder_mods(app: AppHandle, folders: Vec<String>) -> Result<mods::Mods
 }
 
 #[tauri::command]
-async fn delete_mod(app: AppHandle, folder: String) -> Result<mods::ModsSnapshot, String> {
+async fn delete_mod(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder: String) -> Result<mods::ModsSnapshot, String> {
+    ensure_setup_idle(&state)?;
     let _lock = lock::for_write(&exe_dir())?;
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;

@@ -539,8 +539,12 @@ pub fn reorder_top_level(mods_dir: &Path, ordered_folders: &[String]) -> Result<
     // Phase 2: move temporary names to their final destinations.
     for (idx, (_, tmp, to)) in temps.iter().enumerate() {
         if let Err(e) = fs::rename(tmp, to) {
-            // Best-effort rollback of remaining temps back to original names.
-            for (orig, t, _) in &temps[idx..] {
+            // Move already-completed destinations back to their temporary names first so they cannot
+            // block restoring another mod's original name, then restore every original name.
+            for (_, t, dst) in temps[..idx].iter().rev() {
+                let _ = fs::rename(dst, t);
+            }
+            for (orig, t, _) in temps.iter().rev() {
                 let _ = fs::rename(t, orig);
             }
             return Err(format!("Could not finish reordering mods: {e}"));
@@ -682,6 +686,32 @@ mod tests {
         assert!(!read_dll_mods(&base));
         set_dll_mods(&base, true).unwrap();
         assert!(read_dll_mods(&base));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reorder_rolls_back_completely_when_final_rename_fails() {
+        let base = mktemp("rollback");
+        let mods = base.join("mods");
+
+        // `01-a` will move to `02-a`? No: put `02-short` first so its destination `01-short` succeeds,
+        // and put a 255-byte folder second so adding `02-` exceeds NAME_MAX (255) and fails in phase 2.
+        let long_name = "x".repeat(255);
+        fs::create_dir_all(mods.join("02-short/romfs")).unwrap();
+        fs::create_dir_all(mods.join(&long_name).join("romfs")).unwrap();
+
+        let err = reorder_top_level(&mods, &["02-short".into(), long_name.clone()]);
+        assert!(err.is_err());
+
+        // Both original directories must be restored and no hidden .fefw-reorder-* folders left behind.
+        assert!(mods.join("02-short/romfs").is_dir());
+        assert!(mods.join(&long_name).join("romfs").is_dir());
+        assert!(!mods.join("01-short").exists());
+        let leftovers: Vec<_> =
+            fs::read_dir(&mods).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(".fefw-reorder-")).collect();
+        assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
 
         let _ = fs::remove_dir_all(&base);
     }
