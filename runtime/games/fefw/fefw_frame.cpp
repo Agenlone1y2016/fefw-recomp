@@ -586,11 +586,11 @@ void frame_step(float step, int target) {
     int native = s.native.load(std::memory_order_relaxed);
     if (native <= 0) native = target;
     const float sc = std::clamp(static_cast<float>(native) / static_cast<float>(target), 0.125f, 1.0f);
-    const float sf = step > 0.0f ? std::clamp(step * static_cast<float>(native) / 60.0f, 0.125f, 1.0f) : sc;
+    const float sf = (!full(sc) && step > 0.0f) ? std::clamp(step * static_cast<float>(native) / 60.0f, 0.125f, 1.0f) : sc;
     s.s.store(sf, std::memory_order_relaxed);
     s.s_count.store(sc, std::memory_order_relaxed);
     bool tick = true;
-    if (!full(sf)) {
+    if (!full(sc)) {
         s.tick_acc += sf;
         tick = s.tick_acc >= 0.999f;
         if (tick) s.tick_acc = std::min(s.tick_acc - 1.0f, 1.0f);
