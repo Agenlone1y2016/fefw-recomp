@@ -256,7 +256,7 @@ progress::-webkit-progress-value { background: var(--color-accent); }
 .tab .dot { width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--color-warn); display: none; }
 .tab.dirty .dot { display: inline-block; }
 .card > .group-note { margin: calc(var(--space-2) * -1) 0 var(--space-2); }
-.card-details > summary {
+.card-collapsible > summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -265,11 +265,12 @@ progress::-webkit-progress-value { background: var(--color-accent); }
   user-select: none;
   list-style: none;
 }
-.card-details > summary::-webkit-details-marker { display: none; }
-.card-details > summary h2 { margin: 0; }
-.card-details > summary .chev { width: 18px; height: 18px; color: var(--color-text-dim); transition: transform var(--transition); flex: none; }
-.card-details[open] > summary .chev { transform: rotate(90deg); }
-.card-details[open] > summary { margin-bottom: var(--space-3); }
+.card-collapsible > summary::-webkit-details-marker { display: none; }
+.card-collapsible > summary h2 { display: flex; align-items: center; gap: var(--space-2); margin: 0; }
+.card-collapsible > summary h2 [data-lucide], .card-collapsible > summary h2 svg { color: var(--color-accent); }
+.card-collapsible > summary .chev { width: 18px; height: 18px; color: var(--color-text-dim); transition: transform var(--transition); flex: none; }
+.card-collapsible[open] > summary .chev { transform: rotate(90deg); }
+.card-collapsible[open] > summary { margin-bottom: var(--space-3); }
 .field-banner .banner-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); flex: 1; }
 .field .hint.warn { color: var(--color-warn); }
 

@@ -680,7 +680,7 @@ export async function render(el, ctx) {
     const body = `${note}${fields.map(fieldHtml).join('')}`;
     if (g.collapsible) {
       const open = openGroups.has(g.id);
-      return `<details class="card card-details" data-group="${g.id}" ${open ? 'open' : ''}><summary><h2>${icon(g.icon)}${esc(t(g.title))}</h2>${icon('chevron-right', 'chev')}</summary>${body}</details>`;
+      return `<details class="card card-collapsible" data-group="${g.id}" ${open ? 'open' : ''}><summary><h2>${icon(g.icon)}${esc(t(g.title))}</h2>${icon('chevron-right', 'chev')}</summary>${body}</details>`;
     }
     return `<div class="card"><h2>${icon(g.icon)}${esc(t(g.title))}</h2>${body}</div>`;
   };
