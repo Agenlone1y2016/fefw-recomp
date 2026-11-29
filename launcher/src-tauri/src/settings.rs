@@ -83,7 +83,11 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
             continue;
         }
         let path = file_for(dir, which)?;
-        let mut ini = load(&path).unwrap_or_else(Ini::empty);
+        let mut ini = match fs::read_to_string(&path) {
+            Ok(text) => Ini::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ini::empty(),
+            Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
+        };
         for e in mine {
             ini.set(&e.section, &e.key, &e.value);
         }
@@ -471,5 +475,16 @@ mod tests {
         assert!(!game.join(CONTROLS_INI).exists());
         apply(&game, &[Edit { file: "controls".into(), section: "tweaks".into(), key: "language".into(), value: "Japanese".into() }]).unwrap();
         assert_eq!(load(&game.join(CONTROLS_INI)).unwrap().get("tweaks", "language").as_deref(), Some("Japanese"));
+    }
+
+    #[test]
+    fn apply_errors_instead_of_replacing_unreadable_ini() {
+        let game = tmp("controls-unreadable");
+        // A directory at the file path produces a non-NotFound read error on every platform
+        fs::create_dir_all(game.join(CONTROLS_INI)).unwrap();
+        let err = apply(&game, &[Edit { file: "controls".into(), section: "tweaks".into(), key: "language".into(), value: "Japanese".into() }])
+            .unwrap_err();
+        assert!(err.contains("cannot read"), "unexpected error: {err}");
+        assert!(game.join(CONTROLS_INI).is_dir());
     }
 }

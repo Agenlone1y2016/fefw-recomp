@@ -425,7 +425,7 @@ fn output_allows_ultrawide(raw: &str) -> bool {
         _ => s
             .split_once('x')
             .and_then(|(w, h)| Some((w.parse::<f64>().ok()?, h.parse::<f64>().ok()?)))
-            .is_some_and(|(w, h)| w > 0.0 && h > 0.0 && w * 9.0 > h * 16.0 * 1.01),
+            .is_some_and(|(w, h)| w > 0.0 && h > 0.0 && (w * 9.0 > h * 16.0 * 1.01 || w * 9.0 * 1.01 < h * 16.0)),
     }
 }
 
@@ -1051,12 +1051,14 @@ mod tests {
         assert!(!output_allows_ultrawide("1440p"));
         assert!(!output_allows_ultrawide("1920x1080"));
         assert!(output_allows_ultrawide("window"));
+        assert!(output_allows_ultrawide("1920x1200"));
         assert!(output_allows_ultrawide("2560x1080"));
         assert!(output_allows_ultrawide("3440x1440"));
         assert!(output_allows_ultrawide("5120x1440"));
 
         let cfg = Config { lsfg: true, ..Config::default() };
         assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 1440p\n")).is_some());
+        assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 1920x1200\n")).is_none());
         assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 3440x1440\n")).is_none());
         assert_eq!(disabled_reason_for("frame_gen", &cfg, &Ini::parse("")).is_some(), cfg!(target_os = "linux"));
         assert!(disabled_reason_for("frame_gen", &Config::default(), &Ini::parse("")).is_none());

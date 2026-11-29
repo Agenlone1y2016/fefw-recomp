@@ -90,7 +90,7 @@ fn canonical(key: &str, v: &str, handheld: bool) -> String {
         ("fefw/shadow_size", "0") if !handheld => "2048".into(),
         ("fefw/quality", "console") if !handheld => "docked".into(),
         ("dlss/upscaler", "fsr") => "fsr3".into(),
-        ("dlss/frame_gen", "1" | "2" | "dlssg") => "dlss".into(),
+        ("dlss/frame_gen", "1" | "dlssg") => "dlss".into(),
         ("dlss/frame_gen", "3" | "fsr") => "fsr3".into(),
         _ => m,
     }
@@ -208,6 +208,9 @@ mod tests {
         assert_eq!(held(preset, &Ini::parse("[fefw]\nshadow_size = 4096\n")), None);
         // the F1 menu may leave fps60 on under 120
         assert_eq!(held(setting(&all, "fps_target"), &Ini::parse("[fefw]\nfps60 = 1\nfps120 = 1\n")), Some("120 fps"));
+        // frame_gen = 2 loads DLSS-G without generating frames, so it must stay distinct from enabled DLSS
+        assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 2\n")), None);
+        assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 1\n")), Some("NVIDIA DLSS (RTX 40 or newer)"));
         assert!(edits(preset, "No such", &Ini::parse("")).is_err());
     }
 

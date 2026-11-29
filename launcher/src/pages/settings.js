@@ -21,14 +21,15 @@ const fwd = (s) => String(s ?? '').trim().replace(/\\/g, '/');
 
 const wideAspect = (w, h) => w > 0 && h > 0 && w * 9 > h * 16 * 1.01;
 
-/** Whether an [fefw] output value can be wider than 16:9 (so [fefw] ultrawide has an effect). */
+/** Whether an [fefw] output value differs from 16:9 (wider or narrower, or dynamic window), so [fefw] ultrawide affects it. */
 function outputAllowsUltrawide(raw) {
   const s = lowerOf(raw);
   if (!s || ['console', '720p', '1080p', '1440p', '2160p', '4k'].includes(s)) return false;
   if (s === 'window') return true;
   const m = s.match(/^(\d+)x(\d+)$/);
   if (!m) return false;
-  return wideAspect(Number(m[1]), Number(m[2]));
+  const w = Number(m[1]), h = Number(m[2]);
+  return wideAspect(w, h) || (w > 0 && h > 0 && w * 9 * 1.01 < h * 16);
 }
 
 /** Output pixel dimensions as the runtime fits them (fefw_res.cpp: window_output + res_fit_output), or null when dynamic/unknown. */
@@ -141,7 +142,7 @@ const TABS = [
           { id: 'frame_gen', type: 'select', label: 'settings.frameGen.label', sec: 'dlss', key: 'frame_gen', def: '0',
             normalize: (v) => {
               const l = lowerOf(v);
-              return ['1', '2', 'dlss', 'dlssg', 'on'].includes(l) ? 'dlss' : ['3', 'fsr3', 'fsr'].includes(l) ? 'fsr3' : ['0', 'false', 'off', 'no', ''].includes(l) ? '0' : l;
+              return ['1', 'dlss', 'dlssg', 'on'].includes(l) ? 'dlss' : ['3', 'fsr3', 'fsr'].includes(l) ? 'fsr3' : ['0', 'false', 'off', 'no', ''].includes(l) ? '0' : l;
             },
             // FSR 3 frame generation runs under Proton too (RADV's single graphics queue: framegen_ffx_queues.h); on Linux LSFG-VK below is the other choice
             options: [['0', 'settings.frameGen.off'], ['dlss', 'settings.frameGen.dlss', { nv: true }], ['fsr3', 'settings.frameGen.fsr3']],

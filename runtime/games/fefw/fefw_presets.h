@@ -7,7 +7,7 @@
 //
 //            render_ratio          shadow_size          quality
 //   Low      0.5 (half per side)   1024                 handheld (the handheld config's lighter shadows and effects)
-//   Medium   0 (the game's own)    0 (the game's own)   console       = the defaults: the console's picture
+//   Medium   0.5 (half per side)   2048                 docked   (the docked console's picture)
 //   High     0.67                  4096                 docked
 //   Ultra    1.0 (native, DLAA)    8192                 docked
 //
@@ -40,7 +40,7 @@ struct GraphicsPreset {
 };
 inline constexpr GraphicsPreset kGraphicsPresets[] = {
     {"Low", {"0.5", "1024", "handheld", "reduced", "0", "reduced", "reduced"}},
-    {"Medium", {"0", "0", "console", "full", "1", "full", "full"}},
+    {"Medium", {"0.5", "2048", "docked", "full", "1", "full", "full"}},
     {"High", {"0.67", "4096", "docked", "full", "1", "full", "full"}},
     {"Ultra", {"1.0", "8192", "docked", "full", "1", "full", "full"}},
 };
