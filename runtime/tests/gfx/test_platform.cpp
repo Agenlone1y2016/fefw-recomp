@@ -422,7 +422,9 @@ NXTEST(create_window_on_monitor) {
         d.hidden = true;
         REQUIRE(platform::create_window(d));
         CHECK_EQ(platform::window_display(), 1);
+        CHECK(platform::window_display_id() != 0u);
         platform::destroy_window();
+        CHECK_EQ(platform::window_display_id(), 0u);
     }
 
     // An out-of-range monitor number falls back to the default display without failing creation.
@@ -432,6 +434,9 @@ NXTEST(create_window_on_monitor) {
     fallback.monitor = n + 10;
     fallback.hidden = true;
     REQUIRE(platform::create_window(fallback));
-    if (n >= 1) CHECK(platform::window_display() >= 1);
+    if (n >= 1) {
+        CHECK(platform::window_display() >= 1);
+        CHECK(platform::window_display_id() != 0u);
+    }
     platform::destroy_window();
 }

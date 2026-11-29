@@ -264,7 +264,7 @@ struct G {
     bool jc2_captured = false;           // play captured the mouse for the Joy-Con 2 mouse (not for a camera)
     uint64_t jc2_click_until[2] = {};    // a click shorter than a frame still reaches the game: left (R), right (ZR) held until then
     uint64_t last_status_ns = 0;
-    int last_display = 0;                // display number last seen on the main thread (avoids duplicate display-HDR queries)
+    uint32_t last_display_id = 0;        // stable display id last seen on the main thread (survives list renumbering on unplug)
     bool warned_thread = false;
 
     // button prompts: the device the player used last (Auto style) and a counter that changes with the bindings
@@ -530,15 +530,15 @@ void set_window_mode(const std::string& mode) {
 void on_display_changed() {
     G& st = g();
     if (!st.window) return;
-    const int cur = platform::window_display();
-    if (cur == 0 || cur == st.last_display) return;
-    st.last_display = cur;
+    const uint32_t id = platform::window_display_id();
+    if (id == 0 || id == st.last_display_id) return;
+    st.last_display_id = id;
     st.limiter.reset_schedule();
     apply_frame_cap(st.settings);   // another display can mean another refresh rate
     extras::DisplayHdrInfo di;
     extras::query_display_hdr(platform::native_hwnd(), &di);
     extras::hdr_update_display(di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.valid ? di.sdr_white_nits : 80.0f);
-    NXLOG_I(kTag, "display %d (%s): hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", cur, di.monitor,
+    NXLOG_I(kTag, "display %d (%s): hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", platform::window_display(), di.monitor,
             di.hdr_enabled ? "on" : "off", di.max_nits, di.sdr_white_nits, di.how);
 }
 
@@ -1588,7 +1588,7 @@ bool start(const StartOptions& opt) {
     if (st.window || st.overlay) svc_set_busy_hook(&busy_pump);
     kernel::set_blocked_hook(GetCurrentThreadId(), &keyboard_service);
     if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
-    if (st.window) st.last_display = platform::window_display();
+    if (st.window) st.last_display_id = platform::window_display_id();
     // The window starts windowed: also call this for "windowed" where that is not allowed. The saved setting is left as it is.
     const bool no_windowed = platform::allowed_mode(platform::FullscreenMode::Windowed) != platform::FullscreenMode::Windowed;
     if (st.window && (st.settings.display.window_mode != "windowed" || no_windowed)) set_window_mode(st.settings.display.window_mode);

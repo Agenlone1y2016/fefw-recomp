@@ -211,16 +211,19 @@ NXTEST(hdr_update_display_refreshes_levels_and_metadata) {
     hdr::hdr_set_state(init);
 
     hdr::hdr_update_display(true, 1000.0f, 240.0f);
+    hdr::hdr_note_layer_luminance(false, 0, 250);
+    hdr::hdr_update_display(true, 1200.0f, 260.0f);
     const hdr::HdrState after = hdr::hdr_state();
     CHECK(after.scene_hdr);
     CHECK(after.output == hdr::OutputKind::Hdr10);
     CHECK(after.display_hdr);
-    CHECK_EQ(after.display_peak_nits, 1000.0f);
-    CHECK_EQ(after.display_sdr_white_nits, 240.0f);
-    CHECK_EQ(after.paper_white_nits, 240.0f);
-    CHECK_EQ(after.peak_nits, 1000.0f);
-    CHECK(std::fabs(after.peak_ratio - hdr::peak_ratio(1000.0f, 240.0f, 1.0f)) < 1e-4f);
-    CHECK_EQ(after.metadata_serial, 6u);
+    CHECK_EQ(after.display_peak_nits, 1200.0f);
+    CHECK_EQ(after.display_sdr_white_nits, 260.0f);
+    CHECK_EQ(after.game_standard_nits, 250.0f);
+    CHECK_EQ(after.paper_white_nits, 260.0f);
+    CHECK_EQ(after.peak_nits, 1200.0f);
+    CHECK(std::fabs(after.peak_ratio - hdr::peak_ratio(1200.0f, 260.0f, 1.0f)) < 1e-4f);
+    CHECK_EQ(after.metadata_serial, 8u);
 
     // SDR scene: display HDR fields still reflect the new monitor, while scene_hdr, output, levels and metadata_serial stay put.
     hdr::HdrState sdr;

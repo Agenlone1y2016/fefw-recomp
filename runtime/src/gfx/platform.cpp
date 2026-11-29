@@ -610,6 +610,10 @@ int window_display() {
     return 0;
 }
 
+uint32_t window_display_id() {
+    return g_window ? static_cast<uint32_t>(SDL_GetDisplayForWindow(g_window)) : 0u;
+}
+
 bool move_to_display(int number) {
     if (!g_window) return false;
     const std::vector<SDL_DisplayID> ids = display_ids();
