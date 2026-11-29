@@ -24,6 +24,7 @@
 #include "nxrt/config.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/gauge.h"
 #include "nxrt/memory.h"
@@ -1067,8 +1068,10 @@ std::vector<uint64_t> g_written_tmp;
 std::vector<VkBufferCopy> g_copy_tmp;
 
 uint32_t mirror_clock_now() {
-    static const auto t0 = std::chrono::steady_clock::now();
-    const uint64_t ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    // Excludes runtime pause time so unfocusing/F1 menu does not age active chunks past idle eviction (#283).
+    static const uint64_t t0 = nxrt::kernel::unpaused_ms();
+    const uint64_t now = nxrt::kernel::unpaused_ms();
+    const uint64_t ms = now >= t0 ? now - t0 : 0;
     return static_cast<uint32_t>(ms) | 1u;   // never 0 (0 = untouched)
 }
 
@@ -1583,12 +1586,14 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
     // collapses. First try evicting idle chunks from older scenes; if nothing idle can cover this chunk (or pressure is extreme), stay in the pool.
     const int64_t press = mirror_pressure_percent();
     if (press > 0) {
-        const int pct = gfx::video_usage_percent();
+        const int live_pct = gfx::video_live_percent();
+        const int os_pct = gfx::video_usage_percent();
+        const MirrorPressure mp = mirror_pressure(live_pct, os_pct, static_cast<int>(press));
         static bool refusing = false;
-        if (pct >= press) {
+        if (mp.refuse) {
             // Up to 96% OS VRAM usage, allow zero-net-VRAM chunk recycling by evicting idle mirror chunks from older scenes first;
             // only hard-stop at 96%+ (emergency OOM territory) or when no idle chunks can be evicted to cover `bytes`.
-            if (pct < 96 && g_evict_credit < bytes) {
+            if (!mp.hard_stop && g_evict_credit < bytes) {
                 g_evict_credit = std::min<uint64_t>(g_evict_credit + spare_release(), kMaxEvictCredit);
                 if (evict_ms > 0 && g_evict_credit < bytes) {
                     const uint32_t since = g_mirror_clock_ms - g_last_evict_try_ms;
@@ -1600,13 +1605,13 @@ VkBuffer mirror_chunk(Mirror& m, uint64_t page) {
                     }
                 }
             }
-            if (pct < 96 && g_evict_credit >= bytes) {
+            if (!mp.hard_stop && g_evict_credit >= bytes) {
                 g_evict_credit -= bytes;
             } else {
                 if (!refusing) {
                     refusing = true;
-                    NXLOG_I(kTag, "pool copies: video memory at %d%% of the budget (over %lld%%): new chunks stay in the pools ([nvn] pool_mirror_pressure_percent; %llu MiB of copies)",
-                            pct, static_cast<long long>(press), static_cast<unsigned long long>(g_mirror_bytes >> 20));
+                    NXLOG_I(kTag, "pool copies: video memory at %d%% live / %d%% OS of the budget (over %lld%%): new chunks stay in the pools ([nvn] pool_mirror_pressure_percent; %llu MiB of copies)",
+                            live_pct, os_pct, static_cast<long long>(press), static_cast<unsigned long long>(g_mirror_bytes >> 20));
                 }
                 return VK_NULL_HANDLE;
             }
@@ -1908,13 +1913,13 @@ void mirror_begin_submit(Frame& f, bool on) {
         if (g_last_evict_check_ms == 0 || (since >= 1000u && since < 0x80000000u)) {
             g_last_evict_check_ms = g_mirror_clock_ms;
             const int64_t press = mirror_pressure_percent();
-            const int pct = press > 0 ? gfx::video_usage_percent() : -1;
+            const MirrorPressure mp = press > 0 ? mirror_pressure(gfx::video_live_percent(), gfx::video_usage_percent(), static_cast<int>(press)) : MirrorPressure{};
             const uint64_t cap = mirror_cap_bytes();
-            if (press > 0 && pct >= std::max<int64_t>(press - 5, 1)) {
+            if (mp.proactive) {
                 g_evict_credit = std::min<uint64_t>(g_evict_credit + spare_release(), kMaxEvictCredit);
-                const uint32_t idle = pct >= 90 ? std::min<uint32_t>(evict_ms, 10000u) : evict_ms;
+                const uint32_t idle = mp.fast_idle ? std::min<uint32_t>(evict_ms, 10000u) : evict_ms;
                 const uint64_t vbudget = gfx::video_budget_bytes();
-                const int64_t want_pct = std::max<int64_t>(5, pct - std::max<int64_t>(press - 10, 0));
+                const int64_t want_pct = std::max<int64_t>(5, mp.pct - std::max<int64_t>(press - 10, 0));
                 const uint64_t target = std::min<uint64_t>(512ull << 20, std::max<uint64_t>(kChunkBytes, vbudget ? vbudget / 100 * static_cast<uint64_t>(want_pct) : kChunkBytes));
                 g_evict_credit = std::min<uint64_t>(g_evict_credit + mirror_evict_idle(target, idle, "pressure"), kMaxEvictCredit);
             } else {
