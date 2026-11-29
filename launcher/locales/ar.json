@@ -551,6 +551,8 @@
     "mods.tab.installed": "المثبّتة",
     "mods.tab.browse": "تصفّح",
     "mods.browse.intro": "اكتشف التعديلات المختارة أو تصفّح حزم GameBanana لتثبيتها مباشرة.",
+    "mods.browse.compatLabel": "ملاحظة التوافق",
+    "mods.browse.compatBody": "ليست كل التعديلات المعروضة هنا متوافقة مع هذا المشروع. تحقّق من وصف التعديل وملفاته للتأكد من التوافق قبل التثبيت.",
     "mods.browse.searchLabel": "البحث في التعديلات",
     "mods.browse.searchPlaceholder": "ابحث عن تعديلات…",
     "mods.browse.sortLabel": "الترتيب",

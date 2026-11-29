@@ -903,6 +903,11 @@ export async function render(el, ctx) {
 
   function browseTabHtml() {
     return `
+      <div class="banner warn" role="region" aria-label="${esc(t('mods.browse.compatLabel'))}">
+        ${icon('triangle-alert')}
+        <span>${esc(t('mods.browse.compatBody'))}</span>
+      </div>
+
       <section class="browse-toolbar">
         <div class="browse-toolbar-top">
           <div class="mods-search">

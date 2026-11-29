@@ -551,6 +551,8 @@
     "mods.tab.installed": "",
     "mods.tab.browse": "",
     "mods.browse.intro": "",
+    "mods.browse.compatLabel": "",
+    "mods.browse.compatBody": "",
     "mods.browse.searchLabel": "",
     "mods.browse.searchPlaceholder": "",
     "mods.browse.sortLabel": "",

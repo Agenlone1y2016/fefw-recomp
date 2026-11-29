@@ -584,6 +584,8 @@ export const en = {
     'mods.tab.installed': 'Installed',
     'mods.tab.browse': 'Browse',
     'mods.browse.intro': 'Discover curated mods or browse GameBanana packages to install directly into your runtime.',
+    'mods.browse.compatLabel': 'Compatibility notice',
+    'mods.browse.compatBody': "Not all mods shown here will work with the recomp. Check a mod's description and files for compatibility before installing.",
     'mods.browse.searchLabel': 'Search mods',
     'mods.browse.searchPlaceholder': 'Search mods…',
     'mods.browse.sortLabel': 'Sort',

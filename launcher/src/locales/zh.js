@@ -583,6 +583,8 @@ export const zh = {
     'mods.tab.installed': '已安装',
     'mods.tab.browse': '浏览',
     'mods.browse.intro': '发现精选模组或浏览 GameBanana 资源包并直接安装到运行目录。',
+    'mods.browse.compatLabel': '兼容性提示',
+    'mods.browse.compatBody': '此处列出的模组并非全部适用于本重编译。安装前请查看模组说明和文件以确认兼容性。',
     'mods.browse.searchLabel': '搜索模组',
     'mods.browse.searchPlaceholder': '搜索模组…',
     'mods.browse.sortLabel': '排序',

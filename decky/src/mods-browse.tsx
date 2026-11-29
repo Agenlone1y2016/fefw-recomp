@@ -18,6 +18,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
   FaCheck,
   FaDownload,
+  FaExclamationTriangle,
   FaExternalLinkAlt,
   FaGlobe,
   FaPuzzlePiece,
@@ -461,6 +462,30 @@ export function ModsBrowsePage() {
         >
           <FaGlobe size={20} style={{ color: "#9b87f5", flexShrink: 0 }} />
           <div style={{ fontSize: "24px", fontWeight: 700, color: "#ffffff" }}>Browse mods</div>
+        </div>
+
+        <div
+          role="region"
+          aria-label="Compatibility notice"
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            gap: "10px",
+            background: "rgba(234, 179, 8, 0.16)",
+            border: "1px solid rgba(234, 179, 8, 0.4)",
+            borderRadius: "6px",
+            padding: "10px 12px",
+            marginBottom: "12px",
+            fontSize: "12.5px",
+            color: "#fef08a",
+            lineHeight: 1.4,
+          }}
+        >
+          <FaExclamationTriangle size={14} style={{ flexShrink: 0, marginTop: "2px", color: "#fde047" }} />
+          <div>
+            Not all mods shown here will work with the recomp. Check a mod&apos;s description and files for
+            compatibility before installing.
+          </div>
         </div>
 
         <DialogControlsSection>
