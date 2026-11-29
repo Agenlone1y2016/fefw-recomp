@@ -261,6 +261,18 @@ pub fn exe_command(exe: &Path, game_dir: &Path, runner: &[String], extra_env: &[
     cmd
 }
 
+fn check_runtime_dll(exe: &Path, is_package: bool) -> Result<(), String> {
+    if !is_package {
+        return Ok(());
+    }
+    if let Some(rt) = exe.parent().map(|d| d.join("fefw_rt.dll")) {
+        if !rt.is_file() {
+            return Err(format!("fefw_rt.dll was not found at {}. Run Set up again.", crate::dump::fwd(&rt)));
+        }
+    }
+    Ok(())
+}
+
 /// `launcher_dir`: the folder the package's upscalers/ is in (the AppImage's folder, not its mount). `lock`: the install's, held
 /// until the game's process has been started. `pad_volume`: Linux, raise a DualSense's volume while the game runs, keeping what
 /// to put back in this file.
@@ -283,11 +295,7 @@ pub fn start(
     if !exe.is_file() {
         return Err(format!("fefw.exe was not found at {}. Run Set up first.", crate::dump::fwd(exe)));
     }
-    if let Some(rt) = exe.parent().map(|d| d.join("fefw_rt.dll")) {
-        if !rt.is_file() {
-            return Err(format!("fefw_rt.dll was not found at {}. Run Set up again.", crate::dump::fwd(&rt)));
-        }
-    }
+    check_runtime_dll(exe, crate::is_package_dir(launcher_dir))?;
     let runner = runner(runner_setting)?;
     let app2 = app.clone();
     let dir = game_dir.to_path_buf();
@@ -559,5 +567,23 @@ mod tests {
         direct.arg("--prepare-shaders");
         assert_eq!(direct.get_program(), "/g/fefw.exe");
         assert_eq!(direct.get_args().collect::<Vec<_>>(), ["--prepare-shaders"]);
+    }
+
+    #[test]
+    fn runtime_dll_required_only_for_package_builds() {
+        let dir = std::env::temp_dir().join(format!("fefw_play_rt_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("fefw.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        // Source builds statically link the runtime and do not ship fefw_rt.dll.
+        assert!(check_runtime_dll(&exe, false).is_ok());
+        // Package builds require fefw_rt.dll alongside fefw.exe.
+        assert!(check_runtime_dll(&exe, true).is_err());
+        std::fs::write(dir.join("fefw_rt.dll"), b"").unwrap();
+        assert!(check_runtime_dll(&exe, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
