@@ -75,6 +75,7 @@ struct PoolGpu {
     gpu::Mirror* mirror = nullptr;  // device-local copy of the pages draws read (S38, [nvn] pool_mirror); render thread
     bool mirror_tried = false;
     bool has_copy_chunk = false;    // true when any chunk or span currently uses a copy fallback buffer
+    std::atomic<bool> direct_import{false};   // at least one chunk/span imported at its primary address (c.view == nullptr)
 };
 
 MemoryPool::~MemoryPool() {
@@ -98,6 +99,8 @@ std::mutex g_log_mu;
 std::unordered_set<uint64_t> g_logged;
 std::mutex g_live_mu;
 std::unordered_set<PoolGpu*> g_live;
+std::atomic<bool> g_any_direct_import{false};          // true once any chunk/span imported without a private section view
+uint64_t g_rt_import_base = 0, g_rt_import_size = 0;   // render-thread whole direct import currently in flight (under g_live_mu)
 nxrt::GaugeCounter g_gauge_pools_live("nvn.pools_live");   // pools imported and not yet destroyed (g_live)
 
 // [nvn] pool_import_chunk_mb (default 64, rounded up to a multiple of 64; 0 = import every pool whole). A pool larger than one chunk is imported
@@ -207,6 +210,7 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
             entry = shared;
         }
         if (shared) {
+            if (!shared->view && shared->mem != VK_NULL_HANDLE) g->direct_import.store(true, std::memory_order_release);
             g_shared_import_hits.add(1);
             c.backing = shared;
             c.buffer = shared->buffer;
@@ -298,6 +302,10 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         c.failed = true;
         return false;
     }
+    if (!c.view && c.mem != VK_NULL_HANDLE) {
+        g->direct_import.store(true, std::memory_order_release);
+        g_any_direct_import.store(true, std::memory_order_release);
+    }
     counters().pools_imported.fetch_add(1);
     {   // a slow import stalls a vkQueueSubmit2 running beside it (the driver): size and where the time went, to tell page pinning from the rest
         const auto tm3 = std::chrono::steady_clock::now();
@@ -371,14 +379,26 @@ PoolGpu* import_pool(MemoryPool* p) {
         NXLOG_I(kTag, "pool %p, %llu MiB (flags 0x%x): imported in %zu chunks of %llu MiB (%llu MiB overlapping the next) as they are first used",
                 static_cast<void*>(g->base), static_cast<unsigned long long>(size >> 20), static_cast<unsigned>(p->flags), g->chunks.size(),
                 static_cast<unsigned long long>(g->clen >> 20), static_cast<unsigned long long>(import_overlap() >> 20));
+        { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
     } else {
         g->stride = size;
         g->clen = size;
         g->chunks.resize(1);
+        if (!viewed) g_any_direct_import.store(true, std::memory_order_release);
+        const bool track_rt = !viewed && on_render_thread();
+        if (track_rt) {
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            g_rt_import_base = start;
+            g_rt_import_size = size;
+        }
         // Failed imports become copy buffers on the render thread's first use.
         import_range(g, g->chunks[0], 0, size, "whole", 0, 1);
+        {
+            std::lock_guard<std::mutex> lk(g_live_mu);
+            g_live.insert(g);
+            if (track_rt) { g_rt_import_base = 0; g_rt_import_size = 0; }
+        }
     }
-    { std::lock_guard<std::mutex> lk(g_live_mu); g_live.insert(g); }
     g_gauge_pools_live.add(1);
     return g;
 }
@@ -483,6 +503,8 @@ std::condition_variable g_pf_cv;
 std::deque<Ref<MemoryPool>> g_pf_queue;
 std::thread g_pf_thread;
 bool g_pf_stop = false;
+bool g_pf_busy = false;
+uint64_t g_pf_cur_base = 0, g_pf_cur_size = 0;
 
 void prefetch_loop() {
     log_set_thread_name("nvn-pool-import");
@@ -494,15 +516,27 @@ void prefetch_loop() {
             if (g_pf_stop) return;
             p = std::move(g_pf_queue.front());
             g_pf_queue.pop_front();
+            g_pf_busy = true;
+            g_pf_cur_base = reinterpret_cast<uint64_t>(p->base);
+            g_pf_cur_size = p->size;
         }
         int expect = 1;
-        if (!p->prefetch.compare_exchange_strong(expect, 3)) continue;   // the render thread needed it first and imports it itself
-        PoolGpu* g = nullptr;
-        if (!p->dead.load()) g = import_pool(p.get());
+        if (p->prefetch.compare_exchange_strong(expect, 3)) {   // else: the render thread needed it first and imports it itself
+            PoolGpu* g = nullptr;
+            if (!p->dead.load()) g = import_pool(p.get());
+            {
+                std::lock_guard<std::mutex> lk(g_pf_mu);
+                p->prefetched.store(g);
+                p->prefetch.store(2);
+            }
+            g_pf_cv.notify_all();
+        }
+        p = Ref<MemoryPool>();   // drop Ref before clearing g_pf_busy so ~MemoryPool() queues destroy_pool_gpu before waiters wake
         {
             std::lock_guard<std::mutex> lk(g_pf_mu);
-            p->prefetched.store(g);
-            p->prefetch.store(2);
+            g_pf_busy = false;
+            g_pf_cur_base = 0;
+            g_pf_cur_size = 0;
         }
         g_pf_cv.notify_all();
     }
@@ -768,13 +802,19 @@ void pool_shutdown() {
     {
         std::lock_guard<std::mutex> lk(g_pf_mu);
         g_pf_stop = false;           // a later back end (tests bring it up and down) starts clean
+        g_pf_busy = false;
+        g_pf_cur_base = 0;
+        g_pf_cur_size = 0;
     }
     std::vector<PoolGpu*> left;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
         left.assign(g_live.begin(), g_live.end());
+        g_rt_import_base = 0;
+        g_rt_import_size = 0;
     }
     for (PoolGpu* p : left) pool_gpu_destroy(p);
+    g_any_direct_import.store(false, std::memory_order_release);
     g_rt_pool_cache.clear();
     mirror_reset_lists();
     spare_shutdown();
@@ -802,6 +842,65 @@ void pool_gpu_destroy(PoolGpu* p) {
     for (PoolChunk& c : p->chunks) destroy_chunk(c);
     for (PoolChunk& c : p->spans) destroy_chunk(c);
     delete p;
+}
+
+namespace {
+bool ranges_overlap(uint64_t a0, uint64_t asz, uint64_t b0, uint64_t bsz) {
+    if (!asz || !bsz) return false;
+    const uint64_t a1 = (UINT64_MAX - a0 < asz) ? UINT64_MAX : a0 + asz;
+    const uint64_t b1 = (UINT64_MAX - b0 < bsz) ? UINT64_MAX : b0 + bsz;
+    return a0 < b1 && b0 < a1;
+}
+
+bool has_direct_live_overlap(uint64_t addr, uint64_t size) {
+    std::lock_guard<std::mutex> lk(g_live_mu);
+    if (g_rt_import_size && ranges_overlap(g_rt_import_base, g_rt_import_size, addr, size)) return true;
+    for (const PoolGpu* p : g_live) {
+        if (!p || p->failed || !p->base || !p->size) continue;
+        if (p->viewed && !p->direct_import.load(std::memory_order_acquire)) continue;
+        if (ranges_overlap(reinterpret_cast<uint64_t>(p->base), p->size, addr, size)) return true;
+    }
+    return false;
+}
+
+bool wait_prefetch_overlap(uint64_t addr, uint64_t size) {
+    auto overlap = [&] {
+        if (g_pf_busy && ranges_overlap(g_pf_cur_base, g_pf_cur_size, addr, size)) return true;
+        for (const Ref<MemoryPool>& mp : g_pf_queue)
+            if (mp && mp->base && ranges_overlap(reinterpret_cast<uint64_t>(mp->base), mp->size, addr, size)) return true;
+        return false;
+    };
+    std::unique_lock<std::mutex> lk(g_pf_mu);
+    if (!overlap()) return false;
+    g_pf_cv.wait(lk, [&] { return g_pf_stop || !overlap(); });
+    return true;
+}
+}  // namespace
+
+bool pool_prepare_host_restrict(uint64_t addr, uint64_t size) {
+    if (!size || !active()) return true;
+    // Fast path on section-heap hosts (Windows): pools import through private section views, so primary-view protection changes never
+    // touch imported host VMAs unless a private view fell back to a direct import.
+    if (mem::heap_has_section() && !g_any_direct_import.load(std::memory_order_acquire)) return true;
+    // Wait for any background pool prefetch overlapping [addr, addr + size) so a finalized pool's ~MemoryPool() queues destroy_pool_gpu
+    // before we inspect g_live and call finish().
+    const bool waited = wait_prefetch_overlap(addr, size);
+    if (!waited && !has_direct_live_overlap(addr, size)) return true;
+    if (has_direct_live_overlap(addr, size)) {
+        NXLOG_D(kTag, "host restrict 0x%llx (+0x%llx) overlaps a direct GPU pool import: draining GPU and retiring pools",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
+        finish();
+    }
+    // Re-check in case another overlapping prefetch ran during finish().
+    if (wait_prefetch_overlap(addr, size) && has_direct_live_overlap(addr, size)) {
+        finish();
+    }
+    if (has_direct_live_overlap(addr, size)) {
+        NXLOG_W(kTag, "host restrict 0x%llx (+0x%llx) still overlaps an active direct GPU pool import after GPU finish",
+                static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size));
+        return false;
+    }
+    return true;
 }
 
 void probe_wine_section() {

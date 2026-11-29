@@ -5,16 +5,20 @@
 // the dummy views. Each case builds its own device and textures and checks that validation reports nothing and that no VMA
 // allocation is left after shutdown.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nxrt/config.h>
@@ -29,6 +33,7 @@
 #include "nvn_texture_layout.h"
 #include "nxrt/gfx.h"
 #include "nxrt/gfx_tuning.h"
+#include "nxrt/memory.h"
 #include "tegra_tiling.h"
 #include "test_framework.h"
 #include "astc_test_util.h"
@@ -1820,5 +1825,99 @@ NXTEST(off_thread_defer_destroy_waits_for_queued_submissions) {
     gpu::finish();
     CHECK(!destroyed_early.load());
     CHECK(destroyed.load());
+    teardown(r);
+}
+
+// A direct host-pointer pool import (Wine/RADV without section views, or any pool outside kHeapBase) must be retired before host pages
+// overlapping it are restricted to PAGE_NOACCESS; otherwise Linux amdgpu hmm_range_fault rejects the next vkQueueSubmit2 with -EPERM.
+NXTEST(host_restrict_retires_deferred_unviewed_pool) {
+    if (!config_get_bool("nvn", "async_submit", true)) {
+        nxtest::skip("requires [nvn] async_submit = true");
+        return;
+    }
+    Rig r;
+    if (!bring_up(r)) {
+        CHECK(false);
+        return;
+    }
+    if (!r.dev->features().external_memory_host) {
+        nxtest::skip("no VK_EXT_external_memory_host");
+        teardown(r);
+        return;
+    }
+    const uint64_t storage_size = 64ull << 10;
+    uint64_t addr = mem::kMainBase + (128ull << 20);
+    bool reserved = false;
+    for (int i = 0; i < 8 && !reserved; ++i) {
+        if (mem::reserve_fixed(addr, storage_size, "restrict-pool-test")) reserved = true;
+        else addr += (16ull << 20);
+    }
+    if (!reserved) {
+        CHECK(false);
+        teardown(r);
+        return;
+    }
+    CHECK(mem::commit(addr, storage_size, mem::Prot::RW));
+
+    Ref<be::MemoryPool> mp(new be::MemoryPool());
+    mp->base = reinterpret_cast<uint8_t*>(addr);
+    mp->gpu_base = addr;
+    mp->size = storage_size;
+    mp->flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED;
+    be::pool_register(mp.get());
+
+    bool imported_ok = false;
+    gpu::run_on_render_thread([&] {
+        const gpu::BufRef br = gpu::resolve_buffer(addr, 4096);
+        imported_ok = br.ok && br.buffer != VK_NULL_HANDLE;
+    });
+    CHECK(imported_ok);
+
+    // While the direct pool is still live, prepare_host_restrict reports that an active import still covers the sub-range.
+    CHECK(!mem::prepare_host_restrict(addr + 4096, 4096));
+
+    // Pause the render thread so finalizing the pool leaves its PoolGpu queued in pending_destroy / g_live behind an in-flight submit.
+    std::mutex mu;
+    std::condition_variable cv;
+    bool paused = false, release = false;
+    std::thread blocker([&] {
+        gpu::run_on_render_thread([&] {
+            std::unique_lock<std::mutex> lk(mu);
+            paused = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release; });
+        });
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return paused; });
+    }
+
+    gpu::submit({});
+    be::pool_unregister(mp.get());
+    mp->dead.store(true);
+    be::lifetime_pool_retired(mp.get());
+    mp = nullptr;   // ~MemoryPool() queues destroy_pool_gpu via defer_destroy
+
+    std::thread unblocker([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release = true;
+        }
+        cv.notify_all();
+    });
+
+    // Restricting a sub-range of the finalized pool must drain and retire the PoolGpu first so PAGE_NOACCESS is safe.
+    CHECK(mem::prepare_host_restrict(addr + 4096, 4096));
+    CHECK(mem::protect(addr + 4096, 4096, mem::Prot::None));
+    unblocker.join();
+    blocker.join();
+
+    // Subsequent GPU work must submit and complete cleanly after the pages became PAGE_NOACCESS.
+    gpu::run_frame_sync([](Frame&) {});
+    gpu::finish();
+
+    CHECK(mem::release_fixed(addr));
     teardown(r);
 }

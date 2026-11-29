@@ -224,13 +224,30 @@ void drain_pending_destroy() {
 }
 
 void retire() {
-    drain_pending_destroy();
-    const uint64_t done = read_completed();
-    while (!g->deferred.empty() && g->deferred.front().serial <= done) {
-        auto fn = std::move(g->deferred.front().fn);
-        g->deferred.pop_front();
-        g_gauge_deferred.sub(1);
-        fn();
+    for (;;) {
+        drain_pending_destroy();
+        const uint64_t done = read_completed();
+        std::vector<std::function<void()>> ready;
+        // Fast path: entries are usually in monotonic serial order at the front.
+        while (!g->deferred.empty() && g->deferred.front().serial <= done) {
+            ready.push_back(std::move(g->deferred.front().fn));
+            g->deferred.pop_front();
+        }
+        // Off-thread defer_destroy callers can place a higher reserved serial ahead of a lower one; scan the rest so an uncompleted
+        // later entry cannot pin an already-completed earlier resource (such as a finalized PoolGpu) past gpu::finish().
+        if (!g->deferred.empty()) {
+            for (auto it = g->deferred.begin(); it != g->deferred.end();) {
+                if (it->serial <= done) {
+                    ready.push_back(std::move(it->fn));
+                    it = g->deferred.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (ready.empty()) break;
+        g_gauge_deferred.sub(static_cast<int64_t>(ready.size()));
+        for (auto& fn : ready) fn();
     }
 }
 
@@ -1645,6 +1662,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
             dev.features().external_memory_host ? "available" : "NOT available");
     set_session_note("gpu", dev.properties().deviceName);   // repeated in the periodic "session:" line (nxrt/runtime.h)
     probe_wine_section();   // under Wine, check whether the GPU can import section alias views before heap_create() runs
+    nxrt::mem::set_restrict_hook(&pool_prepare_host_restrict);
     texup::set_integrated_gpu(dev.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     astc_gpu_start();   // [gfx] astc_gpu: its pipelines and self-test start now, on a thread of their own, so the first texture does not wait for them
     return true;
@@ -1682,6 +1700,7 @@ void register_counter_gauges() {
 void tear_down() {
     std::lock_guard<std::mutex> lk(g_install_mu);
     if (!g) return;
+    nxrt::mem::set_restrict_hook(nullptr);
     for (const char* n : kCounterGauges) nxrt::gauge_unregister(n);
     Gpu* gp = g;
     run_on_render_thread([&] {
