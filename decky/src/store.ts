@@ -142,6 +142,7 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let inFlightCheck: Promise<void> | null = null;
 let inFlightModsSync = false;
+let loadedModsRev: number | undefined = undefined;
 let lastPageRereadAt = 0;
 let lastPlayingWatchAt = 0;
 let qamViews = 0;
@@ -163,9 +164,12 @@ function updateSnapshot(patch: Partial<StoreSnapshot>) {
   if (patch.state) {
     let next = patch.state;
     const prev = snapshot.state;
-    if (!("mods" in next)) {
+    if ("mods" in next) {
+      loadedModsRev = next.mods_rev;
+    } else {
       const sameInstall = prev?.install_dir === next.install_dir;
-      needsModsSync = next.mods_rev !== undefined && next.mods_rev !== prev?.mods_rev;
+      if (!sameInstall) loadedModsRev = undefined;
+      needsModsSync = next.mods_rev !== undefined && next.mods_rev !== loadedModsRev;
       next = { ...next, mods: sameInstall ? (prev?.mods ?? null) : null };
       patch = { ...patch, state: next };
     }
@@ -177,6 +181,9 @@ function updateSnapshot(patch: Partial<StoreSnapshot>) {
     inFlightModsSync = true;
     void getState()
       .then((full) => updateSnapshot({ state: full }))
+      .catch(() => {
+        // Keep loadedModsRev unchanged so the next watch() poll retries the sync.
+      })
       .finally(() => {
         inFlightModsSync = false;
       });

@@ -491,11 +491,28 @@ fn parse_bool_flag(raw: &str, usage: &str) -> Result<bool, String> {
     }
 }
 
+/// Total base64 thumbnail budget for one headless mod snapshot, keeping the JSON line well under the caller's line limit.
+const MAX_HEADLESS_THUMB_BYTES: usize = 8 * 1024 * 1024;
+
+fn cap_snapshot_thumbnails(snap: &mut mods::ModsSnapshot, max_bytes: usize) {
+    let mut used = 0usize;
+    for m in &mut snap.mods {
+        if let Some(url) = &m.thumb_data_url {
+            if used.saturating_add(url.len()) <= max_bytes {
+                used += url.len();
+            } else {
+                m.thumb_data_url = None;
+            }
+        }
+    }
+}
+
 fn mods_snapshot_value(cfg: &Config) -> Result<Value, String> {
     let repo = crate::need_repo(cfg)?;
     let game_dir = crate::game_dir_of(cfg, &repo);
     let setup_paths = crate::paths(cfg).ok();
-    let snap = mods::list_mods(&game_dir, setup_paths.as_ref());
+    let mut snap = mods::list_mods(&game_dir, setup_paths.as_ref());
+    cap_snapshot_thumbnails(&mut snap, MAX_HEADLESS_THUMB_BYTES);
     let mut val = serde_json::to_value(snap).map_err(|e| format!("cannot serialize mods: {e}"))?;
     val["state"] = "done".into();
     Ok(val)
@@ -709,6 +726,40 @@ mod tests {
         assert_eq!(parse_bool_flag("on", "err"), Ok(true));
         assert_eq!(parse_bool_flag("OFF", "err"), Ok(false));
         assert!(parse_bool_flag("maybe", "err").is_err());
+
+        let mut snap = mods::ModsSnapshot {
+            mods_dir: "/mods".into(),
+            dll_mods: false,
+            rebuild_needed: false,
+            exe_exists: true,
+            mods: (0..3)
+                .map(|i| mods::ModEntry {
+                    folder: format!("0{i}-m"),
+                    name: format!("M{i}"),
+                    enabled: true,
+                    top_level: true,
+                    has_romfs: true,
+                    has_dll: false,
+                    has_patch: false,
+                    has_sites: false,
+                    file_count: 1,
+                    size_bytes: 1,
+                    version: None,
+                    author: None,
+                    description: None,
+                    source: None,
+                    thumb_data_url: Some("x".repeat(60)),
+                    needs_rebuild: false,
+                    sites_error: None,
+                    overridden_by: vec![],
+                    overrides: vec![],
+                })
+                .collect(),
+        };
+        cap_snapshot_thumbnails(&mut snap, 100);
+        assert!(snap.mods[0].thumb_data_url.is_some());
+        assert!(snap.mods[1].thumb_data_url.is_none());
+        assert!(snap.mods[2].thumb_data_url.is_none());
         // the window, and the setup RecompLauncher runs
         assert_eq!(command(&args(&[])), None);
         assert_eq!(command(&args(&["--game", "/dump"])), None);

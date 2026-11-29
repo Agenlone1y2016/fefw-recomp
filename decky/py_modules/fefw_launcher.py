@@ -30,11 +30,9 @@ QUESTIONS = (
     "--settings",
     "--set",
     "--mods-list",
-    "--mods-toggle",
-    "--mods-reorder",
-    "--mods-delete",
-    "--mods-set-dll",
-)  # these do not listen for "cancel"
+)  # read-only / short commands that do not listen for "cancel"
+# Commands that move, rename, or delete files in the install and must not be SIGKILL'd mid-operation on plugin unload.
+LEAVE_ON_STOP = ("--update", "--mods-toggle", "--mods-reorder", "--mods-delete", "--mods-set-dll")
 LINE_LIMIT = 32 * 1024 * 1024  # the release notes and mod list (with thumbnails) come as one line
 QUERY_TIMEOUT = 120.0
 # The shader preparation runs the game. A display that does not work can leave it waiting for ever, with nothing said.
@@ -209,7 +207,7 @@ class Command:
         try:
             await asyncio.wait_for(self.process.wait(), 0 if self.argument in QUESTIONS else grace)
         except asyncio.TimeoutError:
-            if self.argument == "--update":
+            if self.argument in LEAVE_ON_STOP:
                 self._leave()
                 return
             try:
@@ -316,6 +314,7 @@ class Controller:
         self.settings = None  # None until read, and with a launcher that lists none
         self.mods = None  # None until read, and with a launcher from before --mods-list
         self._mods_rev = 0  # bumped whenever self.mods changes, so watch() can omit large base64 thumbnails
+        self._mods_lock = asyncio.Lock()  # serializes --mods-list reads with mod mutations
         self.job = None
         self.result = None
         self.error = None
@@ -491,15 +490,18 @@ class Controller:
         """Installed mods in <run folder>/mods. A launcher from before --mods-list is not an error: there are none to show."""
         if self._closing:
             return
-        folder = self.install_dir
-        self._mods_number += 1
-        number = self._mods_number
-        try:
-            answer = await self._run(self._new("--mods-list", NO_DISPLAY), timeout=QUERY_TIMEOUT)
-        except LauncherError:
-            answer = None
-        if number == self._mods_number and folder == self.install_dir:
-            self._set_mods(answer if answer and answer.get("state") == "done" else None)
+        async with self._mods_lock:
+            if self._closing:
+                return
+            folder = self.install_dir
+            self._mods_number += 1
+            number = self._mods_number
+            try:
+                answer = await self._run(self._new("--mods-list", NO_DISPLAY), timeout=QUERY_TIMEOUT)
+            except LauncherError:
+                answer = None
+            if number == self._mods_number and folder == self.install_dir:
+                self._set_mods(answer if answer and answer.get("state") == "done" else None)
 
     async def list_mods(self):
         """Refreshes installed mods and status on demand (when opening the Mods tab or pressing Refresh). Not during a job."""
@@ -508,21 +510,27 @@ class Controller:
             await self._read_mods()
 
     async def _mutate_mods(self, argument, extra, fallback_error):
-        if self.job:
-            raise LauncherError("Wait for the running job to finish.")
-        if not self.install_dir:
-            raise LauncherError("Choose the game's folder first.")
-        self.error = None
-        folder = self.install_dir
-        self._mods_number += 1
-        number = self._mods_number
-        answer = await self._run(self._new(argument, NO_DISPLAY, extra), timeout=QUERY_TIMEOUT)
-        if answer.get("state") != "done":
-            await self._read_mods()
-            raise LauncherError(answer.get("message") or fallback_error)
-        renames = answer.get("renames") if isinstance(answer.get("renames"), dict) else {}
-        if number == self._mods_number and folder == self.install_dir:
-            self._set_mods(answer)
+        async with self._mods_lock:
+            if self.job:
+                raise LauncherError("Wait for the running job to finish.")
+            if not self.install_dir:
+                raise LauncherError("Choose the game's folder first.")
+            self.error = None
+            folder = self.install_dir
+            self._mods_number += 1
+            number = self._mods_number
+            answer = await self._run(self._new(argument, NO_DISPLAY, extra), timeout=QUERY_TIMEOUT)
+            if answer.get("state") != "done":
+                try:
+                    fresh = await self._run(self._new("--mods-list", NO_DISPLAY), timeout=QUERY_TIMEOUT)
+                except LauncherError:
+                    fresh = None
+                if number == self._mods_number and folder == self.install_dir:
+                    self._set_mods(fresh if fresh and fresh.get("state") == "done" else None)
+                raise LauncherError(answer.get("message") or fallback_error)
+            renames = answer.get("renames") if isinstance(answer.get("renames"), dict) else {}
+            if number == self._mods_number and folder == self.install_dir:
+                self._set_mods(answer)
         await self._read_status(quietly=True)
         return renames
 
