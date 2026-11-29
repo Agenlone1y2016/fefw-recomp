@@ -17,6 +17,7 @@ mod lock;
 mod lsfg;
 mod manifest;
 mod memory;
+mod mod_install;
 mod mods;
 mod nup;
 mod pad_volume;
@@ -934,6 +935,7 @@ async fn toggle_mod(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder
     let game_dir = game_dir_of(&cfg, &repo);
     let setup_paths = paths(&cfg).ok();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
         mods::toggle_mod(&game_dir.join("mods"), &folder, enable)?;
         Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
     })
@@ -950,6 +952,7 @@ async fn reorder_mods(app: AppHandle, state: State<'_, Arc<setup::Shared>>, fold
     let game_dir = game_dir_of(&cfg, &repo);
     let setup_paths = paths(&cfg).ok();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
         mods::reorder_top_level(&game_dir.join("mods"), &folders)?;
         Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
     })
@@ -966,6 +969,7 @@ async fn delete_mod(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder
     let game_dir = game_dir_of(&cfg, &repo);
     let setup_paths = paths(&cfg).ok();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
         mods::delete_mod(&game_dir.join("mods"), &folder)?;
         Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
     })
@@ -986,6 +990,61 @@ fn set_dll_mods(app: AppHandle, enabled: bool) -> Result<(), String> {
     let cfg = load_config(&app);
     let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
     mods::set_dll_mods(&game_dir, enabled)
+}
+
+#[tauri::command]
+async fn pick_mod_archive(app: AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title("Choose a mod archive")
+        .add_filter("Mod archive", &["zip", "7z", "rar"])
+        .blocking_pick_file()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| dump::fwd(&p))
+}
+
+#[tauri::command]
+async fn inspect_mod_source(app: AppHandle, path: String) -> Result<mod_install::InstallPreview, String> {
+    let cfg = load_config(&app);
+    let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    let mods_dir = game_dir.join("mods");
+    let source = PathBuf::from(path);
+    tauri::async_runtime::spawn_blocking(move || mod_install::inspect_source(&mods_dir, &source)).await.map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+struct InstallModsResult {
+    installed: usize,
+    snapshot: mods::ModsSnapshot,
+}
+
+#[tauri::command]
+async fn install_staged_mods(
+    app: AppHandle,
+    state: State<'_, Arc<setup::Shared>>,
+    session_id: String,
+    selections: Vec<mod_install::InstallSelection>,
+) -> Result<InstallModsResult, String> {
+    if state.progress.lock().unwrap().state == "running" {
+        return Err("Wait for Set up to finish before changing mods.".into());
+    }
+    let _lock = lock::for_write(&exe_dir())?;
+    let cfg = load_config(&app);
+    let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    let setup_paths = paths(&cfg).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
+        let installed = mod_install::install_session(&game_dir.join("mods"), &session_id, &selections)?;
+        let snapshot = mods::list_mods(&game_dir, setup_paths.as_ref());
+        Ok(InstallModsResult { installed, snapshot })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_mod_install(session_id: String) {
+    mod_install::cancel_session(&session_id);
 }
 
 #[tauri::command]
@@ -1266,6 +1325,7 @@ fn main() {
     }
     // probed now, off the main thread, so the Settings page finds the answer ready (PowerShell takes a moment on Windows)
     std::thread::spawn(gpu::get);
+    std::thread::spawn(mod_install::cleanup_abandoned_staging);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(play::PlayState::default())
@@ -1296,6 +1356,7 @@ fn main() {
                 let st = window.state::<Arc<setup::Shared>>();
                 st.cancel.store(true, Ordering::SeqCst);
                 setup::kill_tree(st.pid.load(Ordering::SeqCst));
+                mod_install::cleanup_all_sessions();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1341,6 +1402,10 @@ fn main() {
             delete_mod,
             open_mod_dir,
             set_dll_mods,
+            pick_mod_archive,
+            inspect_mod_source,
+            install_staged_mods,
+            cancel_mod_install,
             open_setup_log,
             check_update,
             update_status,

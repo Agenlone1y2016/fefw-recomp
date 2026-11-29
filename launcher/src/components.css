@@ -472,3 +472,35 @@ progress::-webkit-progress-value { background: var(--color-accent); }
   color: var(--color-accent);
 }
 .mods-empty p { max-width: 420px; font-size: var(--font-size-sm); color: var(--color-text-dim); }
+
+.mods-drop-overlay {
+  position: fixed;
+  inset: var(--space-4);
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3);
+  border: 2px dashed var(--color-accent);
+  border-radius: var(--radius-lg);
+  background: rgba(15, 16, 32, 0.88);
+  color: var(--color-text);
+  pointer-events: none;
+}
+.mods-drop-overlay [data-lucide], .mods-drop-overlay svg { width: 36px; height: 36px; color: var(--color-accent); }
+
+.install-list { display: flex; flex-direction: column; gap: var(--space-3); }
+.install-item {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sunken);
+  border: 1px solid var(--color-border);
+}
+.install-item-head { display: flex; align-items: center; gap: var(--space-2); }
+.install-item-head input[type="text"] { flex: 1; min-width: 0; }
+.install-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); font-size: var(--font-size-xs); color: var(--color-text-dim); }
+.install-replace { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); padding-top: var(--space-1); }

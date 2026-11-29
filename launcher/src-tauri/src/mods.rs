@@ -5,7 +5,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
+
+/// Serializes all in-process mod folder mutations (`toggle`, `reorder`, `delete`, `install`) across page visits.
+pub fn write_lock() -> MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
 
 use serde::{Deserialize, Serialize};
 

@@ -530,6 +530,22 @@
     "mods.details.noExtra": "لا توجد بيانات وصفية إضافية أو تعارضات ملفات.",
     "mods.conflict.overriddenBy": "تم تجاوزه بواسطة {mod} (يُحمّل لاحقًا):",
     "mods.conflict.overrides": "يتجاوز {mod}:",
-    "mods.conflict.more": "+{count} أخرى"
+    "mods.conflict.more": "+{count} أخرى",
+    "mods.install.button": "تثبيت…",
+    "mods.install.fromArchive": "من أرشيف (.zip، .7z، .rar)",
+    "mods.install.fromFolder": "من مجلد…",
+    "mods.install.pickFolderTitle": "اختر مجلد تعديل",
+    "mods.install.dropPrompt": "أفلت أرشيفًا أو مجلد تعديل للتثبيت",
+    "mods.install.modalTitle": "تثبيت من {source}",
+    "mods.install.dllWarning": "يتضمن هذا الأرشيف تعديل شيفرة DLL. تعمل ملفات DLL بصلاحيات اللعبة نفسها — لا تثبّت إلا التعديلات التي تثق بها.",
+    "mods.install.folderNameLabel": "اسم مجلد التعديل",
+    "mods.install.alreadyInstalled": "مثبّت مسبقًا ({folder})",
+    "mods.install.replaceExisting": "استبدال الموجود",
+    "mods.install.selectedOne": "تم تحديد تعديل واحد",
+    "mods.install.selectedMany": "تم تحديد {count} تعديلات",
+    "mods.install.selectOne": "حدّد تعديلاً واحدًا على الأقل للتثبيت.",
+    "mods.install.confirm": "تثبيت",
+    "mods.install.doneOne": "تم تثبيت تعديل واحد.",
+    "mods.install.doneMany": "تم تثبيت {count} تعديلات."
   }
 }

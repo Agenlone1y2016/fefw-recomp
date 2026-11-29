@@ -5,7 +5,7 @@ import {
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal, Check, Activity,
-  Search, ChevronUp, ChevronDown, ChevronRight, GripVertical, Trash2, GitCompare,
+  Search, ChevronUp, ChevronDown, ChevronRight, GripVertical, Trash2, GitCompare, FilePlus,
 } from 'lucide';
 
 const ICONS = {
@@ -13,7 +13,7 @@ const ICONS = {
   Save, Undo2, Folder, Monitor, Volume2, Mouse, Gamepad2, LoaderCircle, FolderSearch, Wrench,
   ShieldCheck, Keyboard, HardDrive, FileArchive, Terminal, ListChecks, Hammer, Circle, Sparkles, Gauge,
   Download, RefreshCw, RotateCw, CircleArrowUp, Languages, Package, AppWindow, ImageUpscale, Layers, Vibrate, SlidersHorizontal, Check, Activity,
-  Search, ChevronUp, ChevronDown, ChevronRight, GripVertical, Trash2, GitCompare,
+  Search, ChevronUp, ChevronDown, ChevronRight, GripVertical, Trash2, GitCompare, FilePlus,
 };
 
 /** Calls a Rust command. */
