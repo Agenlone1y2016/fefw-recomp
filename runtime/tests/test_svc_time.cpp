@@ -11,6 +11,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -18,8 +20,10 @@
 #include "../src/services/timezone.h"
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
+#include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/services.h"
+#include "nxrt/services_api.h"
 #include "nxrt/svc.h"
 #include "svc_test_util.h"
 
@@ -733,4 +737,72 @@ NXTEST(kernel_sleep_preserves_remaining_time_across_pause) {
     CHECK(done.load(std::memory_order_acquire));
     CHECK(guest_elapsed_ms >= 100);
     CHECK(wall_elapsed_ms >= 180);
+}
+
+NXTEST(svc_time_shared_memory_quiet_during_runtime_pause) {
+    struct DriftLogCapture {
+        std::mutex mu;
+        int drift_lines = 0;
+        LogLevel saved_level = LogLevel::Info;
+        static void sink(LogLevel, const char* line, void* user) {
+            if (!line || !std::strstr(line, "the host clock moved")) return;
+            auto* self = static_cast<DriftLogCapture*>(user);
+            std::lock_guard<std::mutex> lk(self->mu);
+            self->drift_lines++;
+        }
+        DriftLogCapture() {
+            saved_level = log_level();
+            log_set_level(LogLevel::Info);
+            log_set_sink(&DriftLogCapture::sink, this);
+        }
+        ~DriftLogCapture() {
+            log_set_sink(nullptr, nullptr);
+            log_set_level(saved_level);
+        }
+        int count() {
+            log_flush();
+            std::lock_guard<std::mutex> lk(mu);
+            return drift_lines;
+        }
+    };
+    struct PauseGuard {
+        ~PauseGuard() { kernel::set_paused(false); }
+    };
+
+    nxsvc::Env env;
+    nxsvc::Session st = nxsvc::connect("time:u");
+    const uint8_t* base = shm_of(st);
+    REQUIRE(base != nullptr);
+
+    DriftLogCapture cap;
+    PauseGuard unpause;
+
+    uint32_t idx_before = 0;
+    std::memcpy(&idx_before, base + 0x38, 4);
+    const uint64_t paused_before = kernel::paused_ns();
+
+    // Pause longer than kShmCheckPeriod (1 s) and kShmMaxDriftNs (0.5 s): refresher must stay silent and not rewrite shm.
+    kernel::set_paused(true, GetCurrentThreadId());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1300));
+    uint32_t idx_paused = 0;
+    std::memcpy(&idx_paused, base + 0x38, 4);
+    CHECK_EQ(idx_paused, idx_before);
+    CHECK_EQ(cap.count(), 0);
+    CHECK(kernel::paused_ns() - paused_before >= 1000000000ull);
+
+    // Unpause and catch up immediately: shm advances to match real UTC, still with no false host-clock drift log.
+    kernel::set_paused(false);
+    nxrt::services::timeapi::refresh_shm();
+    uint32_t idx_resumed = 0;
+    std::memcpy(&idx_resumed, base + 0x38, 4);
+    CHECK(idx_resumed > idx_before);
+    CHECK(abs64(shm_posix(base, 0x38) - host_unix()) <= 3);
+    CHECK_EQ(cap.count(), 0);
+
+    // Real host-clock movement (not pause time) still rewrites shm and logs.
+    nxrt::services::time_set_host_skew_for_test(3600ll * 1000000000ll);
+    nxrt::services::timeapi::refresh_shm();
+    CHECK(cap.count() >= 1);
+
+    nxrt::services::reset_all();
 }

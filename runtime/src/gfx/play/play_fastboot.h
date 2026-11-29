@@ -35,5 +35,8 @@ void fastboot_format(const FastbootSettings& s, std::string* out);
 double fastboot_menu_rate(const FastbootSettings& s);
 // The F1 page's rows (Extras tab; play_ui_fastboot.cpp, Dear ImGui): true when the user changed a value.
 bool fastboot_ui(FastbootSettings& f);
+// External pause signal file path: NXRT_PAUSE_FILE when set and non-empty, else Z:\tmp\fefw-recomp-pause only under Wine/Proton
+// (where Z:\ maps Linux / for the Decky plugin). Empty on native Windows when unset so we never probe a user's Z: drive.
+std::string resolve_external_pause_path(const char* env_value, bool under_wine);
 
 }  // namespace nxrt::play

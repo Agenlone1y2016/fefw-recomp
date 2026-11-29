@@ -70,4 +70,9 @@ void fastboot_format(const FastbootSettings& s, std::string* out) {
 
 double fastboot_menu_rate(const FastbootSettings& s) { return s.fast_menus ? static_cast<double>(std::clamp(s.menu_speed, 1, 4)) : 1.0; }
 
+std::string resolve_external_pause_path(const char* env_value, bool under_wine) {
+    if (env_value && *env_value) return std::string(env_value);
+    return under_wine ? std::string("Z:\\tmp\\fefw-recomp-pause") : std::string();
+}
+
 }  // namespace nxrt::play
