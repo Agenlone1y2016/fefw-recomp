@@ -211,6 +211,9 @@ impl Run<'_> {
         (self.ready)()?;
         self.set("install", 0, 0, "Installing");
         install(&self.install, &top, &work.join("old"))?;
+        if self.game_dir.is_dir() {
+            crate::play::sync_runtime_files(&self.install, &self.game_dir)?;
+        }
         let _ = fs::remove_file(&zip);
         let _ = fs::remove_dir_all(work.join("stage"));
         self.set("check", 0, 0, "Checking whether the game has to be built again");
@@ -346,7 +349,7 @@ fn walk(root: &Path) -> Vec<PathBuf> {
 }
 
 /// fs::rename with a few retries: antivirus scanners and the search indexer hold new files open for a moment.
-fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut wait = 100;
     loop {
         match fs::rename(from, to) {
