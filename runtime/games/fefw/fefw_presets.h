@@ -21,6 +21,7 @@
 // The launcher has the same table (launcher/src/pages/settings.js PRESETS) and runtime/docs/CONFIG.md describes it: keep the three in step.
 #pragma once
 
+#include <cmath>
 #include <cstdlib>
 #include <string>
 
@@ -55,12 +56,17 @@ inline bool on(const std::string& v) {
     const std::string l = lower(v);
     return !(l == "0" || l == "false" || l == "off" || l == "no");
 }
-// Compares by meaning: render_ratio (0 == 0.5), shadow_size (0 == 2048 when docked), quality (console == docked when docked),
-// ambient_occlusion as a switch, the rest as text.
+// Compares by meaning: render_ratio (0 == 0.5, thirds snapped as in fefw_res.cpp), shadow_size (0 == 2048 when docked),
+// quality (console == docked when docked), ambient_occlusion as a switch, the rest as text.
 inline bool same(int key, const std::string& have, const char* want, bool handheld = false) {
     if (key == 0) {
-        const double a = std::atof(have.c_str()), b = std::atof(want);
-        return (a == 0.0 ? 0.5 : a) == (b == 0.0 ? 0.5 : b);
+        const auto snap = [](double v) {
+            if (v == 0.0) return 0.5;
+            if (std::fabs(v - 1.0 / 3.0) < 0.006) return 1.0 / 3.0;
+            if (std::fabs(v - 2.0 / 3.0) < 0.006) return 2.0 / 3.0;
+            return v;
+        };
+        return snap(std::atof(have.c_str())) == snap(std::atof(want));
     }
     if (key == 1) {
         const double a = std::atof(have.c_str()), b = std::atof(want);

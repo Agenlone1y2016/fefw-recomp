@@ -918,10 +918,11 @@ void preset_group(Menu& m) {
                             config_env_name(locked->sec, locked->key).c_str());
     } else if (combo(m, "##preset", &idx, kPresetNames, kGraphicsPresetCount)) {
         const GraphicsPreset& p = kGraphicsPresets[idx];
+        const bool hh = handheld_mode();
         if (!ini_now(fixed).empty()) ini_put(m, fixed, "");
         for (int k = 0; k < kPresetKeyCount; ++k) {
             const IniKey& key = *ini_key("fefw", kPresetKeys[k]);
-            if (canonical_ini(key, ini_now(key)) != canonical_ini(key, p.values[k])) ini_put(m, key, p.values[k]);
+            if (!preset_detail::same(k, ini_now(key), p.values[k], hh)) ini_put(m, key, p.values[k]);
         }
         NXLOG_I(kTag, "graphics preset %s", p.name);
     }
@@ -1310,10 +1311,10 @@ void vibration_group(UiHost& host, Menu& m) {
         row(m, "Vibration strength", When::Live,
             "Overall vibration strength from 0% to 200% for both HD haptics and standard rumble.");
         double pct = std::clamp(p.rumble_scale, 0.0, 2.0) * 100.0;
-        if (slider(m, "##rums", &pct, 0.0, 200.0, 5.0, "%.0f%%")) {
-            p.rumble_scale = std::clamp(pct / 100.0, 0.0, 2.0);
-            apply(host, m);
-        }
+        bool drag = false;
+        const bool commit = slider(m, "##rums", &pct, 0.0, 200.0, 5.0, "%.0f%%", &drag);
+        if (drag || commit) p.rumble_scale = std::clamp(pct / 100.0, 0.0, 2.0);
+        if (commit) apply(host, m);
         ImGui::EndDisabled();
         if (st.backend == haptic::Backend::DualSenseUsb || st.backend == haptic::Backend::DualSenseBt) {
             ImGui::BeginDisabled(p.haptic != 0 || !p.rumble);
