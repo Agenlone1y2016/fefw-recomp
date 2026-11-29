@@ -59,9 +59,6 @@ const TABS = [
           // one choice over the game's two switches ([fefw] fps60 and fps120; 120 wins when both are on)
           { id: 'fps_target', type: 'rate', label: 'settings.fpsTarget.label', sec: 'fefw', keys: ['fps60', 'fps120'],
             options: [['30', 'settings.fpsTarget.30'], ['60', 'settings.fpsTarget.60'], ['120', 'settings.fpsTarget.120']], hint: 'settings.fpsTarget.hint' },
-          { id: 'smooth_step', type: 'toggle', label: 'settings.smoothStep.label', sec: 'fefw', key: 'smooth_step', def: '0', hint: 'settings.smoothStep.hint' },
-          { id: 'fps_limit', type: 'autonum', label: 'settings.fpsLimit.label', file: 'controls', sec: 'display', key: 'fps_limit', def: 'auto',
-            min: 0, max: 1000, numDefault: 60, unit: 'settings.fpsLimit.unit', autoLabel: 'settings.fpsLimit.auto', hint: 'settings.fpsLimit.hint' },
           { id: 'vsync', type: 'toggle', label: 'settings.vsync.label', file: 'controls', sec: 'display', key: 'vsync', def: '1' },
         ],
       },

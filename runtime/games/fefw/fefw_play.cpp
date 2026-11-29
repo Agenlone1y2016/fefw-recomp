@@ -322,8 +322,8 @@ void play_install(uint64_t base, play::GameHost*, const play::Settings&) {
     // and get a warning there.
     if (s.fps120) set_frame_cap_floor(120);
     else if (s.fps60) set_frame_cap_floor(60);
-    // smooth_step defaults on with fps60 and fps120 (issue 24: the game's own rule runs 0.2-1.5 % fast at 60 when frames are uneven)
-    const bool smooth = s.smooth = config_get_bool("fefw", "smooth_step", s.fps120 || s.fps60);
+    // smooth_step defaults on at all frame rates (issue 24: the game's own rule drifts when frames are uneven; [fefw] smooth_step = 0 disables it)
+    const bool smooth = s.smooth = config_get_bool("fefw", "smooth_step", true);
     const std::string step_csv = config_get_str("fefw", "step_csv", "");
     if (!step_csv.empty()) s.step_csv = std::fopen(step_csv.c_str(), "w");
     if (s.step_csv) {
