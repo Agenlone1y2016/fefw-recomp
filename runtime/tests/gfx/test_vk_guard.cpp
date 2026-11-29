@@ -2,6 +2,7 @@
 // Memory guard discount of the Vulkan layer: which heap's usage is subtracted from the process commit (vk_gauges.h). No GPU needed.
 #include <cstring>
 
+#include "extras/ffx_device_proc.h"
 #include "nxrt/gfx.h"
 #include "test_framework.h"
 #include "vk_gauges.h"
@@ -84,4 +85,47 @@ NXTEST(guard_device_coherent_memory_only_where_a_protected_type_is_last) {
 NXTEST(guard_gpu_bytes_is_zero_without_an_allocator) {
     CHECK_EQ(nxrt::gfx::vk_guard_gpu_bytes(), 0ull);   // no device in this group: the null allocator reads as 0
     CHECK_EQ(nxrt::gfx::video_sysram_usage_percent(), -1);
+}
+
+NXTEST(ffx_memory_filter_hides_protected_and_uncached_types) {
+    constexpr VkMemoryPropertyFlags kLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr VkMemoryPropertyFlags kHost = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkMemoryPropertyFlags kProtected = kLocal | VK_MEMORY_PROPERTY_PROTECTED_BIT;
+    constexpr VkMemoryPropertyFlags kUncached = kLocal | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD | VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD;
+
+    // RADV PHOENIX layout: cached local (0, 1), cached host (2), protected (3), uncached local (4), uncached host (5)
+    VkPhysicalDeviceMemoryProperties mp{};
+    heap(mp, 0, 5 * kGiB, false);
+    heap(mp, 1, 10 * kGiB, true);
+    mtype(mp, 0, 1, kLocal);
+    mtype(mp, 1, 1, kLocal);
+    mtype(mp, 2, 0, kHost);
+    mtype(mp, 3, 1, kProtected);
+    mtype(mp, 4, 1, kUncached);
+    mtype(mp, 5, 0, kUncached | kHost);
+
+    const nxrt::extras::FfxMemFilter f = nxrt::extras::ffx_mem_filter_from_props(mp);
+    CHECK_EQ(f.bad_mask, (1u << 3) | (1u << 4) | (1u << 5));
+    CHECK_EQ(f.local_good, (1u << 0) | (1u << 1));
+    CHECK_EQ(f.host_good, 1u << 2);
+
+    // Normal image/buffer allowing all types: strips protected & uncached, leaving cached local (0, 1) and cached host (2)
+    const uint32_t all = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5);
+    CHECK_EQ(nxrt::extras::ffx_filter_memory_type_bits(all, f), (1u << 0) | (1u << 1) | (1u << 2));
+
+    // Protected-only resource: never strips to 0
+    CHECK_EQ(nxrt::extras::ffx_filter_memory_type_bits(1u << 3, f), 1u << 3);
+
+    // Resource allowing only uncached device-local + host: keeps original bits so device-local isn't lost
+    const uint32_t uncached_local_and_host = (1u << 2) | (1u << 4);
+    CHECK_EQ(nxrt::extras::ffx_filter_memory_type_bits(uncached_local_and_host, f), uncached_local_and_host);
+
+    // GPU without protected/uncached types: bad_mask is 0, filter is a no-op
+    VkPhysicalDeviceMemoryProperties plain{};
+    heap(plain, 0, 8 * kGiB, true);
+    mtype(plain, 0, 0, kLocal);
+    mtype(plain, 1, 0, kHost);
+    const nxrt::extras::FfxMemFilter fp = nxrt::extras::ffx_mem_filter_from_props(plain);
+    CHECK_EQ(fp.bad_mask, 0u);
+    CHECK_EQ(nxrt::extras::ffx_filter_memory_type_bits(0x3u, fp), 0x3u);
 }

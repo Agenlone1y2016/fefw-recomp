@@ -326,7 +326,7 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
             <DialogControlsSection>
               <ToggleField
                 label="Advanced settings"
-                description="Detail overrides, shadow map size, video memory, frame generation, ultrawide, and mouse controls."
+                description="Detail overrides, shadow map size, video memory, ultrawide, and mouse controls."
                 checked={showAdvanced}
                 onChange={setShowAdvanced}
                 bottomSeparator="none"

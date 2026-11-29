@@ -130,6 +130,7 @@ private:
             destroy_(&ctx_, nullptr);
             ctx_ = nullptr;
         }
+        ffx_device_proc_init(dev_->device(), dev_->physical());
         ffxCreateBackendVKDesc be = {};
         be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
         be.deviceContext.vkDevice = dev_->device();

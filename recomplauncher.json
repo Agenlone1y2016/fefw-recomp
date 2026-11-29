@@ -386,9 +386,8 @@
         {
             "id": "frame_gen",
             "label": "Frame generation",
-            "help": "One generated frame between real ones. Best with VSync off on a 120 Hz or faster display. FSR 3 suits desktop GPUs: on a handheld it can cost more frame rate than it gives.",
+            "help": "One generated frame between real ones. Best with VSync off on a 120 Hz or faster display.",
             "group": "Frame rate",
-            "advanced": true,
             "defaults": {
                 "dlss/frame_gen": "0"
             },

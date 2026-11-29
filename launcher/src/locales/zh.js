@@ -336,7 +336,7 @@ export const zh = {
     'settings.frameGen.label': '帧生成',
     'settings.frameGen.short': '在真实帧之间插入生成帧。最好关闭垂直同步。',
     'settings.frameGen.hint': '在真实帧之间插入一帧生成帧；HUD 与文字取自真实帧。最好在 120 Hz 或更高刷新率的显示器上关闭垂直同步。开启垂直同步时，游戏最多以刷新率的一半渲染；显示器刷新率低于游戏帧率的两倍时帧生成会暂停。FSR 3 使用 amd_fidelityfx_vk.dll；DLSS 需要开启 Windows 硬件加速 GPU 调度以及 Streamline 帧生成文件。',
-    'settings.frameGen.hintLinux': '在真实帧之间插入一帧生成帧；HUD 与文字取自真实帧。最好在 120 Hz 或更高刷新率的显示器上关闭垂直同步。开启垂直同步时，游戏最多以刷新率的一半渲染；显示器刷新率低于游戏帧率的两倍时帧生成会暂停。FSR 3 使用 amd_fidelityfx_vk.dll，适合桌面显卡：在掌机的集成显卡上，它的开销可能大于收益（Ryzen Z1 Extreme 在 1080p 下，43 fps 变为真实 25 帧、显示 50 帧），此时下方的 LSFG-VK 配合性能模式与较低的光流缩放，开销可能更低。DLSS 需要 Streamline 帧生成文件。',
+    'settings.frameGen.hintLinux': '在真实帧之间插入一帧生成帧；HUD 与文字取自真实帧。最好在 120 Hz 或更高刷新率的显示器上关闭垂直同步。开启垂直同步时，游戏最多以刷新率的一半渲染；显示器刷新率低于游戏帧率的两倍时帧生成会暂停。FSR 3 使用 amd_fidelityfx_vk.dll；DLSS 需要 Streamline 帧生成文件。',
     'settings.frameGen.lsfgOverride': '开启下方的 LSFG-VK 帧生成时会自动关闭。',
     'settings.frameGen.vsyncWarn': '垂直同步已开启：帧生成会把真实帧率限制为显示器刷新率的一半，若显示器刷新率低于游玩帧率的两倍则会暂停。建议关闭垂直同步以获得最佳效果。',
     'settings.frameGen.off': '关',

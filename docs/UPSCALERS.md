@@ -66,9 +66,8 @@ rate, and on a display slower than twice the game's frame rate generation pauses
 are found, and can point to another folder. If a file is missing, `fefw.log` names it and the game carries on with TAAU (or without
 frame generation).
 
-FSR 3 frame generation also works through Proton. Its cost is fixed by the output size, not the render scale: on a desktop GPU it
-is small, but on a handheld's integrated GPU it can take more than it gives (a Ryzen Z1 Extreme at 1080p went from 43 fps to 25
-real and 50 shown). There, [LSFG-VK](../README.md#linux) with its performance mode and a lower flow scale may cost less.
+FSR 3 frame generation also works through Proton (including on handhelds). Its cost scales with the output size, not the render
+scale; [LSFG-VK](../README.md#linux) is also available on Linux as an alternative.
 
 ## XeSS (any GPU, best on Intel Arc)
 
