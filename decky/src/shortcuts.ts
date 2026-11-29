@@ -28,3 +28,42 @@ export const replaceTabStrip = <T extends { id: string }>(
   const valid = activeTab !== undefined && tabs.some((t) => t.id === activeTab);
   return { tabs, activeTab: valid ? activeTab : tabs[0].id };
 };
+
+export interface GameExitDecision {
+  shouldReport: boolean;
+  shouldReread: boolean;
+  startedAt: number;
+}
+
+// Tracks app start timestamps from Steam's AppLifetimeNotifications so we can pass the exact run start time to
+// `--report-run` when the fefw-recomp shortcut exits.
+export class GameExitTracker {
+  private readonly startedAtByApp = new Map<number, number>();
+  private readonly nowSec: () => number;
+
+  constructor(nowSec: () => number = () => Math.floor(Date.now() / 1000)) {
+    this.nowSec = nowSec;
+  }
+
+  onStart(rawAppId: number | null | undefined) {
+    const id = toUnsignedAppId(rawAppId);
+    if (id !== 0) this.startedAtByApp.set(id, this.nowSec());
+  }
+
+  onStop(
+    rawAppId: number | null | undefined,
+    shortcuts: readonly number[] | null | undefined,
+    statusSaysGameRunning: boolean,
+  ): GameExitDecision {
+    const id = toUnsignedAppId(rawAppId);
+    const startedAt = this.startedAtByApp.get(id) ?? 0;
+    this.startedAtByApp.delete(id);
+    const hasKnownShortcuts = !!shortcuts?.length;
+    const matched = hasKnownShortcuts ? isShortcutAppId(id, shortcuts) : statusSaysGameRunning;
+    return {
+      shouldReport: matched,
+      shouldReread: matched,
+      startedAt,
+    };
+  }
+}

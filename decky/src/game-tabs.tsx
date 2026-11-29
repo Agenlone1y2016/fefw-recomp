@@ -16,6 +16,7 @@ import { ProgressTrack, progressText } from "./progress-bar";
 import { partitionedSettings, type SettingGroup } from "./settings";
 import type { SleepStatus } from "./sleep";
 import {
+  applySendReports,
   applySetting,
   busyText,
   cancelJob,
@@ -343,6 +344,20 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
           <Field
             label={checking ? "Loading settings" : "Settings unavailable"}
             description={unavailableDescription}
+            bottomSeparator="none"
+          />
+        </DialogControlsSection>
+      )}
+
+      {typeof status?.send_reports === "boolean" && (
+        <DialogControlsSection>
+          <SectionHeading>Issue reports</SectionHeading>
+          <ToggleField
+            label="Send anonymous issue reports"
+            description="Off by default. After a crash, freeze, heavy hitch, or sustained low FPS, scrub local paths, usernames, machine names, and Steam IDs from fefw.log and upload it to help diagnose issues. A copy is saved to fefw_last_report.json."
+            checked={status.send_reports}
+            disabled={saving || checking || !!job}
+            onChange={(on: boolean) => void applySendReports(on)}
             bottomSeparator="none"
           />
         </DialogControlsSection>

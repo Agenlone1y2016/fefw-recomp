@@ -43,6 +43,7 @@ export interface InstallStatus {
   rebuild_reason: string;
   problem: string | null;
   steam_shortcuts?: number[]; // not told by a launcher from before it
+  send_reports?: boolean; // not told by a launcher from before it
 }
 
 export interface JobState {
@@ -70,6 +71,14 @@ export interface State {
   plugin_update: PluginOffer | null; // the installed release's plugin, when it is newer than this one
 }
 
+export interface ReportRunResult {
+  sent: boolean;
+  skipped?: boolean;
+  trigger?: string | null;
+  reason?: string | null;
+  error?: string | null;
+}
+
 export const getState = callable<[], State>("get_state");
 export const watch = callable<[], State>("watch");
 export const setInstall = callable<[folder: string], State>("set_install");
@@ -80,6 +89,8 @@ export const cancel = callable<[], State>("cancel");
 export type ModMutationState = State & { mod_renames?: Record<string, string> };
 
 export const setSetting = callable<[setting: string, choice: string], State>("set_setting");
+export const setSendReports = callable<[enabled: boolean], State>("set_send_reports");
+export const reportRun = callable<[started_at: number], ReportRunResult>("report_run");
 export const listMods = callable<[], State>("list_mods");
 export const toggleMod = callable<[folder: string, enable: boolean], ModMutationState>("toggle_mod");
 export const reorderMods = callable<[folders: string[]], ModMutationState>("reorder_mods");
@@ -275,6 +286,23 @@ export async function applySetting(setting: string, choice: string) {
   }
 }
 
+export async function applySendReports(enabled: boolean) {
+  updateSnapshot({ saving: true });
+  try {
+    updateSnapshot({ state: await setSendReports(enabled) });
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function reportGameExit(startedAt: number) {
+  try {
+    await reportRun(startedAt);
+  } catch {
+    // Reporting is best-effort and must never disrupt gameplay or Steam UI.
+  }
+}
+
 export async function refreshMods() {
   updateSnapshot({ saving: true });
   try {
@@ -415,6 +443,8 @@ export async function bootstrapStore(attempt = 0) {
 
 // The status last read says the game is running (status.busy is read again only while something is open).
 export const isGameRunning = (): boolean => snapshot.state?.status?.busy === "game";
+
+export const getShortcutIds = (): readonly number[] => shortcuts.ids;
 
 export function stopStore() {
   stopped = true;

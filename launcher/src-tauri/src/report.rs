@@ -149,6 +149,14 @@ fn is_enabled_on_disk(config_dir: &Path) -> bool {
     fs::read_to_string(config_dir.join("launcher.json")).ok().and_then(|t| serde_json::from_str::<SavedPref>(&t).ok()).is_some_and(|p| p.send_reports)
 }
 
+/// How a finished run ended: `Known(code)` when the launcher spawned and waited for the process (`None` = ended by signal),
+/// or `Unknown` when Steam (e.g. SteamOS Game Mode) launched `fefw.exe` directly so no exit status was observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit {
+    Known(Option<i32>),
+    Unknown,
+}
+
 /// A self-contained snapshot of a finished run's report data, captured before Play is re-enabled so a fast restart
 /// cannot overwrite `fefw.log` or crash files while the background thread compresses and uploads it.
 pub struct Prepared {
@@ -162,18 +170,42 @@ pub struct Prepared {
     meta_b64: String,
 }
 
+impl Prepared {
+    pub fn trigger(&self) -> &'static str {
+        self.trigger
+    }
+}
+
 /// Checks whether the finished run had a crash or performance issue and, if opted in and within rate limits,
 /// snapshots and scrubs all files into memory (and saves `fefw_last_report.json`) before returning a `Prepared` upload.
 pub fn prepare(opts: &Options, game_dir: &Path, code: Option<i32>, files: &[ReportFile], crash_cause: Option<&str>) -> Option<Prepared> {
+    prepare_for_exit(opts, game_dir, Exit::Known(code), files, crash_cause)
+}
+
+/// Same as `prepare`, for a run started outside the launcher (such as a Steam shortcut in Game Mode) whose exit code is unknown.
+/// Only fresh files written during that run are inspected; a missing exit code does not trigger an `exit_code` report.
+pub fn prepare_external(opts: &Options, game_dir: &Path, files: &[ReportFile], crash_cause: Option<&str>) -> Option<Prepared> {
+    prepare_for_exit(opts, game_dir, Exit::Unknown, files, crash_cause)
+}
+
+fn prepare_for_exit(opts: &Options, game_dir: &Path, exit: Exit, files: &[ReportFile], crash_cause: Option<&str>) -> Option<Prepared> {
     let cfg_dir = opts.config_dir.as_deref()?;
     if !is_enabled_on_disk(cfg_dir) {
         return None;
     }
     let base_url = endpoint_url()?;
 
-    let log_raw = read_log_bounded(&game_dir.join("fefw.log"));
+    if exit == Exit::Unknown && !files.iter().any(|f| f.fresh) {
+        return None;
+    }
+
+    let log_raw = if exit == Exit::Unknown && !files.iter().any(|f| f.fresh && f.name == "fefw.log") {
+        String::new()
+    } else {
+        read_log_bounded(&game_dir.join("fefw.log"))
+    };
     let metrics = parse_log_metrics(&log_raw);
-    let trigger = detect_trigger(code, files, &metrics)?;
+    let trigger = detect_trigger(exit, files, &metrics)?;
 
     // the crash and freeze files of this run: they name the cause and the GPU where the log does not
     let mut found = BTreeMap::new();
@@ -184,6 +216,10 @@ pub fn prepare(opts: &Options, game_dir: &Path, code: Option<i32>, files: &[Repo
             }
         }
     }
+    let code = match exit {
+        Exit::Known(c) => c,
+        Exit::Unknown => None,
+    };
     let no_run_log = !has_fresh_log(files, &log_raw);
     let crash_cause = crash_cause
         .map(str::to_string)
@@ -258,18 +294,18 @@ pub fn prepare(opts: &Options, game_dir: &Path, code: Option<i32>, files: &[Repo
     Some(Prepared { config_dir: cfg_dir.to_path_buf(), base_url, now, trigger, build_id, sig, json_bytes, meta_b64 })
 }
 
-/// Compresses and uploads a previously snapshotted report in the background. Errors are ignored so reporting never disrupts play.
-pub fn send(p: Prepared) {
+/// Compresses and uploads a previously snapshotted report. Returns whether the upload succeeded; errors are ignored so reporting never disrupts play.
+pub fn send(p: Prepared) -> bool {
     let Ok(compressed) = zstd::stream::encode_all(p.json_bytes.as_slice(), 9) else {
-        return;
+        return false;
     };
     if compressed.is_empty() || compressed.len() > MAX_COMPRESSED_BYTES {
-        return;
+        return false;
     }
 
     let tmp = std::env::temp_dir().join(format!("fefw-report-{}-{}.zst", std::process::id(), p.now));
     if fs::write(&tmp, &compressed).is_err() {
-        return;
+        return false;
     }
     let url = format!("{}/v1/report", p.base_url);
     let ok = crate::update::curl()
@@ -297,6 +333,7 @@ pub fn send(p: Prepared) {
     if ok {
         record_sent(&p.config_dir, p.now, p.trigger, &p.build_id, &p.sig);
     }
+    ok
 }
 
 fn now_unix_s() -> u64 {
@@ -359,7 +396,7 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
-fn detect_trigger(code: Option<i32>, files: &[ReportFile], m: &LogMetrics) -> Option<&'static str> {
+fn detect_trigger(exit: Exit, files: &[ReportFile], m: &LogMetrics) -> Option<&'static str> {
     if files.iter().any(|f| f.fresh && f.name == "fefw_crash.txt") {
         return Some("crash");
     }
@@ -369,8 +406,10 @@ fn detect_trigger(code: Option<i32>, files: &[ReportFile], m: &LogMetrics) -> Op
     if files.iter().any(|f| f.fresh && f.name == "fefw_fatal.txt") {
         return Some("fatal");
     }
-    if code != Some(0) {
-        return Some("exit_code");
+    if let Exit::Known(code) = exit {
+        if code != Some(0) {
+            return Some("exit_code");
+        }
     }
     let p = &m.play;
     if p.secs >= MIN_PLAY_S {
@@ -877,7 +916,7 @@ mod tests {
     }
 
     fn trigger(log: &str) -> Option<&'static str> {
-        detect_trigger(Some(0), &[], &parse_log_metrics(log))
+        detect_trigger(Exit::Known(Some(0)), &[], &parse_log_metrics(log))
     }
 
     #[test]
@@ -1017,5 +1056,50 @@ mod tests {
         assert!(sliced.starts_with(&"A".repeat(20)));
         assert!(sliced.ends_with(&"B".repeat(20)));
         assert!(sliced.contains("trimmed 160 bytes"));
+    }
+
+    #[test]
+    fn external_runs_only_report_fresh_issues_and_skip_unknown_exit_code() {
+        let root = std::env::temp_dir().join(format!("fefw-report-ext-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("cfg");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(cfg_dir.join("launcher.json"), r#"{"send_reports": true}"#).unwrap();
+
+        let opts =
+            Options { config_dir: Some(cfg_dir.clone()), dump_dir: String::new(), launcher_dir: root.clone(), launcher_version: "0.5.2".into() };
+
+        // Normal run with fresh healthy log: unknown exit code must NOT trigger an exit_code report.
+        fs::write(game_dir.join("fefw.log"), log_of(300, 60.0, 55.0, "")).unwrap();
+        let fresh_log = [ReportFile { name: "fefw.log".into(), fresh: true }];
+        assert!(prepare_external(&opts, &game_dir, &fresh_log, None).is_none());
+
+        // Stale low-FPS log (not fresh): must not trigger a report.
+        fs::write(game_dir.join("fefw.log"), log_of(600, 20.0, 14.0, "")).unwrap();
+        let stale_log = [ReportFile { name: "fefw.log".into(), fresh: false }];
+        assert!(prepare_external(&opts, &game_dir, &stale_log, None).is_none());
+
+        // Fresh low-FPS log: triggers low_fps with exit_code: null.
+        let low = prepare_external(&opts, &game_dir, &fresh_log, None).expect("fresh low_fps should prepare");
+        assert_eq!(low.trigger(), "low_fps");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(game_dir.join("fefw_last_report.json")).unwrap()).unwrap();
+        assert_eq!(saved["trigger"], "low_fps");
+        assert!(saved["exit_code"].is_null());
+
+        // Fresh crash file with stale fefw.log: triggers crash and omits the unrelated stale log.
+        fs::write(game_dir.join("fefw_crash.txt"), "GPU DEVICE LOST (reason: VK_ERROR_DEVICE_LOST)\n  GPU: AMD Custom GPU 0405 (vendor 0x1002)\n")
+            .unwrap();
+        let crash_files = [ReportFile { name: "fefw_crash.txt".into(), fresh: true }, ReportFile { name: "fefw.log".into(), fresh: false }];
+        let crash = prepare_external(&opts, &game_dir, &crash_files, None).expect("fresh crash should prepare");
+        assert_eq!(crash.trigger(), "crash");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(game_dir.join("fefw_last_report.json")).unwrap()).unwrap();
+        assert_eq!(saved["trigger"], "crash");
+        assert_eq!(saved["gpu"], "AMD Custom GPU 0405");
+        assert_eq!(saved["crash_cause"], "GPU device lost");
+        assert_eq!(saved["log"], "");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

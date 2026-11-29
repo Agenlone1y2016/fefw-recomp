@@ -33,11 +33,21 @@ QUESTIONS = (
     "--mods-cancel",
     "--mods-browse",
     "--mods-detail",
+    "--report-run",
 )  # read-only / short commands that do not listen for "cancel"
 # Commands that move, rename, or delete files in the install and must not be SIGKILL'd mid-operation on plugin unload.
-LEAVE_ON_STOP = ("--update", "--mods-toggle", "--mods-reorder", "--mods-delete", "--mods-set-dll", "--mods-install")
+LEAVE_ON_STOP = (
+    "--update",
+    "--mods-toggle",
+    "--mods-reorder",
+    "--mods-delete",
+    "--mods-set-dll",
+    "--mods-install",
+    "--set-send-reports",
+)
 LINE_LIMIT = 32 * 1024 * 1024  # the release notes and mod list (with thumbnails) come as one line
 QUERY_TIMEOUT = 120.0
+REPORT_TIMEOUT = 60.0
 # The shader preparation runs the game. A display that does not work can leave it waiting for ever, with nothing said.
 PREPARE_TIMEOUT = 600.0
 POLL = 1.0  # how often a silent launcher is looked at
@@ -318,6 +328,7 @@ class Controller:
         self.mods = None  # None until read, and with a launcher from before --mods-list
         self._mods_rev = 0  # bumped whenever self.mods changes, so watch() can omit large base64 thumbnails
         self._mods_lock = asyncio.Lock()  # serializes --mods-list reads with mod mutations
+        self._report_lock = asyncio.Lock()  # serializes post-exit --report-run calls
         self._install_sessions = {}  # session_id -> install_dir it was inspected against
         self._mod_downloading = False  # allows at most one remote mod download at a time
         self.job = None
@@ -490,6 +501,56 @@ class Controller:
         await self._read_settings()
         if answer.get("state") != "done":
             raise LauncherError(answer.get("message") or "The setting could not be changed.")
+
+    async def set_send_reports(self, enabled):
+        """Saves the opt-in anonymous issue reporting preference in launcher.json."""
+        if self.job:
+            raise LauncherError("Wait for the running job to finish.")
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        self.error = None
+        folder = self.install_dir
+        answer = await self._run(
+            self._new("--set-send-reports", NO_DISPLAY, ["on" if enabled else "off"]),
+            timeout=QUERY_TIMEOUT,
+        )
+        if answer.get("state") != "done":
+            raise LauncherError(answer.get("message") or "The reporting setting could not be changed.")
+        if folder == self.install_dir and self.status is not None:
+            self.status = dict(self.status, send_reports=bool(answer.get("send_reports", enabled)))
+
+    async def report_run(self, started_at=0):
+        """Checks a finished Game Mode run via --report-run and uploads an anonymous report if opted in and an issue occurred.
+        Never raises or sets self.error so reporting never disrupts play."""
+        if self._closing or self.job or not self.install_dir:
+            return {"sent": False, "skipped": True}
+        # Only skip here for launchers predating --report-run (no send_reports key in --status).
+        # Let --report-run read launcher.json directly so enabling reports in Desktop Mode is never missed.
+        if not self.status or "send_reports" not in self.status:
+            return {"sent": False, "skipped": True}
+        async with self._report_lock:
+            if self._closing or self.job or not self.install_dir:
+                return {"sent": False, "skipped": True}
+            if not self.status or "send_reports" not in self.status:
+                return {"sent": False, "skipped": True}
+            try:
+                ts = max(0, int(started_at or 0))
+            except (TypeError, ValueError):
+                ts = 0
+            try:
+                answer = await self._run(
+                    self._new("--report-run", NO_DISPLAY, [str(ts)]),
+                    timeout=REPORT_TIMEOUT,
+                )
+            except LauncherError as e:
+                return {"sent": False, "error": str(e)}
+            if answer.get("state") != "done":
+                return {"sent": False, "error": answer.get("message") or "Report upload failed."}
+            return {
+                "sent": bool(answer.get("sent")),
+                "trigger": answer.get("trigger"),
+                "reason": answer.get("reason"),
+            }
 
     async def _read_mods(self):
         """Installed mods in <run folder>/mods. A launcher from before --mods-list is not an error: there are none to show."""

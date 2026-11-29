@@ -28,12 +28,14 @@ the install the launcher is in, with the settings the window saved (`launcher.js
 
 | Command | Does | Fields of its last line, besides `state` |
 | --- | --- | --- |
-| `--status` | Reports the install. Changes nothing. | `version`, `package`, `install_dir`, `game_dir`, `dump_dir`, `busy` (`"game"`, `"job"` or null), `exe_exists`, `setup_complete`, `problem` (why setup cannot run, else null), `rebuild` (null when it cannot tell), `rebuild_reason`, `steam_shortcuts` (Linux: the ids of the Steam shortcuts that start this `fefw.exe`, as saved on disk; empty when there is none) |
+| `--status` | Reports the install. Changes nothing. | `version`, `package`, `install_dir`, `game_dir`, `dump_dir`, `busy` (`"game"`, `"job"` or null), `exe_exists`, `setup_complete`, `problem` (why setup cannot run, else null), `rebuild` (null when it cannot tell), `rebuild_reason`, `steam_shortcuts` (Linux: the ids of the Steam shortcuts that start this `fefw.exe`, as saved on disk; empty when there is none), `send_reports` (whether opt-in anonymous issue reporting is enabled in `launcher.json`) |
 | `--check-update` | Asks GitHub for the latest release. | `current`, `newer`, `package`, `latest` |
 | `--update` | Downloads, checks and installs a newer release (release package only). | `updated`, `version`, `rebuild`, `rebuild_reason`, `message` |
 | `--rebuild` | The Set up button: builds whatever is not done, such as the game after an update. | `message` |
 | `--settings` | Lists the settings of `recomplauncher.json` that are a pick from a list, with what `fefw.ini` holds. | `settings` (`id`, `label`, `help`, `current`: a choice's label, null for something else; `choices`: `label`, `available`, `download`: an upscaler whose files have to be fetched first, else null), `consent` (the text to accept, by download) |
 | `--set <id>=<choice>` | Writes that choice into `fefw.ini`. The game reads it at its next start. | `message` |
+| `--set-send-reports <on or off>` | Saves the opt-in anonymous issue reporting preference in `launcher.json`. | `send_reports`, `message` |
+| `--report-run [started_unix_s]` | Inspects fresh log/crash files from a finished external run (such as a Steam shortcut in Game Mode), scrubs and uploads an anonymous report if opted in and an issue was detected. | `sent`, optional `trigger` or `reason` |
 | `--add-to-steam [--before-setup] [--close-steam]` | The Play page's **Add to Steam** (Linux), with the library art. Refused while Steam runs unless `--close-steam`, which shuts it down and starts it again. `--before-setup`: also when `fefw.exe` is not built yet. | `message`, `steam_shortcuts` |
 | `--fetch-upscaler <fsr or xess> --accept-licence` | Downloads the vendor's files, as the Settings page's button does. Only for a player who was shown the `consent` text and accepted it. | `message` |
 | `--mods-list` | Lists installed mods in `<run folder>/mods`, their content types, conflicts, `.sites` errors, thumbnails, and `[fs] dll_mods`. | `mods_dir`, `dll_mods`, `rebuild_needed`, `exe_exists`, `mods` |

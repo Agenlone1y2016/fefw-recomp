@@ -4,13 +4,14 @@
 //! one JSON object: any number with "event": "progress", then one with "event": "end" and "state": "done", "error" or "cancelled".
 //! Exit code 0 for "done", else 1. A line "cancel" on stdin stops --update or --rebuild.
 
-use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, mod_browse, mod_install, mods, settings, setup, steam, update, Config};
+use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, mod_browse, mod_install, mods, play, report, settings, setup, steam, update, Config};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Goes up when a command or a field a caller relies on changes.
 pub const API: u32 = 1;
@@ -59,6 +60,8 @@ pub enum Command {
         id: String,
     },
     ModsDownload(String),
+    SetSendReports(String),
+    ReportRun(String),
 }
 
 pub fn command(args: &[String]) -> Option<Command> {
@@ -87,6 +90,8 @@ pub fn command(args: &[String]) -> Option<Command> {
         "--mods-browse" => Some(Command::ModsBrowse { source: value(i), sort: value2(i), page: value3(i), query: value4(i) }),
         "--mods-detail" => Some(Command::ModsDetail { source: value(i), id: value2(i) }),
         "--mods-download" => Some(Command::ModsDownload(value(i))),
+        "--set-send-reports" => Some(Command::SetSendReports(value(i))),
+        "--report-run" => Some(Command::ReportRun(value(i))),
         _ => None,
     })
 }
@@ -113,6 +118,8 @@ pub fn run(cmd: Command) -> i32 {
         Command::ModsBrowse { source, sort, page, query } => mods_browse(&source, &sort, &page, &query),
         Command::ModsDetail { source, id } => mods_detail(&source, &id),
         Command::ModsDownload(payload_json) => mods_download(&cfg, &payload_json),
+        Command::SetSendReports(enabled) => set_send_reports(cfg, &enabled),
+        Command::ReportRun(started_s) => report_run(&cfg, &started_s),
     });
     let end = result.unwrap_or_else(|message| json!({ "state": "error", "message": message }));
     let code = if end["state"] == "done" { 0 } else { 1 };
@@ -140,10 +147,14 @@ fn config_base(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
+fn config_dir() -> Result<PathBuf, String> {
+    let base = config_base(|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)).ok_or("No settings folder: HOME is not set.")?;
+    Ok(base.join(conf("identifier")))
+}
+
 /// launcher.json, the settings the window saved. None there yet: the defaults. One that cannot be read is an error, not the defaults.
 fn saved_config() -> Result<Config, String> {
-    let base = config_base(|k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from)).ok_or("No settings folder: HOME is not set.")?;
-    read_config(&base.join(conf("identifier")).join("launcher.json"))
+    read_config(&config_dir()?.join("launcher.json"))
 }
 
 fn read_config(path: &Path) -> Result<Config, String> {
@@ -152,6 +163,14 @@ fn read_config(path: &Path) -> Result<Config, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(format!("cannot read {}: {e}", path.display())),
     }
+}
+
+fn write_config(path: &Path, cfg: &Config) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let text = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    settings::write_atomic(path, &text).map_err(|e| format!("cannot save launcher settings: {e}"))
 }
 
 /// Whether `a` and `b` are one folder, also through links.
@@ -292,6 +311,7 @@ fn status(cfg: &Config) -> Value {
         "rebuild": rebuild,
         "rebuild_reason": reason,
         "steam_shortcuts": shortcuts,
+        "send_reports": cfg.send_reports,
     })
 }
 
@@ -723,6 +743,63 @@ fn mods_download(cfg: &Config, payload_json: &str) -> Result<Value, String> {
     Ok(val)
 }
 
+/// Saves the opt-in anonymous issue reporting preference in launcher.json (matches the window's set_send_reports).
+fn set_send_reports(mut cfg: Config, enabled: &str) -> Result<Value, String> {
+    let on = parse_bool_flag(enabled, "--set-send-reports needs <on|off>.")?;
+    cfg.send_reports = on;
+    cfg.reports_prompted = true;
+    write_config(&config_dir()?.join("launcher.json"), &cfg)?;
+    Ok(
+        json!({ "state": "done", "send_reports": on, "message": if on { "Anonymous issue reports enabled." } else { "Anonymous issue reports disabled." } }),
+    )
+}
+
+/// Fallback freshness window when a caller (such as a reloaded Decky plugin) did not observe the game's start time.
+const UNKNOWN_START_WINDOW: Duration = Duration::from_secs(120);
+
+fn parse_started_at(raw: &str, now: SystemTime) -> Result<SystemTime, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return Ok(now.checked_sub(UNKNOWN_START_WINDOW).unwrap_or(UNIX_EPOCH));
+    }
+    let secs: u64 = trimmed.parse().map_err(|_| "--report-run started timestamp must be Unix seconds.".to_string())?;
+    Ok(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+/// Checks a finished run launched outside the launcher (e.g. from SteamOS Game Mode) and uploads an anonymized report if opted in
+/// and an issue was detected in fresh files from that run.
+fn report_run(cfg: &Config, started_raw: &str) -> Result<Value, String> {
+    if !cfg.send_reports {
+        return Ok(json!({ "state": "done", "sent": false, "reason": "disabled" }));
+    }
+    if game_running(&install_dirs(cfg)) {
+        return Ok(json!({ "state": "done", "sent": false, "reason": "running" }));
+    }
+    let started = parse_started_at(started_raw, SystemTime::now())?;
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let files = play::report_files(&game_dir, started);
+    let fatal_text =
+        files.iter().any(|f| f.fresh && f.name == "fefw_fatal.txt").then(|| fs::read_to_string(game_dir.join("fefw_fatal.txt")).unwrap_or_default());
+    let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.starts_with("fefw cannot start on this processor"));
+    let mut cause = fatal_text.filter(|_| !cpu_fatal).map(|t| play::fatal_message(&t)).filter(|m| !m.is_empty());
+    if cause.is_none() && files.iter().any(|f| f.fresh && f.name == "fefw_crash.txt") {
+        cause = play::likely_cause(&fs::read_to_string(game_dir.join("fefw_crash.txt")).unwrap_or_default());
+    }
+    let opts = report::Options {
+        config_dir: Some(config_dir()?),
+        dump_dir: cfg.dump_dir.clone(),
+        launcher_dir: crate::exe_dir(),
+        launcher_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let Some(prepared) = report::prepare_external(&opts, &game_dir, &files, cause.as_deref()) else {
+        return Ok(json!({ "state": "done", "sent": false }));
+    };
+    let trigger = prepared.trigger();
+    let sent = report::send(prepared);
+    Ok(json!({ "state": "done", "sent": sent, "trigger": trigger }))
+}
+
 /// The parts fefw_build.py runs, in order, each counting from 0 again: the build step's share is split between them, so that a part
 /// that cannot count (linking says 0 of 1 until it ends) starts where the one before ended instead of at the step's start.
 const BUILD_PARTS: [&str; 5] = ["verify", "lift", "compile", "link", "finish"];
@@ -890,6 +967,9 @@ mod tests {
             Some(Command::ModsDetail { source: "registry".into(), id: "classic-ui".into() })
         );
         assert_eq!(command(&args(&["--mods-download", r#"{"item":{},"file":{}}"#])), Some(Command::ModsDownload(r#"{"item":{},"file":{}}"#.into())));
+        assert_eq!(command(&args(&["--set-send-reports", "on"])), Some(Command::SetSendReports("on".into())));
+        assert_eq!(command(&args(&["--report-run", "1700000000"])), Some(Command::ReportRun("1700000000".into())));
+        assert_eq!(command(&args(&["--report-run"])), Some(Command::ReportRun(String::new())));
         assert_eq!(parse_bool_flag("on", "err"), Ok(true));
         assert_eq!(parse_bool_flag("OFF", "err"), Ok(false));
         assert!(parse_bool_flag("maybe", "err").is_err());
@@ -1062,5 +1142,25 @@ mod tests {
         assert!(disabled_reason_for("ultrawide", &cfg, &Ini::parse("[fefw]\noutput = 3440x1440\n")).is_none());
         assert_eq!(disabled_reason_for("frame_gen", &cfg, &Ini::parse("")).is_some(), cfg!(target_os = "linux"));
         assert!(disabled_reason_for("frame_gen", &Config::default(), &Ini::parse("")).is_none());
+    }
+
+    #[test]
+    fn write_config_round_trips_send_reports_and_started_at_parses() {
+        let d = std::env::temp_dir().join(format!("fefw-headless-cfg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let path = d.join("nested").join("launcher.json");
+        let cfg = Config { dump_dir: "/dump".into(), send_reports: true, reports_prompted: true, ..Default::default() };
+        write_config(&path, &cfg).unwrap();
+        let read = read_config(&path).unwrap();
+        assert_eq!(read.dump_dir, "/dump");
+        assert!(read.send_reports);
+        assert!(read.reports_prompted);
+        let _ = fs::remove_dir_all(&d);
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_500);
+        assert_eq!(parse_started_at("1700000123", now).unwrap(), UNIX_EPOCH + Duration::from_secs(1_700_000_123));
+        assert_eq!(parse_started_at("", now).unwrap(), now - UNKNOWN_START_WINDOW);
+        assert_eq!(parse_started_at("0", now).unwrap(), now - UNKNOWN_START_WINDOW);
+        assert!(parse_started_at("not-a-number", now).is_err());
     }
 }
