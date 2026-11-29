@@ -230,8 +230,19 @@ size_t pick_gpu(const std::vector<GpuCandidate>& gpus, const char* want, bool* m
 
 // ---- private state ----------------------------------------------------------------------------------------------------
 struct Device::Impl {
-    std::mutex small_pools_mu;                       // ImageDesc::small_pool: one VMA pool of 16 MiB blocks per memory type
-    std::map<uint32_t, VmaPool> small_pools;
+    struct DrainingPool {
+        uint32_t gen = 0;
+        VmaPool pool = nullptr;
+    };
+    std::mutex image_pools_mu;
+    uint32_t demotable_gen = 1;                      // active generation for ImagePool::Demotable
+    std::map<uint32_t, VmaPool> demotable_active;    // mt -> VmaPool for demotable_gen
+    std::vector<DrainingPool> demotable_draining;    // older Demotable generations waiting to empty
+    std::map<uint32_t, VmaPool> small_pools;         // ImagePool::Small
+    std::map<uint32_t, VmaPool> demoted_pools;       // ImagePool::Demoted
+    std::atomic<uint32_t> demotable_creating{0};     // guards reaping while a Demotable create_image is outside image_pools_mu
+    std::mutex block_counts_mu;
+    std::unordered_map<VkDeviceMemory, uint32_t> block_image_counts;   // live create_image allocations per VkDeviceMemory
     uint64_t video_heap_bytes = 0;                   // size of the largest device-local heap (for VMA block sizing)
     // validation counters (written from any thread by the layer callback)
     std::atomic<uint64_t> errors{0}, warnings{0}, infos{0}, verbose{0};
@@ -350,48 +361,71 @@ uint64_t gpu_bytes_for_guard() {      // the device's dedicated memory in use by
 }
 
 bool g_budget_exact = false;           // VK_EXT_memory_budget is on: heap usage and budget are the driver's figures
-int g_video_heap = -1;                 // the largest device-local heap (guarded by g_guard_mu, as the allocator pointer)
+uint32_t g_video_heap_mask = 0;        // heaps summed for video budget/usage (guarded by g_guard_mu, as the allocator pointer)
 bool g_video_unified = false;          // integrated GPU or no dedicated VRAM heap (shares system RAM with the CPU)
+
+struct BudgetSum {
+    uint64_t usage = 0, budget = 0, heap_size = 0, block_bytes = 0, alloc_bytes = 0;
+};
+
+BudgetSum sum_video_budget(VmaAllocator a, uint32_t mask) {
+    BudgetSum s;
+    if (!a || !mask) return s;
+    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
+    vmaGetHeapBudgets(a, b);
+    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
+    vmaGetMemoryProperties(a, &mp);
+    const uint32_t n = mp ? std::min<uint32_t>(mp->memoryHeapCount, VK_MAX_MEMORY_HEAPS) : 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(mask & (1u << i))) continue;
+        s.usage += b[i].usage;
+        s.budget += b[i].budget;
+        s.heap_size += mp->memoryHeaps[i].size;
+        s.block_bytes += b[i].statistics.blockBytes;
+        s.alloc_bytes += b[i].statistics.allocationBytes;
+    }
+    return s;
+}
+
 void video_for_guard(nxrt::MemGuardVideo* out) {
     std::unique_lock<std::timed_mutex> lk(g_guard_mu, std::defer_lock);
     if (!lk.try_lock_for(std::chrono::milliseconds(200))) return;   // the freeze report gets no video line rather than a blocked thread
-    if (!g_guard_vma || g_video_heap < 0) return;
-    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-    vmaGetHeapBudgets(g_guard_vma, b);
-    const VkPhysicalDeviceMemoryProperties* mp = nullptr;
-    vmaGetMemoryProperties(g_guard_vma, &mp);
-    out->usage = b[g_video_heap].usage;
-    out->budget = b[g_video_heap].budget;
-    out->heap = mp ? mp->memoryHeaps[g_video_heap].size : 0;
+    if (!g_guard_vma || !g_video_heap_mask) return;
+    const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+    out->usage = s.usage;
+    out->budget = s.budget;
+    out->heap = s.heap_size;
     out->driver_bytes = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::vk_gauge_memory_bytes().get()));
     out->exact = g_budget_exact;
-    out->alloc_taken = b[g_video_heap].statistics.blockBytes;
-    out->alloc_used = b[g_video_heap].statistics.allocationBytes;
+    out->alloc_taken = s.block_bytes;
+    out->alloc_used = s.alloc_bytes;
 }
 
 void register_vma_gauges(VmaAllocator a, VkPhysicalDeviceType type) {
-    const uint32_t heap = device_local_heap(a);
+    uint32_t mask = 0;
     {
         const VkPhysicalDeviceMemoryProperties* mp = nullptr;
         vmaGetMemoryProperties(a, &mp);
+        mask = mp ? vk_video_budget_heap_mask(*mp, type) : (1u << device_local_heap(a));
         std::lock_guard<std::timed_mutex> lk(g_guard_mu);
         g_guard_heap = mp ? vk_guard_discount_heap(*mp, type) : -1;
         g_guard_vma = a;
-        g_video_heap = static_cast<int>(heap);
+        g_video_heap_mask = mask;
         g_video_unified = (type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) || g_guard_heap < 0;
+    }
+    if (mask && (mask & (mask - 1)) != 0) {
+        const BudgetSum s = sum_video_budget(a, mask);
+        NXLOG_I(kTag, "video memory budget: integrated GPU with small UMA carveout; combining device-local and shared heaps (mask 0x%x, %.2f GiB total, budget %.2f GiB)",
+                mask, static_cast<double>(s.heap_size) / (1024.0 * 1024.0 * 1024.0), static_cast<double>(s.budget) / (1024.0 * 1024.0 * 1024.0));
     }
     nxrt::memguard_set_discount(&gpu_bytes_for_guard);
     nxrt::memguard_set_video(&video_for_guard);
     auto cache = std::make_shared<VmaStatsCache>();
-    nxrt::gauge_register("vma.device_usage_mb", [a, heap] {
-        VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-        vmaGetHeapBudgets(a, b);
-        return static_cast<int64_t>(b[heap].usage >> 20);
+    nxrt::gauge_register("vma.device_usage_mb", [a, mask] {
+        return static_cast<int64_t>(sum_video_budget(a, mask).usage >> 20);
     });
-    nxrt::gauge_register("vma.device_budget_mb", [a, heap] {
-        VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-        vmaGetHeapBudgets(a, b);
-        return static_cast<int64_t>(b[heap].budget >> 20);
+    nxrt::gauge_register("vma.device_budget_mb", [a, mask] {
+        return static_cast<int64_t>(sum_video_budget(a, mask).budget >> 20);
     });
     nxrt::gauge_register("vma.alloc_count", [a, cache] { return static_cast<int64_t>(vma_totals(a, *cache).total.statistics.allocationCount); });
     nxrt::gauge_register("vma.alloc_mb", [a, cache] { return static_cast<int64_t>(vma_totals(a, *cache).total.statistics.allocationBytes >> 20); });
@@ -405,7 +439,7 @@ void unregister_vma_gauges() {
     {
         std::lock_guard<std::timed_mutex> lk(g_guard_mu);   // waits for a guard read in flight; later reads see a null allocator
         g_guard_vma = nullptr;
-        g_video_heap = -1;
+        g_video_heap_mask = 0;
         g_guard_heap = -1;
         g_video_unified = false;
     }
@@ -414,6 +448,35 @@ void unregister_vma_gauges() {
 }
 
 }  // namespace
+
+uint32_t vk_video_budget_heap_mask(const VkPhysicalDeviceMemoryProperties& mp, VkPhysicalDeviceType type) {
+    const uint32_t n = std::min<uint32_t>(mp.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+    if (n == 0) return 0;
+    uint32_t best_dl = 0, best_shared = 0;
+    VkDeviceSize best_dl_size = 0, best_shared_size = 0;
+    bool has_dl = false, has_shared = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+            if (!has_dl || mp.memoryHeaps[i].size > best_dl_size) {
+                best_dl = i;
+                best_dl_size = mp.memoryHeaps[i].size;
+                has_dl = true;
+            }
+        } else {
+            if (!has_shared || mp.memoryHeaps[i].size > best_shared_size) {
+                best_shared = i;
+                best_shared_size = mp.memoryHeaps[i].size;
+                has_shared = true;
+            }
+        }
+    }
+    if (!has_dl) return 1u << best_shared;
+    // Integrated GPU with a small (< 1 GiB) BIOS UMA carveout (e.g. 256/512 MiB on Windows AMD APUs) backed by a larger
+    // shared system-RAM heap: count both heaps so the carveout does not report 400%+ OOM and permanently hold restores.
+    if (type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU && has_shared && best_dl_size < (1ull << 30) && best_shared_size > best_dl_size)
+        return (1u << best_dl) | (1u << best_shared);
+    return 1u << best_dl;
+}
 
 // The heap whose usage the memory guard subtracts from the process commit, or -1. WDDM charges the video memory a process allocates to its
 // commit, but only dedicated memory: on a discrete GPU that is the largest device-local heap. On an integrated GPU the device-local heap is
@@ -465,10 +528,8 @@ const GpuQuirks& gpu_quirks() { return g_quirks; }
 
 uint64_t video_budget_bytes() {
     std::lock_guard<std::timed_mutex> lk(g_guard_mu);
-    if (!g_guard_vma || g_video_heap < 0) return 0;
-    VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-    vmaGetHeapBudgets(g_guard_vma, b);
-    return static_cast<uint64_t>(b[g_video_heap].budget);
+    if (!g_guard_vma || !g_video_heap_mask) return 0;
+    return sum_video_budget(g_guard_vma, g_video_heap_mask).budget;
 }
 
 bool video_memory_pressure() {
@@ -482,11 +543,10 @@ bool video_memory_pressure() {
     uint64_t usage = 0, budget = 0;
     {
         std::lock_guard<std::timed_mutex> lk(g_guard_mu);
-        if (!g_guard_vma || g_video_heap < 0) return false;
-        VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-        vmaGetHeapBudgets(g_guard_vma, b);
-        usage = b[g_video_heap].usage;
-        budget = b[g_video_heap].budget;
+        if (!g_guard_vma || !g_video_heap_mask) return false;
+        const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+        usage = s.usage;
+        budget = s.budget;
     }
     static const int64_t pct = std::clamp<int64_t>(config_get_int("gfx", "pressure_detail_percent", 90), 1, 100);
     const bool t = budget != 0 && usage * 100 > budget * static_cast<uint64_t>(pct);
@@ -509,10 +569,9 @@ int video_usage_percent() {
     int pct = -1;
     {
         std::lock_guard<std::timed_mutex> lk(g_guard_mu);
-        if (g_guard_vma && g_video_heap >= 0) {
-            VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-            vmaGetHeapBudgets(g_guard_vma, b);
-            if (b[g_video_heap].budget) pct = static_cast<int>(b[g_video_heap].usage * 100 / b[g_video_heap].budget);
+        if (g_guard_vma && g_video_heap_mask) {
+            const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+            if (s.budget) pct = static_cast<int>(s.usage * 100 / s.budget);
         }
     }
     last.store(pct, std::memory_order_relaxed);
@@ -530,13 +589,11 @@ int video_live_percent() {
     int pct = -1;
     {
         std::lock_guard<std::timed_mutex> lk(g_guard_mu);
-        if (g_guard_vma && g_video_heap >= 0) {
-            VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-            vmaGetHeapBudgets(g_guard_vma, b);
-            const VmaBudget& h = b[g_video_heap];
-            const uint64_t free_in_blocks = h.statistics.blockBytes > h.statistics.allocationBytes ? h.statistics.blockBytes - h.statistics.allocationBytes : 0;
-            const uint64_t live = h.usage > free_in_blocks ? h.usage - free_in_blocks : 0;
-            if (h.budget) pct = static_cast<int>(live * 100 / h.budget);
+        if (g_guard_vma && g_video_heap_mask) {
+            const BudgetSum s = sum_video_budget(g_guard_vma, g_video_heap_mask);
+            const uint64_t free_in_blocks = s.block_bytes > s.alloc_bytes ? s.block_bytes - s.alloc_bytes : 0;
+            const uint64_t live = s.usage > free_in_blocks ? s.usage - free_in_blocks : 0;
+            if (s.budget) pct = static_cast<int>(live * 100 / s.budget);
         }
     }
     last.store(pct, std::memory_order_relaxed);
@@ -554,7 +611,7 @@ int video_sysram_usage_percent() {
     bool unified = false;
     {
         std::lock_guard<std::timed_mutex> lk(g_guard_mu);
-        unified = g_guard_vma && g_video_heap >= 0 && g_video_unified;
+        unified = g_guard_vma && g_video_heap_mask && g_video_unified;
     }
     const int pct = unified ? nxrt::memguard_sysram_usage_percent() : -1;
     last.store(pct, std::memory_order_relaxed);
@@ -1177,9 +1234,7 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
         if (q.borderless_only)
             NXLOG_W(kTag, "GPU quirks: windowed mode is replaced by borderless on this GPU: windowed runs lost the device (#81). "
                           "[gfx] borderless_only = 0 allows windowed again");
-        VmaBudget b[VK_MAX_MEMORY_HEAPS] = {};
-        vmaGetHeapBudgets(vma_, b);
-        const double budget_gib = static_cast<double>(b[device_local_heap(vma_)].budget) / (1024.0 * 1024.0 * 1024.0);
+        const double budget_gib = static_cast<double>(video_budget_bytes()) / (1024.0 * 1024.0 * 1024.0);
         if (q.intel || q.budget_detail || q.pressure_detail || q.igpu_compat)
             NXLOG_I(kTag, "GPU quirks: %s%s; video memory budget %.2f GiB; budget_detail %d (texture_detail = auto goes by the budget), "
                           "pressure_detail %d (textures made over 90%% of the budget leave out their largest level), igpu_compat %d ([nvn] lean_draws "
@@ -1214,9 +1269,12 @@ Device::~Device() {
     extras::framegen_shutdown(this);
     extras::ffx_fg_shutdown(*this);
     extras::xess_shutdown();   // the XeSS context holds device memory
-    if (impl_ && vma_)
-        for (auto& [mt, pool] : impl_->small_pools)
-            if (pool) vmaDestroyPool(vma_, pool);
+    if (impl_ && vma_) {
+        for (auto& [mt, pool] : impl_->demotable_active) if (pool) vmaDestroyPool(vma_, pool);
+        for (auto& dp : impl_->demotable_draining) if (dp.pool) vmaDestroyPool(vma_, dp.pool);
+        for (auto& [mt, pool] : impl_->small_pools) if (pool) vmaDestroyPool(vma_, pool);
+        for (auto& [mt, pool] : impl_->demoted_pools) if (pool) vmaDestroyPool(vma_, pool);
+    }
     if (vma_) vmaDestroyAllocator(vma_);
     extras::streamline_shutdown();
     if (device_) vkDestroyDevice(device_, nullptr);
@@ -1246,32 +1304,38 @@ void Device::alloc_stats(VideoAllocStats* out) const {
     if (!vma_) return;
     VmaTotalStatistics t{};
     vmaCalculateStatistics(vma_, &t);
-    const uint32_t video = device_local_heap(vma_);
     const VkPhysicalDeviceMemoryProperties* mp = nullptr;
     vmaGetMemoryProperties(vma_, &mp);
+    const uint32_t video_mask = mp ? vk_video_budget_heap_mask(*mp, props_.deviceType) : (1u << device_local_heap(vma_));
     for (uint32_t h = 0; mp && h < mp->memoryHeapCount; ++h) {
         const VmaDetailedStatistics& d = t.memoryHeap[h];
-        VideoAllocGroup& g = h == video ? out->video : out->other;
+        const bool is_video = (video_mask & (1u << h)) != 0;
+        VideoAllocGroup& g = is_video ? out->video : out->other;
         g.block_bytes += d.statistics.blockBytes;
         g.alloc_bytes += d.statistics.allocationBytes;
         g.blocks += d.statistics.blockCount;
         g.allocs += d.statistics.allocationCount;
-        if (h == video) {
-            out->video_free_ranges = d.unusedRangeCount;
-            out->video_largest_free = d.unusedRangeCount ? d.unusedRangeSizeMax : 0;
+        if (is_video) {
+            out->video_free_ranges += d.unusedRangeCount;
+            if (d.unusedRangeCount && d.unusedRangeSizeMax > out->video_largest_free)
+                out->video_largest_free = d.unusedRangeSizeMax;
         }
     }
     {
-        std::lock_guard<std::mutex> lk(impl_->small_pools_mu);
-        for (const auto& [mt, pool] : impl_->small_pools) {
-            if (!pool) continue;
+        std::lock_guard<std::mutex> lk(impl_->image_pools_mu);
+        auto add_pool = [&](VmaPool pool, VideoAllocGroup& dst) {
+            if (!pool) return;
             VmaStatistics ps{};
             vmaGetPoolStatistics(vma_, pool, &ps);
-            out->small.block_bytes += ps.blockBytes;
-            out->small.alloc_bytes += ps.allocationBytes;
-            out->small.blocks += ps.blockCount;
-            out->small.allocs += ps.allocationCount;
-        }
+            dst.block_bytes += ps.blockBytes;
+            dst.alloc_bytes += ps.allocationBytes;
+            dst.blocks += ps.blockCount;
+            dst.allocs += ps.allocationCount;
+        };
+        for (const auto& [mt, pool] : impl_->demotable_active) add_pool(pool, out->demotable);
+        for (const auto& dp : impl_->demotable_draining) add_pool(dp.pool, out->demotable);
+        for (const auto& [mt, pool] : impl_->small_pools) add_pool(pool, out->small);
+        for (const auto& [mt, pool] : impl_->demoted_pools) add_pool(pool, out->small);
     }
     out->driver_bytes = static_cast<uint64_t>(std::max<int64_t>(0, vk_gauge_memory_bytes().get()));
     out->valid = true;
@@ -1368,34 +1432,70 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     // VK_EXT_memory_priority (used for a dedicated allocation; ignored without the extension): what is rendered to stays in video memory
     // before what is only sampled. Zero, the default, would make every large image the first to go.
     ai.priority = (d.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) ? 1.0f : 0.5f;
-    if (d.small_pool) {
-        uint32_t mt = 0;
-        if (vmaFindMemoryTypeIndexForImageInfo(vma_, &ci, &ai, &mt) == VK_SUCCESS) {
-            std::lock_guard<std::mutex> lk(impl_->small_pools_mu);
-            VmaPool& pool = impl_->small_pools[mt];
-            if (!pool) {
-                VmaPoolCreateInfo pci = {};
-                pci.memoryTypeIndex = mt;
-                pci.blockSize = 16ull << 20;
-                pci.priority = 0.5f;
-                if (vmaCreatePool(vma_, &pci, &pool) != VK_SUCCESS) pool = nullptr;
+    ImagePool used_pool = ImagePool::Default;
+    uint32_t used_gen = 0;
+    bool held_demotable = false;
+    if (d.pool != ImagePool::Default) {
+        const uint64_t pool_block = vma_image_pool_block_size(d.pool, impl_->video_heap_bytes);
+        if (pool_block > 0 && d.approx_bytes > pool_block / 2) {
+            // Too large for this pool's fixed block size: give demotable textures a dedicated allocation so demotion returns 100% to the OS.
+            if (d.pool == ImagePool::Demotable) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        } else if (pool_block > 0) {
+            uint32_t mt = 0;
+            if (vmaFindMemoryTypeIndexForImageInfo(vma_, &ci, &ai, &mt) == VK_SUCCESS) {
+                std::lock_guard<std::mutex> lk(impl_->image_pools_mu);
+                std::map<uint32_t, VmaPool>& map =
+                    d.pool == ImagePool::Demotable ? impl_->demotable_active
+                    : (d.pool == ImagePool::Small ? impl_->small_pools : impl_->demoted_pools);
+                VmaPool& pool = map[mt];
+                if (!pool) {
+                    VmaPoolCreateInfo pci = {};
+                    pci.memoryTypeIndex = mt;
+                    pci.blockSize = pool_block;
+                    pci.priority = ai.priority;
+                    if (vmaCreatePool(vma_, &pci, &pool) != VK_SUCCESS) pool = nullptr;
+                }
+                if (pool) {
+                    ai.pool = pool;
+                    used_pool = d.pool;
+                    if (d.pool == ImagePool::Demotable) {
+                        used_gen = impl_->demotable_gen;
+                        impl_->demotable_creating.fetch_add(1, std::memory_order_acq_rel);
+                        held_demotable = true;
+                    }
+                }
             }
-            ai.pool = pool;
         }
     }
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
     VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    if (held_demotable) impl_->demotable_creating.fetch_sub(1, std::memory_order_release);
+    if (r != VK_SUCCESS && ai.pool != nullptr) {
+        // Explicit-block-size pools forbid driver-required dedicated allocations (VK_ERROR_FEATURE_NOT_PRESENT) and images whose
+        // padded driver size exceeds blockSize: fall back to the default pool once.
+        ai.pool = nullptr;
+        used_pool = ImagePool::Default;
+        used_gen = 0;
+        if (d.pool == ImagePool::Demotable && r == VK_ERROR_FEATURE_NOT_PRESENT) ai.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+        r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    }
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
         return r;
     }
     vk_gauge_images().add(1);
+    VkDeviceMemory block_mem = VK_NULL_HANDLE;
     {   // very large images are worth a line: they decide the process' memory footprint
         VmaAllocationInfo inf{};
         vmaGetAllocationInfo(vma_, alloc, &inf);
+        block_mem = inf.deviceMemory;
         vk_gauge_image_bytes().add(static_cast<int64_t>(inf.size));
+        if (block_mem != VK_NULL_HANDLE) {
+            std::lock_guard<std::mutex> lk(impl_->block_counts_mu);
+            impl_->block_image_counts[block_mem]++;
+        }
         if (inf.size >= (256ull << 20))
             NXLOG_I(kTag, "large image '%s': %ux%ux%u, %u levels, %u layers, format %d, %llu MB", d.name ? d.name : "?", d.width, d.height, d.depth,
                     d.mip_levels, d.array_layers, static_cast<int>(d.format), static_cast<unsigned long long>(inf.size >> 20));
@@ -1406,6 +1506,8 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     img.extent = ci.extent;
     img.mip_levels = d.mip_levels;
     img.array_layers = d.array_layers;
+    img.pool = used_pool;
+    img.pool_gen = used_gen;
     if (d.create_view) {
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = handle;
@@ -1420,6 +1522,11 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
             VmaAllocationInfo inf{};
             vmaGetAllocationInfo(vma_, alloc, &inf);
             vk_gauge_image_bytes().sub(static_cast<int64_t>(inf.size));
+            if (block_mem != VK_NULL_HANDLE) {
+                std::lock_guard<std::mutex> lk(impl_->block_counts_mu);
+                auto it = impl_->block_image_counts.find(block_mem);
+                if (it != impl_->block_image_counts.end() && --it->second == 0) impl_->block_image_counts.erase(it);
+            }
             vmaDestroyImage(vma_, handle, alloc);
             vk_gauge_images().sub(1);
             if (why) *why = "vkCreateImageView failed (" + std::to_string(r) + ")";
@@ -1439,11 +1546,108 @@ void Device::destroy_image(Image& img) {
             VmaAllocationInfo inf{};
             vmaGetAllocationInfo(vma_, img.allocation, &inf);
             vk_gauge_image_bytes().sub(static_cast<int64_t>(inf.size));
+            if (inf.deviceMemory != VK_NULL_HANDLE) {
+                std::lock_guard<std::mutex> lk(impl_->block_counts_mu);
+                auto it = impl_->block_image_counts.find(inf.deviceMemory);
+                if (it != impl_->block_image_counts.end() && --it->second == 0) impl_->block_image_counts.erase(it);
+            }
         }
         vmaDestroyImage(vma_, img.image, img.allocation);
         vk_gauge_images().sub(1);
     }
     img = Image{};
+}
+
+ImageBlockInfo Device::image_block_info(const Image& img) const {
+    ImageBlockInfo out;
+    if (!vma_ || !img.allocation) return out;
+    VmaAllocationInfo2 inf2{};
+    vmaGetAllocationInfo2(vma_, img.allocation, &inf2);
+    out.block_id = reinterpret_cast<uint64_t>(inf2.allocationInfo.deviceMemory);
+    out.alloc_bytes = inf2.allocationInfo.size;
+    out.block_bytes = inf2.blockSize;
+    out.pool_gen = img.pool_gen;
+    out.dedicated = inf2.dedicatedMemory != 0;
+    out.isolated = out.dedicated || img.pool == ImagePool::Demotable;
+    if (out.dedicated) {
+        out.block_allocs = 1;
+    } else if (inf2.allocationInfo.deviceMemory != VK_NULL_HANDLE) {
+        std::lock_guard<std::mutex> lk(impl_->block_counts_mu);
+        auto it = impl_->block_image_counts.find(inf2.allocationInfo.deviceMemory);
+        if (it != impl_->block_image_counts.end()) out.block_allocs = it->second;
+    }
+    return out;
+}
+
+DemotablePoolStats Device::demotable_pool_stats() const {
+    DemotablePoolStats s;
+    if (!vma_ || !impl_) return s;
+    std::lock_guard<std::mutex> lk(impl_->image_pools_mu);
+    s.current_gen = impl_->demotable_gen;
+    s.draining_pools = static_cast<uint32_t>(impl_->demotable_draining.size());
+    for (const auto& [mt, pool] : impl_->demotable_active) {
+        if (!pool) continue;
+        VmaStatistics ps{};
+        vmaGetPoolStatistics(vma_, pool, &ps);
+        s.active_blocks += ps.blockCount;
+        s.active_block_bytes += ps.blockBytes;
+        s.active_alloc_bytes += ps.allocationBytes;
+        s.total_blocks += ps.blockCount;
+        s.total_block_bytes += ps.blockBytes;
+        s.total_alloc_bytes += ps.allocationBytes;
+    }
+    for (const auto& dp : impl_->demotable_draining) {
+        if (!dp.pool) continue;
+        VmaStatistics ps{};
+        vmaGetPoolStatistics(vma_, dp.pool, &ps);
+        s.total_blocks += ps.blockCount;
+        s.total_block_bytes += ps.blockBytes;
+        s.total_alloc_bytes += ps.allocationBytes;
+    }
+    return s;
+}
+
+uint32_t Device::reap_demotable_pools() {
+    if (!vma_ || !impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->image_pools_mu);
+    if (impl_->demotable_creating.load(std::memory_order_acquire) != 0) return 0;
+    uint32_t reaped = 0;
+    for (size_t i = 0; i < impl_->demotable_draining.size();) {
+        VmaPool p = impl_->demotable_draining[i].pool;
+        VmaStatistics ps{};
+        if (p) vmaGetPoolStatistics(vma_, p, &ps);
+        if (!p || ps.allocationCount == 0) {
+            if (p) vmaDestroyPool(vma_, p);
+            impl_->demotable_draining[i] = impl_->demotable_draining.back();
+            impl_->demotable_draining.pop_back();
+            ++reaped;
+            continue;
+        }
+        ++i;
+    }
+    return reaped;
+}
+
+uint32_t Device::advance_demotable_pool_gen() {
+    if (!vma_ || !impl_) return 1;
+    reap_demotable_pools();
+    std::lock_guard<std::mutex> lk(impl_->image_pools_mu);
+    if (impl_->demotable_active.empty()) return impl_->demotable_gen;
+    const uint32_t old_gen = impl_->demotable_gen;
+    const bool can_destroy_empty = impl_->demotable_creating.load(std::memory_order_acquire) == 0;
+    for (auto& [mt, pool] : impl_->demotable_active) {
+        if (!pool) continue;
+        VmaStatistics ps{};
+        vmaGetPoolStatistics(vma_, pool, &ps);
+        if (can_destroy_empty && ps.allocationCount == 0) {
+            vmaDestroyPool(vma_, pool);
+        } else {
+            impl_->demotable_draining.push_back({old_gen, pool});
+        }
+    }
+    impl_->demotable_active.clear();
+    impl_->demotable_gen = old_gen + 1 == 0 ? 1 : old_gen + 1;
+    return impl_->demotable_gen;
 }
 
 // ---- buffers ----------------------------------------------------------------------------------------------------------

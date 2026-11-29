@@ -23,11 +23,13 @@ NXTEST(large_card_caps_at_2048_mib) {
 
 NXTEST(mid_card_gets_a_quarter) {
     CHECK_EQ(mirror_cap(6 * GiB, -1).bytes, 1536 * MiB);
-    CHECK_EQ(mirror_cap(4 * GiB, -1).bytes, 1024 * MiB);      // 4 GiB is enough
+    CHECK_EQ(mirror_cap(4608 * MiB + 1, -1).bytes, (4608 * MiB + 1) / 4);
 }
 
 NXTEST(small_or_unknown_card_gets_no_copies) {
-    CHECK_EQ(mirror_cap(4 * GiB - 1, -1).bytes, 0ull);
+    CHECK_EQ(mirror_cap(4608 * MiB, -1).bytes, 0ull);         // <= 4.5 GiB (4 GB cards): no copies by default
+    CHECK_EQ(mirror_cap(4 * GiB, -1).bytes, 0ull);            // 4 GiB card reporting exact 4096 MiB
+    CHECK_EQ(mirror_cap(3962 * MiB, -1).bytes, 0ull);         // 4 GiB card reporting 3.87 GiB
     CHECK_EQ(mirror_cap(2 * GiB, -1).bytes, 0ull);
     CHECK_EQ(mirror_cap(0, -1).bytes, 0ull);
 }

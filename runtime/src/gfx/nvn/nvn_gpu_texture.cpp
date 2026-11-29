@@ -37,11 +37,13 @@
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
+#include "video_alloc_stats.h"
 #include "vk_gauges.h"
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_resid_pressure.h"
+#include "nvn_resid_select.h"
 #include "nvn_residency.h"
 #include "extras/hdr_nvn.h"
 #include "nvn_astc_gpu.h"
@@ -683,6 +685,11 @@ bool astc_bc1_active_impl() {
     return on;
 }
 
+uint32_t resid_dim_cfg() {
+    static const uint32_t d = static_cast<uint32_t>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_dim", 256), 4, 16384));
+    return d;
+}
+
 // ---- creation -------------------------------------------------------------------------------------------------------------
 // Makes the image of t (or the failed marker when no format works). Stores the result in t->gpu, which is never null afterwards.
 // ---- the texture census (gauges nvn.tex.*, read by the soak sampler) ---------------------------------------------------------------
@@ -980,8 +987,43 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         g->base = is.base;
         g->levels = is.levels;
     }
+    {   // the census & pool choice: the image's size in its format, and for an ASTC stand-in the size of the ASTC it replaces
+        const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
+        const bool bc4 = chosen == VK_FORMAT_BC4_UNORM_BLOCK || chosen == VK_FORMAT_BC4_SNORM_BLOCK;
+        if (is_block_format(chosen) && (g->transcoded || !g->fmt->compressed))
+            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 4, 4, bc8 || bc4 ? 8 : 16);
+        else if (g->transcoded || g->promoted)   // RGBA8 for an ASTC texture BC7 cannot reproduce; RGBA16F for a promoted target
+            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 1, 1, g->promoted ? 8 : 4);
+        else
+            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
+        if (g->transcoded) g->est_native_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
+    }
+    gfx::ImageDesc nd = make_desc(is, chosen, usage, flags);
+    {
+        TexturePoolInput pi;
+        pi.block_format = is_block_format(chosen);
+        pi.transcoded = g->transcoded;
+        pi.sparse = g->sparse;
+        pi.depth = g->depth;
+        pi.promoted = g->promoted;
+        pi.is_display = t->is_display;
+        pi.vpool = static_cast<bool>(t->vpool);
+        pi.has_mem = t->mem != nullptr;
+        pi.overflow = t->overflow;
+        pi.scaled = g->scale != 1.0f;
+        pi.is_2d = is.type == VK_IMAGE_TYPE_2D;
+        pi.multisample = is.samples > 1 || t->b.samples > 1;
+        pi.compressible_or_display_flag = (t->b.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY)) != 0;
+        pi.transfer_rw = (usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 && (usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
+        pi.levels = is.levels;
+        pi.max_dim = std::max(is.base.width, is.base.height);
+        pi.residency_dim = resid_dim_cfg();
+        pi.est_bytes = g->est_bytes;
+        nd.pool = choose_texture_pool(pi);
+        nd.approx_bytes = g->est_bytes;
+    }
     std::string why2;
-    const VkResult cr = device().create_image(make_desc(is, chosen, usage, flags), &g->img, &why2);
+    const VkResult cr = device().create_image(nd, &g->img, &why2);
     if (cr == VK_ERROR_OUT_OF_DEVICE_MEMORY || cr == VK_ERROR_OUT_OF_HOST_MEMORY) {
         // Out of memory is not the texture's fault: tex_or_null makes it again later (kTexRetryPresents). Under pressure thousands of
         // textures can fail in a row: the first few are logged, then one in 256.
@@ -996,17 +1038,6 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         return g;
     }
     if (cr != VK_SUCCESS) return fail("create_image: " + why2);
-    {   // the census: the image's size in its format, and for an ASTC stand-in the size of the ASTC it replaces
-        const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
-        const bool bc4 = chosen == VK_FORMAT_BC4_UNORM_BLOCK || chosen == VK_FORMAT_BC4_SNORM_BLOCK;
-        if (is_block_format(chosen) && (g->transcoded || !g->fmt->compressed))
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 4, 4, bc8 || bc4 ? 8 : 16);
-        else if (g->transcoded || g->promoted)   // RGBA8 for an ASTC texture BC7 cannot reproduce; RGBA16F for a promoted target
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 1, 1, g->promoted ? 8 : 4);
-        else
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
-        if (g->transcoded) g->est_native_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
-    }
     g_live_images.fetch_add(1);
     counters().textures_created.fetch_add(1);
     return made();
@@ -2109,6 +2140,50 @@ struct Demoted {
 };
 std::vector<Demoted> g_demoted;
 
+struct CompactItem {
+    Ref<Texture> t;
+    const TexGpu* g = nullptr;
+    uint64_t block_id = 0;
+    uint64_t block_bytes = 0;
+    uint32_t block_allocs = 0;
+    uint64_t alloc_bytes = 0;
+};
+std::vector<CompactItem> g_compact_queue;
+size_t g_compact_pos = 0;
+uint32_t g_compact_target_gen = 0;
+uint32_t g_compact_blocks_planned = 0;
+uint64_t g_compact_start_active_bytes = 0;
+uint32_t g_compact_item_fails = 0;
+uint32_t g_compact_wave_fails = 0;
+uint64_t g_compact_wave_n = 0;
+uint64_t g_compact_wave_bytes = 0;
+uint64_t g_compact_wave_us = 0;
+uint32_t g_compact_wave_frames = 0;
+uint32_t g_compact_wave_worst_us = 0;
+std::unordered_set<uint64_t> g_compact_touched_blocks;
+std::unordered_set<uint64_t> g_compact_blocked;
+
+void reset_compact_wave() {
+    g_compact_queue.clear();
+    g_compact_pos = 0;
+    g_compact_blocks_planned = 0;
+    g_compact_start_active_bytes = 0;
+    g_compact_item_fails = 0;
+    g_compact_wave_fails = 0;
+    g_compact_wave_n = 0;
+    g_compact_wave_bytes = 0;
+    g_compact_wave_us = 0;
+    g_compact_wave_frames = 0;
+    g_compact_wave_worst_us = 0;
+    g_compact_touched_blocks.clear();
+    g_compact_blocked.clear();
+}
+
+bool residency_compact_on() {
+    static const bool on = nxrt::config_get_bool("gfx", "residency_compact", true);
+    return on;
+}
+
 struct ResidCfg {
     int percent, idle_s, dim, urgent_percent, urgent_idle_s;
     int restore_max, restore_mb, catchup_ms;   // tex_residency_restore's budget per present, and when a backlog gets 4x it
@@ -2118,7 +2193,7 @@ const ResidCfg& resid_cfg() {
         ResidCfg r;
         r.percent = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_percent", 80), 10, 100));
         r.idle_s = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_idle_s", 60), 1, 86400));
-        r.dim = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_dim", 256), 4, 16384));
+        r.dim = static_cast<int>(resid_dim_cfg());
         r.urgent_percent = std::max(r.percent, 92);
         r.urgent_idle_s = std::min(r.idle_s, 10);
         r.restore_max = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("gfx", "residency_restore_max", 8), 1, 1024));
@@ -2158,7 +2233,7 @@ uint64_t tex_demote(Texture* t, TexGpu* g, Frame& f) {
     gfx::Image ni;
     std::string err;
     gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, remake_flags(*g, s));
-    nd.small_pool = true;   // not in the room the whole images leave: their blocks can empty and go back to the OS
+    nd.pool = gfx::ImagePool::Demoted;   // 4 MiB blocks of their own so demoted stand-ins never pin large texture blocks
     if (device().create_image(nd, &ni, &err) != VK_SUCCESS) return 0;
     move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     image_barrier(f.cb, ni.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, ns.levels, 0, ns.layers);
@@ -2218,6 +2293,133 @@ bool tex_promote(Texture* t, Frame& f) {
     destroy_texture_gpu(old);
     return true;
 }
+
+bool relocatable(const Texture* t, const TexGpu* g) {
+    if (!g || g->failed || g->sparse || g->refs != 1 || g->depth || g->gpu_written || !g->uploaded || g->streamed ||
+        g->promoted || g->presented || g->scale != 1.0f || g->demoted_ms || g->type != VK_IMAGE_TYPE_2D)
+        return false;
+    if (g->img.pool != gfx::ImagePool::Demotable || g->img.pool_gen == 0) return false;
+    if (g->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+        !(g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return false;
+    if (!t->mem || t->overflow || t->is_display || t->vpool || t->b.samples > 1 ||
+        t->destroyed.load(std::memory_order_relaxed) || t->cpu_dirty.load())
+        return false;
+    const uint32_t gen = t->prep_gen.load(std::memory_order_relaxed);
+    if (t->prep_prov.load(std::memory_order_relaxed) == (0x80000000u | gen)) return false;   // quick stand-in waiting for final texels
+    if (astc_gpu_pending(t)) return false;   // deferred GPU ASTC transcode queued for this image_id
+    return true;
+}
+
+// Copies all mip levels of an active Demotable texture into the active pool generation via GPU-side vkCmdCopyImage,
+// allowing the old sparse VMA block to empty and return to the OS with zero quality loss and no CPU re-transcode.
+bool tex_relocate(Texture* t, TexGpu* g, uint32_t want_gen, Frame& f) {
+    Shape s = shape_of(*t);
+    Shape ns = s;
+    ns.base = g->base;
+    ns.levels = g->levels;
+    ns.layers = g->layers;
+    gfx::ImageDesc nd = make_desc(ns, g->format, g->usage, remake_flags(*g, s));
+    nd.pool = gfx::ImagePool::Demotable;
+    nd.approx_bytes = g->est_bytes;
+    gfx::Image ni;
+    std::string err;
+    if (device().create_image(nd, &ni, &err) != VK_SUCCESS) return false;
+    if (ni.pool != gfx::ImagePool::Demotable || ni.pool_gen != want_gen) {
+        device().destroy_image(ni);
+        return false;
+    }
+    move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    image_barrier(f.cb, ni.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, g->aspect, 0, ns.levels, 0, ns.layers);
+    std::vector<VkImageCopy> regions;
+    regions.reserve(ns.levels);
+    for (uint32_t j = 0; j < ns.levels; ++j) {
+        VkImageCopy r = {};
+        r.srcSubresource = {g->aspect, j, 0, ns.layers};
+        r.dstSubresource = {g->aspect, j, 0, ns.layers};
+        r.extent = level_extent(g->base, j);
+        r.extent.depth = 1;
+        regions.push_back(r);
+    }
+    vkCmdCopyImage(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ni.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                   static_cast<uint32_t>(regions.size()), regions.data());
+    gfx::Image old = g->img;
+    std::vector<VkImageView> views;
+    views.reserve(g->views.size());
+    for (auto& kv : g->views) views.push_back(kv.second);
+    g->views.clear();
+    g->last_view = VK_NULL_HANDLE;
+    g->last_key = {};
+    g->last_req_view = VK_NULL_HANDLE;
+    defer_destroy([old, views]() mutable {
+        for (VkImageView v : views) { vkDestroyImageView(vkdev(), v, nullptr); vk_gauge_image_views().sub(1); }
+        device().destroy_image(old);
+    });
+    g->img = ni;
+    g->image_id = next_image_id();
+    g->layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    move_layout(f, *g, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    pool_texture_remade(t);
+    return true;
+}
+
+void schedule_residency_compact(int os_pct, int residency_percent, bool pressure_active, const std::unordered_set<const Texture*>* existing_reg) {
+    device().reap_demotable_pools();
+    if (!residency_compact_on()) return;
+    if (g_compact_pos < g_compact_queue.size()) return;   // finish the wave already queued before scanning again
+    reset_compact_wave();
+    const int compact_os_trigger = std::max(residency_percent - 10, 70);
+    if (!pressure_active && os_pct < compact_os_trigger) return;
+
+    gfx::DemotablePoolStats ds = device().demotable_pool_stats();
+    if (should_advance_demotable_gen(ds.active_blocks, ds.active_block_bytes, ds.active_alloc_bytes)) {
+        device().advance_demotable_pool_gen();
+        ds = device().demotable_pool_stats();
+    }
+    if (ds.draining_pools == 0) return;
+
+    std::unordered_set<const Texture*> local_reg;
+    const std::unordered_set<const Texture*>* reg = existing_reg;
+    if (!reg) {
+        pool_registered_textures(local_reg);
+        reg = &local_reg;
+    }
+    std::vector<Texture*> texs;
+    std::vector<CompactCandidate> cands;
+    for (const Texture* ct : *reg) {
+        Texture* t = const_cast<Texture*>(ct);
+        const TexGpu* g = t->gpu;
+        if (!relocatable(t, g) || g->img.pool_gen == ds.current_gen) continue;
+        const gfx::ImageBlockInfo bi = device().image_block_info(g->img);
+        if (bi.dedicated || !bi.block_id || !bi.block_allocs || bi.pool_gen == 0 || bi.pool_gen == ds.current_gen) continue;
+        CompactCandidate cc;
+        cc.tag = texs.size();
+        cc.block_id = bi.block_id;
+        cc.alloc_bytes = bi.alloc_bytes;
+        cc.block_bytes = bi.block_bytes;
+        cc.block_allocs = bi.block_allocs;
+        cc.pool_gen = bi.pool_gen;
+        cc.dedicated = bi.dedicated;
+        texs.push_back(t);
+        cands.push_back(cc);
+    }
+    if (cands.empty()) return;
+    const uint64_t active_free = ds.active_block_bytes > ds.active_alloc_bytes ? ds.active_block_bytes - ds.active_alloc_bytes : 0;
+    const uint64_t dest_block = ds.active_blocks ? ds.active_block_bytes / ds.active_blocks
+                                                 : gfx::vma_image_pool_block_size(gfx::ImagePool::Demotable, device().gpu().vram_bytes);
+    const CompactPlan plan = select_residency_compactions(cands, ds.current_gen, active_free, dest_block, 60, ds.draining_pools >= 8);
+    if (plan.tags.empty()) return;
+    g_compact_queue.reserve(plan.tags.size());
+    for (size_t tag : plan.tags) {
+        Texture* t = texs[tag];
+        const CompactCandidate& cc = cands[tag];
+        g_compact_queue.push_back({Ref<Texture>::share(t), t->gpu, cc.block_id, cc.block_bytes, cc.block_allocs, cc.alloc_bytes});
+    }
+    g_compact_pos = 0;
+    g_compact_target_gen = ds.current_gen;
+    g_compact_blocks_planned = plan.blocks_planned;
+    g_compact_start_active_bytes = ds.active_block_bytes;
+}
 }  // namespace
 
 bool tex_promote_for_test(Texture* t, Frame& f) { return tex_promote(t, f); }
@@ -2266,14 +2468,24 @@ void tex_residency_tick(Frame& f) {
         budget = test_mb << 20;
     }
     const ResidPressure pressure = resid_pressure(live_pct, os_pct, sys_pct, cfg.percent);
-    if (!pressure.demote) return;
+    if (!pressure.demote) {
+        schedule_residency_compact(os_pct, cfg.percent, false, nullptr);
+        return;
+    }
     const int pct = pressure.pct;
     const bool urgent = pct >= cfg.urgent_percent;
     const uint32_t idle_ms = static_cast<uint32_t>(urgent ? cfg.urgent_idle_s : cfg.idle_s) * 1000u;
-    const uint64_t want = std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(pct - cfg.percent + 5), 512ull << 20);
+    const int os_trigger = std::min(100, std::max(cfg.percent + 5, 85));
+    const uint64_t want = std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(std::max(1, pct - cfg.percent + 5)), 512ull << 20);
+    const uint64_t want_live =
+        pressure.sysram_only ? want
+        : (live_pct >= cfg.percent ? std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(live_pct - cfg.percent + 5), 512ull << 20) : 0);
+    const uint64_t want_os =
+        os_pct >= os_trigger ? std::min<uint64_t>(budget / 100 * static_cast<uint64_t>(os_pct - cfg.percent + 5), 512ull << 20) : 0;
     std::unordered_set<const Texture*> reg;
     pool_registered_textures(reg);
-    std::vector<std::pair<uint32_t, Texture*>> cand;
+    std::vector<Texture*> cand_tex;
+    std::vector<ResidCandidate> cand;
     for (const Texture* ct : reg) {
         Texture* t = const_cast<Texture*>(ct);
         const TexGpu* g = t->gpu;
@@ -2286,13 +2498,32 @@ void tex_residency_tick(Frame& f) {
         }
         const uint32_t age = now - g->seen_ms.load(std::memory_order_relaxed);
         if (age < idle_ms || age > 0x80000000u) continue;
-        cand.emplace_back(age, t);
+        uint32_t k = 0;
+        while (k + 1 < g->levels && std::max(level_extent(g->base, k).width, level_extent(g->base, k).height) > static_cast<uint32_t>(cfg.dim)) ++k;
+        const uint64_t kept = k > 0 ? std::max<uint64_t>(g->est_bytes >> (2 * k), 1) : g->est_bytes;
+        const uint64_t est_save = g->est_bytes > kept ? g->est_bytes - kept : 0;
+        const gfx::ImageBlockInfo bi = device().image_block_info(g->img);
+        ResidCandidate rc;
+        rc.tag = cand_tex.size();
+        rc.age_ms = age;
+        rc.est_save_bytes = est_save;
+        rc.block_id = bi.block_id;
+        rc.alloc_bytes = bi.alloc_bytes;
+        rc.block_bytes = bi.block_bytes;
+        rc.block_allocs = bi.block_allocs;
+        rc.isolated = bi.isolated;
+        cand_tex.push_back(t);
+        cand.push_back(rc);
     }
-    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    uint64_t freed = 0;
+    const ResidSelectPlan plan = select_residency_demotions(cand, want_live, want_os, want, 400);
+    struct BlockTrack { uint32_t target = 0, done = 0; uint64_t bytes = 0; };
+    std::unordered_map<uint64_t, BlockTrack> btrack;
+    uint64_t freed = 0, emptied_os_bytes = 0;
+    uint32_t emptied_blocks = 0;
     int n = 0;
-    for (auto& [age, t] : cand) {
-        if (freed >= want || n >= 400) break;
+    for (size_t tag : plan.tags) {
+        Texture* t = cand_tex[tag];
+        const ResidCandidate& rc = cand[tag];
         const uint64_t saved = tex_demote(t, t->gpu, f);
         if (!saved) continue;
         freed += saved;
@@ -2301,7 +2532,17 @@ void tex_residency_tick(Frame& f) {
         g_gauge_demoted.add(1);
         g_gauge_demoted_mb.add(static_cast<int64_t>(saved >> 20));
         g_gauge_demotions.add(1);
+        if (rc.isolated && rc.block_id != 0 && rc.block_allocs > 0) {
+            BlockTrack& bt = btrack[rc.block_id];
+            bt.target = rc.block_allocs;
+            bt.bytes = rc.block_bytes;
+            if (++bt.done == bt.target) {
+                ++emptied_blocks;
+                emptied_os_bytes += bt.bytes;
+            }
+        }
     }
+    schedule_residency_compact(os_pct, cfg.percent, true, &reg);
     // one line a round (a look that demoted something) for the first 40, then every 50th: the totals count the rounds not logged too
     static uint64_t rounds = 0, total_n = 0, total_bytes = 0;
     if (!n) return;
@@ -2316,8 +2557,11 @@ void tex_residency_tick(Frame& f) {
         std::snprintf(use, sizeof use, "system RAM at %d%% (video memory at %d%% of the %.2f GiB budget)", sys_pct, std::max(live_pct, os_pct), budget_gib);
     else
         std::snprintf(use, sizeof use, "video memory at %d%% of the %.2f GiB budget", pct, budget_gib);
-    NXLOG_I(kTag, "residency: %s: %d of %zu candidates unused for %u s and more demoted (%.0f MB given back)%s; round %llu, %llu demotions (%.0f MB) so far, "
-                  "%zu textures demoted now%s", use, n, cand.size(), idle_ms / 1000, static_cast<double>(freed) / kMiB, urgent ? " [urgent]" : "",
+    char blk[96] = "";
+    if (emptied_blocks > 0)
+        std::snprintf(blk, sizeof blk, ", %u blocks emptied (%.0f MB to OS)", emptied_blocks, static_cast<double>(emptied_os_bytes) / kMiB);
+    NXLOG_I(kTag, "residency: %s: %d of %zu candidates unused for %u s and more demoted (%.0f MB given back%s)%s; round %llu, %llu demotions (%.0f MB) so far, "
+                  "%zu textures demoted now%s", use, n, cand.size(), idle_ms / 1000, static_cast<double>(freed) / kMiB, blk, urgent ? " [urgent]" : "",
             static_cast<unsigned long long>(rounds), static_cast<unsigned long long>(total_n), static_cast<double>(total_bytes) / kMiB, g_demoted.size(),
             rounds == 40 ? "; from here on only every 50th round is logged" : "");
 }
@@ -2423,6 +2667,108 @@ void tex_residency_restore(Frame& f) {
         st_n = st_bytes = st_us = st_wait_ms = 0;
         st_worst_us = st_worst_wait = st_frames = st_catchup = 0;
         st_last = now;
+    }
+}
+
+void tex_residency_compact(Frame& f) {
+    if (g_compact_pos >= g_compact_queue.size()) {
+        if (!g_compact_queue.empty()) reset_compact_wave();
+        return;
+    }
+    const uint32_t now = resid_ms();
+    static uint32_t hold_until = 0;
+    if (static_cast<int32_t>(now - hold_until) < 0) return;
+
+    constexpr int kMaxPerPresent = 12;
+    constexpr uint64_t kMaxBytesPerPresent = 16ull << 20;
+    constexpr uint32_t kMaxItemFails = 2;   // retry once after backoff, then skip the block so one failure cannot stall compaction
+
+    auto skip_block = [](uint64_t block_id) {
+        g_compact_blocked.insert(block_id);
+        while (g_compact_pos < g_compact_queue.size() && g_compact_queue[g_compact_pos].block_id == block_id) ++g_compact_pos;
+        g_compact_item_fails = 0;
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    int done = 0;
+    uint64_t bytes = 0;
+    while (g_compact_pos < g_compact_queue.size()) {
+        CompactItem& item = g_compact_queue[g_compact_pos];
+        Texture* t = item.t.get();
+        TexGpu* g = t ? t->gpu : nullptr;
+        if (!g || g != item.g || g->img.pool_gen >= g_compact_target_gen) {
+            // Destroyed, demoted, or already relocated out of the draining block: does not pin item.block_id.
+            ++g_compact_pos;
+            g_compact_item_fails = 0;
+            continue;
+        }
+        if (!relocatable(t, g)) {
+            // Still alive in this draining block (e.g. cpu_dirty or pending GPU ASTC transcode): block cannot empty this wave.
+            if (g->img.image && device().image_block_info(g->img).block_id == item.block_id) {
+                skip_block(item.block_id);
+            } else {
+                ++g_compact_pos;
+                g_compact_item_fails = 0;
+            }
+            continue;
+        }
+        if (done > 0 && (done >= kMaxPerPresent || bytes + item.alloc_bytes > kMaxBytesPerPresent)) break;
+        if (!tex_relocate(t, g, g_compact_target_gen, f)) {
+            ++g_compact_item_fails;
+            ++g_compact_wave_fails;
+            hold_until = now + 1000;
+            if (g_compact_item_fails >= kMaxItemFails) skip_block(item.block_id);
+            break;
+        }
+        ++done;
+        bytes += item.alloc_bytes;
+        g_compact_touched_blocks.insert(item.block_id);
+        g_compact_item_fails = 0;
+        ++g_compact_pos;
+    }
+    if (done > 0) {
+        const uint32_t us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        g_compact_wave_n += static_cast<uint64_t>(done);
+        g_compact_wave_bytes += bytes;
+        g_compact_wave_us += us;
+        g_compact_wave_worst_us = std::max(g_compact_wave_worst_us, us);
+        ++g_compact_wave_frames;
+    }
+    if (g_compact_pos >= g_compact_queue.size()) {
+        if (g_compact_wave_n > 0) {
+            uint32_t blocks_evacuated = 0;
+            uint64_t evacuated_bytes = 0;
+            std::unordered_set<uint64_t> seen_blocks;
+            for (const CompactItem& it : g_compact_queue) {
+                if (!seen_blocks.insert(it.block_id).second) continue;
+                if (g_compact_touched_blocks.count(it.block_id) && !g_compact_blocked.count(it.block_id)) {
+                    ++blocks_evacuated;
+                    evacuated_bytes += it.block_bytes;
+                }
+            }
+            const gfx::DemotablePoolStats ds_end = device().demotable_pool_stats();
+            const uint64_t active_added =
+                ds_end.active_block_bytes > g_compact_start_active_bytes ? ds_end.active_block_bytes - g_compact_start_active_bytes : 0;
+            constexpr double kMiB = 1024.0 * 1024.0;
+            if (g_compact_blocked.empty() && g_compact_wave_fails == 0) {
+                NXLOG_I(kTag,
+                        "residency: compacted %llu textures (%.0f MB copied; %u of %u planned sparse blocks evacuated, %.0f MB vacated, %.0f MB added to active pool) in %u presents, %.2f ms/present avg, worst %.1f ms",
+                        static_cast<unsigned long long>(g_compact_wave_n), static_cast<double>(g_compact_wave_bytes) / kMiB,
+                        blocks_evacuated, g_compact_blocks_planned, static_cast<double>(evacuated_bytes) / kMiB,
+                        static_cast<double>(active_added) / kMiB, g_compact_wave_frames,
+                        static_cast<double>(g_compact_wave_us) / 1000.0 / static_cast<double>(std::max(1u, g_compact_wave_frames)),
+                        g_compact_wave_worst_us / 1000.0);
+            } else {
+                NXLOG_I(kTag,
+                        "residency: compacted %llu textures (%.0f MB copied; %u of %u planned sparse blocks evacuated, %.0f MB vacated, %.0f MB added to active pool, %zu blocks skipped, %u alloc failures) in %u presents, %.2f ms/present avg, worst %.1f ms",
+                        static_cast<unsigned long long>(g_compact_wave_n), static_cast<double>(g_compact_wave_bytes) / kMiB,
+                        blocks_evacuated, g_compact_blocks_planned, static_cast<double>(evacuated_bytes) / kMiB,
+                        static_cast<double>(active_added) / kMiB, g_compact_blocked.size(), g_compact_wave_fails, g_compact_wave_frames,
+                        static_cast<double>(g_compact_wave_us) / 1000.0 / static_cast<double>(std::max(1u, g_compact_wave_frames)),
+                        g_compact_wave_worst_us / 1000.0);
+            }
+        }
+        reset_compact_wave();
     }
 }
 
@@ -2665,7 +3011,12 @@ bool tex_remake_from_bc5(Texture* t, TexGpu* g) {
         }
     }
     gfx::ImageDesc nd = make_desc(is, chosen, usage, flags);
-    if (g->demoted_ms) nd.small_pool = true;
+    if (g->demoted_ms) {
+        nd.pool = gfx::ImagePool::Demoted;
+    } else if (g->img.pool != gfx::ImagePool::Default) {
+        nd.pool = g->img.pool;
+        nd.approx_bytes = g->est_bytes;
+    }
     gfx::Image ni;
     std::string err;
     if (device().create_image(nd, &ni, &err) != VK_SUCCESS) {
@@ -3636,6 +3987,8 @@ TexStats tex_stats() {
 // Frees every cached object this module made (samplers, dummy views and images). Render thread, device idle, no texture alive:
 // called by the tests before shutdown_for_test (the back end's teardown does not call it yet).
 void tex_shutdown() {
+    reset_compact_wave();
+    g_compact_target_gen = 0;
     texup::shutdown();                // the cache upgrade threads stop (their work is dropped, never half written)
     texprep::release_staging();       // upload buffers of finished background results belong to the device that is going away
     astc_gpu_shutdown();              // [gfx] astc_gpu: its pipelines, scratch buffer and queued textures

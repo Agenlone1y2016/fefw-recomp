@@ -278,6 +278,8 @@ enum class AstcGpu { Done, Deferred, Failed };
 AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer& staged);
 // Render thread: something for astc_gpu_pump to do (queued textures, or a scratch buffer to release); one atomic load.
 bool astc_gpu_work();
+// Render thread: true while t has a deferred GPU ASTC transcode waiting in the queue (so compaction leaves its image_id untouched).
+bool astc_gpu_pending(const Texture* t);
 // Render thread, no pass open: once per present, records queued transcodes within the budget.
 void astc_gpu_pump(Frame& f);
 void astc_gpu_shutdown();          // device idle: frees the pipelines and buffers; astc_gpu_start builds them again

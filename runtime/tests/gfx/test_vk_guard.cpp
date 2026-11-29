@@ -129,3 +129,52 @@ NXTEST(ffx_memory_filter_hides_protected_and_uncached_types) {
     CHECK_EQ(fp.bad_mask, 0u);
     CHECK_EQ(nxrt::extras::ffx_filter_memory_type_bits(0x3u, fp), 0x3u);
 }
+
+NXTEST(video_budget_heap_mask_combines_tiny_uma_carveout_on_igpu) {
+    constexpr VkDeviceSize kMiB = 1ull << 20;
+    // Discrete GPU (8 GB VRAM + 16 GB RAM + 256 MiB BAR): only the 8 GB VRAM heap.
+    {
+        VkPhysicalDeviceMemoryProperties mp{};
+        heap(mp, 0, 16 * kGiB, false);
+        heap(mp, 1, 8 * kGiB, true);
+        heap(mp, 2, 256 * kMiB, true);
+        CHECK_EQ(nxrt::gfx::vk_video_budget_heap_mask(mp, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), 1u << 1);
+    }
+    // Discrete GPU even with tiny VRAM (< 1 GiB): never folds system RAM into VRAM budget.
+    {
+        VkPhysicalDeviceMemoryProperties mp{};
+        heap(mp, 0, 512 * kMiB, true);
+        heap(mp, 1, 16 * kGiB, false);
+        CHECK_EQ(nxrt::gfx::vk_video_budget_heap_mask(mp, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), 1u << 0);
+    }
+    // Windows AMD iGPU with 256 MiB BIOS UMA carveout (heap 0) + 7.41 GiB shared RAM (heap 1) + 256 MiB host-visible UMA (heap 2).
+    {
+        VkPhysicalDeviceMemoryProperties mp{};
+        heap(mp, 0, 256 * kMiB, true);
+        heap(mp, 1, 7588 * kMiB, false);
+        heap(mp, 2, 256 * kMiB, true);
+        CHECK_EQ(nxrt::gfx::vk_video_budget_heap_mask(mp, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU), (1u << 0) | (1u << 1));
+    }
+    // Integrated GPU with >= 1 GiB device-local heap (Steam Deck / ROG Ally X / Intel iGPU): only the device-local heap.
+    {
+        VkPhysicalDeviceMemoryProperties mp{};
+        heap(mp, 0, 8 * kGiB, true);
+        heap(mp, 1, 8 * kGiB, false);
+        CHECK_EQ(nxrt::gfx::vk_video_budget_heap_mask(mp, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU), 1u << 0);
+    }
+    // Integrated GPU with 1 GiB carveout boundary: stays on device-local heap alone.
+    {
+        VkPhysicalDeviceMemoryProperties mp{};
+        heap(mp, 0, 1 * kGiB, true);
+        heap(mp, 1, 15 * kGiB, false);
+        CHECK_EQ(nxrt::gfx::vk_video_budget_heap_mask(mp, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU), 1u << 0);
+    }
+    // No device-local heap: falls back to the largest shared heap; empty properties -> 0.
+    {
+        VkPhysicalDeviceMemoryProperties mp{};
+        heap(mp, 0, 8 * kGiB, false);
+        CHECK_EQ(nxrt::gfx::vk_video_budget_heap_mask(mp, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU), 1u << 0);
+        VkPhysicalDeviceMemoryProperties empty{};
+        CHECK_EQ(nxrt::gfx::vk_video_budget_heap_mask(empty, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU), 0u);
+    }
+}
