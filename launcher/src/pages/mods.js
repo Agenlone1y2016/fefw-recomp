@@ -123,24 +123,26 @@ export async function render(el, ctx) {
         page: nextPage,
       });
       if (!isActive() || req !== browseReqSeq) return;
-      browseLoaded = true;
-      browsePage = res.page;
-      browseHasMore = res.has_more;
-      if (reset) {
-        browseItems = res.items;
+      const errMsg = res.gamebanana_error || res.registry_error || null;
+      if (!reset && errMsg && res.items.length === 0) {
+        // Keep current page and Load more state so the user can retry without losing remaining pages.
+        browseError = errMsg;
       } else {
-        const seen = new Set(browseItems.map((i) => `${i.source}:${i.id}`));
-        const seenGb = new Set(browseItems.map((i) => i.gamebanana_id).filter(Boolean));
-        for (const it of res.items) {
-          if (seen.has(`${it.source}:${it.id}`)) continue;
-          if (it.gamebanana_id && seenGb.has(it.gamebanana_id)) continue;
-          browseItems.push(it);
+        browseLoaded = true;
+        browsePage = res.page;
+        browseHasMore = res.has_more;
+        if (reset) {
+          browseItems = res.items;
+        } else {
+          const seen = new Set(browseItems.map((i) => `${i.source}:${i.id}`));
+          const seenGb = new Set(browseItems.map((i) => i.gamebanana_id).filter(Boolean));
+          for (const it of res.items) {
+            if (seen.has(`${it.source}:${it.id}`)) continue;
+            if (it.gamebanana_id && seenGb.has(it.gamebanana_id)) continue;
+            browseItems.push(it);
+          }
         }
-      }
-      if (browseItems.length === 0 && (res.gamebanana_error || res.registry_error)) {
-        browseError = res.gamebanana_error || res.registry_error;
-      } else {
-        browseError = null;
+        browseError = browseItems.length === 0 ? errMsg : res.gamebanana_error || null;
       }
     } catch (e) {
       if (!isActive() || req !== browseReqSeq) return;
@@ -1169,7 +1171,7 @@ export async function render(el, ctx) {
         loadBrowse(true);
       });
     });
-    el.querySelector('#browse-retry')?.addEventListener('click', () => loadBrowse(true));
+    el.querySelector('#browse-retry')?.addEventListener('click', () => loadBrowse(browseItems.length === 0));
     el.querySelector('#browse-more')?.addEventListener('click', () => loadBrowse(false));
     el.querySelectorAll('[data-browse-detail]').forEach((btn) => {
       btn.addEventListener('click', () => {

@@ -560,6 +560,30 @@ fn download_thumb_best_effort(url: &str, dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Atomically creates a private, uniquely named download directory inside `temp_dir()`.
+fn make_private_download_dir() -> Result<PathBuf, String> {
+    use std::time::UNIX_EPOCH;
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    for _ in 0..16 {
+        let seq = NEXT_DL_DIR.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = base.join(format!("fefw-mod-dl-{pid}-{seq}-{nanos:x}"));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not create download folder: {e}")),
+        }
+    }
+    Err("Could not create a unique download folder.".into())
+}
+
 /// Downloads a remote mod archive (emitting progress via `on_progress`) + optional thumbnail,
 /// verifies `sha256` if supplied, and inspects it into a Phase 2 install session.
 pub fn download_and_inspect<F>(mods_dir: &Path, item: &BrowseModItem, file: &BrowseFile, mut on_progress: F) -> Result<InstallPreview, String>
@@ -567,10 +591,7 @@ where
     F: FnMut(DownloadProgress),
 {
     ensure_https(&file.url)?;
-    let id = NEXT_DL_DIR.fetch_add(1, Ordering::Relaxed);
-    let dl_dir = std::env::temp_dir().join(format!("fefw-mod-dl-{}-{id}", std::process::id()));
-    let _ = fs::remove_dir_all(&dl_dir);
-    fs::create_dir_all(&dl_dir).map_err(|e| format!("Could not create download folder: {e}"))?;
+    let dl_dir = make_private_download_dir()?;
 
     let ext = Path::new(&file.name)
         .extension()
