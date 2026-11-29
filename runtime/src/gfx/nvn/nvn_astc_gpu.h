@@ -131,14 +131,17 @@ struct AstcRateTracker {
         return check_handoff && handoff_ms > 0.0 && e.win.slow_for(handoff_ms / slow, now_ns, hold_ns);
     }
 
-    // Speed class for [nvn] bc7_cache choices: 0 unmeasured, 1 fast, 2 slow (any measured BC7/BC1 kind slower than cache_rate).
-    int cache_speed(double slow, double cache_rate) const {
+    // Speed class for [nvn] bc7_cache choices: 0 unmeasured, 1 fast, 2 slow (any measured BC7/BC1 kind whose median is slower than
+    // cache_rate). Integrated GPUs start in slow (2) and stay slow until BC7 itself is measured fast, so fast BC1 passes never disable
+    // caching before BC7 is timed.
+    int cache_speed(double slow, double cache_rate, bool integrated = false) const {
         bool any = false;
         for (size_t i = 0; i < kKinds; ++i) {
             if (i == static_cast<size_t>(AstcKind::Rgba) || k[i].samples < 6) continue;
             any = true;
-            if (k[i].peak / slow < cache_rate) return 2;
+            if (k[i].win.median() / slow < cache_rate) return 2;
         }
+        if (integrated) return at(AstcKind::Bc7).samples >= 6 ? 1 : 2;
         return any ? 1 : 0;
     }
 };

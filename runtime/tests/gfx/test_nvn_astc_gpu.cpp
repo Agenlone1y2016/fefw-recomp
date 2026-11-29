@@ -418,6 +418,20 @@ NXTEST(rate_tracker_separates_bc1_and_bc7) {
         CHECK(!off);
         CHECK_EQ(tr.cache_speed(1.0, cache_rate), 1);
     }
+    {   // A single fast outlier pass must not mark a slow BC7 GPU as fast
+        AstcRateTracker tr;
+        tr.record(AstcKind::Bc7, rate(1.5), 1.0, limit, sec, hold, false);
+        for (int i = 0; i < 8; ++i) tr.record(AstcKind::Bc7, rate(8.0), 1.0, limit, sec + i * (sec / 10), hold, false);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 2);
+    }
+    {   // Integrated GPU starts in slow/cached class, stays slow through fast BC1 passes until BC7 itself proves fast
+        AstcRateTracker tr;
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);
+        for (int i = 0; i < 10; ++i) tr.record(AstcKind::Bc1, rate(0.5), 1.0, limit, sec + i * (sec / 10), hold, false);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);      // BC7 still unmeasured
+        for (int i = 0; i < 6; ++i) tr.record(AstcKind::Bc7, rate(1.5), 1.0, limit, sec + (10 + i) * (sec / 10), hold, false);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 1);      // BC7 itself measured fast
+    }
     {   // Slow BC7 banded into minimum-size bands (e.g. 1024x1024 ASTC 6x6, 2048x2048 ASTC 10x10) must still reach record() and hand off
         using nxrt::nvn::be::gpu::astc_band_rows;
         using nxrt::nvn::be::gpu::kAstcMinTimedTexels;
