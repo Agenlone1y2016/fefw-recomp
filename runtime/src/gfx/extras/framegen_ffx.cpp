@@ -56,6 +56,8 @@ struct Ffx {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent2D extent = {}, fg_display = {}, fg_max = {};
     bool fg_inverted = true;
+    bool fg_hdr = false;
+    bool fg_async = false;
     uint64_t frame_id = 1;
     bool logged = false;
     std::atomic<bool> reset_pending{false};   // the frame's inputs had the game's reset (camera cut): the next interpolation resets
@@ -544,14 +546,26 @@ FfxApiResource res(VkImage img, uint32_t fmt, VkExtent2D e, uint32_t usage) {
     return r;
 }
 
+bool is_hdr_format(VkFormat fmt) {
+    return fmt == VK_FORMAT_R16G16B16A16_SFLOAT || fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+}
+
+bool want_async() {
+    static const bool v = config_get_bool("dlss", "frame_gen_async", true);
+    return v;
+}
+
 bool ensure_fg_context(const FfxFgFrame& fr) {
     Ffx& f = g();
+    const bool hdr = is_hdr_format(f.format);
+    const bool async = want_async() && f.compute.queue != VK_NULL_HANDLE;
     const bool fits = f.fg_ctx && f.fg_display.width == fr.bb.width && f.fg_display.height == fr.bb.height && fr.render.width <= f.fg_max.width &&
-                      fr.render.height <= f.fg_max.height && f.fg_inverted == fr.depth_inverted;
+                      fr.render.height <= f.fg_max.height && f.fg_inverted == fr.depth_inverted && f.fg_hdr == hdr && f.fg_async == async;
     if (fits) return true;
     const WatchdogLongOp long_op;
     disable_fg(f);              // the swapchain stays: it must stop generating with the context before it goes
     destroy_fg_context(f);
+    ffx_device_proc_init(f.dev->device(), f.dev->physical());
     ffxCreateBackendVKDesc be = {};
     be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
     be.vkDevice = f.dev->device();
@@ -566,6 +580,8 @@ bool ensure_fg_context(const FfxFgFrame& fr) {
     be.header.pNext = &hd.header;
     const bool dbg_on = f.dev->validation_enabled();
     cd.flags = (fr.depth_inverted ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED : 0u) |
+               (hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
+               (async ? FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT : 0u) |
                (dbg_on ? FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING : 0u);
     cd.displaySize = {fr.bb.width, fr.bb.height};
     const VkExtent2D mx{std::max(fr.render.width, fr.bb.width), std::max(fr.render.height, fr.bb.height)};
@@ -588,7 +604,10 @@ bool ensure_fg_context(const FfxFgFrame& fr) {
     f.fg_display = fr.bb;
     f.fg_max = mx;
     f.fg_inverted = fr.depth_inverted;
-    NXLOG_I(kTag, "FSR 3 frame generation context: display %ux%u, render up to %ux%u", fr.bb.width, fr.bb.height, mx.width, mx.height);
+    f.fg_hdr = hdr;
+    f.fg_async = async;
+    NXLOG_I(kTag, "FSR 3 frame generation context: display %ux%u, render up to %ux%u%s%s", fr.bb.width, fr.bb.height, mx.width, mx.height,
+            hdr ? ", HDR" : "", async ? ", async compute" : "");
     return true;
 }
 
@@ -679,7 +698,7 @@ bool ffx_fg_frame(VkCommandBuffer cb, const FfxFgFrame& fr) {
     if (dumping()) c.presentCallback = &compose;
     c.frameGenerationCallbackUserContext = &f.fg_ctx;
     c.frameGenerationEnabled = gen;
-    c.allowAsyncWorkloads = false;
+    c.allowAsyncWorkloads = gen && f.fg_async;
     if (gen && fr.hudless)
         c.HUDLessColor = res(fr.hudless, ffxApiGetSurfaceFormatVK(f.format), fr.bb, FFX_API_RESOURCE_USAGE_READ_ONLY | FFX_API_RESOURCE_USAGE_RENDERTARGET);
     c.flags = 0;
