@@ -875,21 +875,26 @@ class Reports(Case):
         # Failed save leaves the in-memory preference unchanged.
         self.assertIs(self.controller.status["send_reports"], True)
 
-    async def test_report_run_skips_when_disabled_or_unsupported(self):
+    async def test_report_run_skips_older_launchers_and_checks_disk_when_supported(self):
         # Older launcher without send_reports in --status must never be called with --report-run.
         await self.ready(report_run=[["end", {"state": "done", "sent": True, "trigger": "crash"}]])
         res = await self.controller.report_run(1700000000)
         self.assertEqual(res, {"sent": False, "skipped": True})
         self.assertEqual([r for r in self.runs() if r["argument"] == "--report-run"], [])
 
-        # Opted out: also skipped without spawning the launcher.
+        # Even if Decky cached send_reports=False, --report-run is still invoked so enabling
+        # reporting outside Decky (in launcher.json) is never missed; if still disabled on disk,
+        # the launcher returns sent=False, reason="disabled".
         await self.ready(
             status=[["end", dict(STATUS, send_reports=False)]],
-            report_run=[["end", {"state": "done", "sent": True, "trigger": "crash"}]],
+            report_run=[["end", {"state": "done", "sent": False, "reason": "disabled"}]],
         )
         res = await self.controller.report_run(1700000000)
-        self.assertEqual(res, {"sent": False, "skipped": True})
-        self.assertEqual([r for r in self.runs() if r["argument"] == "--report-run"], [])
+        self.assertEqual(res, {"sent": False, "trigger": None, "reason": "disabled"})
+        self.assertEqual(
+            [(r["argument"], r["extra"]) for r in self.runs() if r["argument"] == "--report-run"],
+            [("--report-run", ["1700000000"])],
+        )
 
     async def test_report_run_invokes_launcher_when_opted_in_and_swallows_errors(self):
         await self.ready(

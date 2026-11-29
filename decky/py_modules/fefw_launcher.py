@@ -524,12 +524,14 @@ class Controller:
         Never raises or sets self.error so reporting never disrupts play."""
         if self._closing or self.job or not self.install_dir:
             return {"sent": False, "skipped": True}
-        if not self.status or not self.status.get("send_reports"):
+        # Only skip here for launchers predating --report-run (no send_reports key in --status).
+        # Let --report-run read launcher.json directly so enabling reports in Desktop Mode is never missed.
+        if not self.status or "send_reports" not in self.status:
             return {"sent": False, "skipped": True}
         async with self._report_lock:
             if self._closing or self.job or not self.install_dir:
                 return {"sent": False, "skipped": True}
-            if not self.status or not self.status.get("send_reports"):
+            if not self.status or "send_reports" not in self.status:
                 return {"sent": False, "skipped": True}
             try:
                 ts = max(0, int(started_at or 0))
