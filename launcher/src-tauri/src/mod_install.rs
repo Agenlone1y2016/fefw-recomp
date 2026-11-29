@@ -12,18 +12,35 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::mods::ModSource;
 use crate::setup::PROGRAM_ID;
 
 const MAX_ARCHIVE_FILES: usize = 100_000;
 const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+const THUMB_NAMES: &[&str] = &["thumb.jpg", "thumb.jpeg", "thumb.png", "thumb.webp", "icon.png", "icon.jpg", "icon.jpeg", "icon.webp"];
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+/// Optional remote metadata attached when installing a mod downloaded from the Browse tab.
+#[derive(Clone, Debug)]
+pub struct RemoteMeta {
+    pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+    pub description: Option<String>,
+    pub source: ModSource,
+    /// Optional path to a downloaded thumbnail file (`thumb.<ext>`) to copy into the installed mod.
+    pub thumb_path: Option<PathBuf>,
+    /// Optional temp directory holding the downloaded archive/thumbnail to delete when the session ends.
+    pub download_temp_dir: Option<PathBuf>,
+}
 
 struct StagedSession {
     root: PathBuf,
     is_temp: bool,
-    /// Map of candidate `id` -> path to the candidate directory inside `root`.
-    candidates: HashMap<String, PathBuf>,
+    /// Map of candidate `id` -> `(candidate_dir, preview_display_name)`.
+    candidates: HashMap<String, (PathBuf, String)>,
+    remote: Option<RemoteMeta>,
 }
 
 fn sessions() -> &'static Mutex<HashMap<String, StagedSession>> {
@@ -589,12 +606,23 @@ fn existing_top_level_stems(mods_dir: &Path) -> HashMap<String, String> {
 
 /// Inspects an archive (`.zip`, `.7z`, `.rar`) or folder and stages it for installation.
 pub fn inspect_source(mods_dir: &Path, source: &Path) -> Result<InstallPreview, String> {
+    inspect_source_with_remote(mods_dir, source, None)
+}
+
+/// Inspects an archive or folder, optionally attaching remote Browse metadata & thumbnail.
+pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option<RemoteMeta>) -> Result<InstallPreview, String> {
     if !source.exists() {
         return Err(format!("Source not found: {}", source.display()));
     }
 
-    let source_name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "mod".into());
-    let source_stem = if source.is_dir() {
+    let source_name = remote
+        .as_ref()
+        .map(|r| r.name.clone())
+        .or_else(|| source.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "mod".into());
+    let source_stem = if let Some(r) = &remote {
+        r.name.clone()
+    } else if source.is_dir() {
         source_name.clone()
     } else {
         source.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| source_name.clone())
@@ -644,7 +672,7 @@ pub fn inspect_source(mods_dir: &Path, source: &Path) -> Result<InstallPreview, 
         }
         let (file_count, size_bytes) = dir_stats(&dir);
 
-        cand_map.insert(id.clone(), dir);
+        cand_map.insert(id.clone(), (dir, name.clone()));
         candidates.push(InstallCandidate {
             id,
             name,
@@ -663,7 +691,7 @@ pub fn inspect_source(mods_dir: &Path, source: &Path) -> Result<InstallPreview, 
     }
 
     let session_id = format!("s-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
-    sessions().lock().unwrap().insert(session_id.clone(), StagedSession { root: stage_root, is_temp, candidates: cand_map });
+    sessions().lock().unwrap().insert(session_id.clone(), StagedSession { root: stage_root, is_temp, candidates: cand_map, remote });
 
     Ok(InstallPreview { session_id, source_name, has_any_dll, candidates })
 }
@@ -674,6 +702,9 @@ pub fn cancel_session(session_id: &str) {
         if sess.is_temp {
             let _ = fs::remove_dir_all(&sess.root);
         }
+        if let Some(dl_dir) = sess.remote.and_then(|r| r.download_temp_dir) {
+            let _ = fs::remove_dir_all(dl_dir);
+        }
     }
 }
 
@@ -683,6 +714,9 @@ pub fn cleanup_all_sessions() {
     for sess in drained {
         if sess.is_temp {
             let _ = fs::remove_dir_all(&sess.root);
+        }
+        if let Some(dl_dir) = sess.remote.and_then(|r| r.download_temp_dir) {
+            let _ = fs::remove_dir_all(dl_dir);
         }
     }
 }
@@ -847,10 +881,10 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
 
         // Pre-validate selections before staging or mutating anything in mods_dir.
         let mut batch_targets = HashSet::new();
-        let mut validated: Vec<(PathBuf, String, String, bool)> = Vec::with_capacity(selections.len());
+        let mut validated: Vec<(PathBuf, String, String, String)> = Vec::with_capacity(selections.len());
 
         for sel in selections {
-            let src_dir = sess.candidates.get(&sel.id).ok_or_else(|| format!("Unknown mod entry: {}", sel.id))?;
+            let (src_dir, preview_name) = sess.candidates.get(&sel.id).ok_or_else(|| format!("Unknown mod entry: {}", sel.id))?;
             let clean_name = validate_target_name(&sel.target_name)?;
             let key = clean_name.to_ascii_lowercase();
             if !batch_targets.insert(key.clone()) {
@@ -872,17 +906,61 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
                     return Err(format!("Cannot replace \"{existing_folder}\" with a source located inside it."));
                 }
             }
-            validated.push((src_dir.clone(), clean_name, key, sel.replace_existing));
+            validated.push((src_dir.clone(), preview_name.clone(), clean_name, key));
         }
 
         // Phase 1: copy ALL selected sources into separate staging folders before widening prefixes or replacing anything.
         let pid = std::process::id();
         let batch_id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let mut staged: Vec<(PathBuf, String, String)> = Vec::with_capacity(validated.len());
-        for (idx, (src_dir, clean_name, key, _)) in validated.into_iter().enumerate() {
+        for (idx, (src_dir, preview_name, clean_name, key)) in validated.into_iter().enumerate() {
             let tmp_new = mods_dir.join(format!(".fefw-install-{pid}-{batch_id}-{idx}"));
             let _ = fs::remove_dir_all(&tmp_new);
-            if let Err(e) = copy_mod_candidate(&src_dir, &tmp_new) {
+            let copy_res = (|| -> Result<(), String> {
+                copy_mod_candidate(&src_dir, &tmp_new)?;
+                if let Some(remote) = &sess.remote {
+                    // Merge remote metadata into mod.json (preserving author-supplied fields if present).
+                    let mut json_val: serde_json::Map<String, serde_json::Value> =
+                        fs::read_to_string(tmp_new.join("mod.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+                    let has_non_empty = |map: &serde_json::Map<String, serde_json::Value>, k: &str| {
+                        map.get(k).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty())
+                    };
+                    if !has_non_empty(&json_val, "name") {
+                        json_val.insert("name".into(), serde_json::Value::String(preview_name.clone()));
+                    }
+                    if !has_non_empty(&json_val, "version") {
+                        if let Some(v) = &remote.version {
+                            json_val.insert("version".into(), serde_json::Value::String(v.clone()));
+                        }
+                    }
+                    if !has_non_empty(&json_val, "author") {
+                        if let Some(a) = &remote.author {
+                            json_val.insert("author".into(), serde_json::Value::String(a.clone()));
+                        }
+                    }
+                    if !has_non_empty(&json_val, "description") {
+                        if let Some(d) = &remote.description {
+                            json_val.insert("description".into(), serde_json::Value::String(d.clone()));
+                        }
+                    }
+                    if let Ok(src_val) = serde_json::to_value(&remote.source) {
+                        json_val.insert("source".into(), src_val);
+                    }
+                    let text = serde_json::to_string_pretty(&json_val).map_err(|e| format!("Could not serialize mod.json: {e}"))?;
+                    fs::write(tmp_new.join("mod.json"), text).map_err(|e| format!("Could not write mod.json: {e}"))?;
+                    let has_thumb = THUMB_NAMES.iter().any(|n| tmp_new.join(n).is_file());
+                    if !has_thumb {
+                        if let Some(tp) = &remote.thumb_path {
+                            if tp.is_file() {
+                                let ext = tp.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+                                let _ = fs::copy(tp, tmp_new.join(format!("thumb.{ext}")));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(e) = copy_res {
                 let _ = fs::remove_dir_all(&tmp_new);
                 for (t, _, _) in staged {
                     let _ = fs::remove_dir_all(&t);
@@ -955,6 +1033,9 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
 
     if sess.is_temp {
         let _ = fs::remove_dir_all(&sess.root);
+    }
+    if let Some(dl_dir) = sess.remote.and_then(|r| r.download_temp_dir) {
+        let _ = fs::remove_dir_all(dl_dir);
     }
     result
 }

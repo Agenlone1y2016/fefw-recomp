@@ -26,6 +26,7 @@ let statusHandler = null;
 let setupHandler = null;
 let logHandler = null;
 let languageHandler = null;
+let leaveHandler = null;
 
 const ctx = {
   go,
@@ -68,6 +69,15 @@ function redrawForLang() {
 }
 
 async function go(page, opts = {}) {
+  if (leaveHandler) {
+    const fn = leaveHandler;
+    leaveHandler = null;
+    try {
+      fn();
+    } catch {
+      // ignore cleanup errors when leaving a page
+    }
+  }
   current = page;
   statusHandler = null;
   setupHandler = null;
@@ -82,8 +92,11 @@ async function go(page, opts = {}) {
   const onLanguage = (fn) => {
     if (view.dataset.visit === visit) languageHandler = fn;
   };
+  const onLeave = (fn) => {
+    if (view.dataset.visit === visit) leaveHandler = fn;
+  };
   try {
-    await PAGES[page].mod.render(view, { ...ctx, onLanguage, ...opts });
+    await PAGES[page].mod.render(view, { ...ctx, onLanguage, onLeave, ...opts });
   } catch (e) {
     view.innerHTML = `<div class="page"><div class="banner danger">${icon('circle-x')}<div>${errText(e)}</div></div></div>`;
     toast(errText(e), 'error');

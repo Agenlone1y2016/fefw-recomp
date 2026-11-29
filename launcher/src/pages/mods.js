@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { api, esc, icon, refreshIcons, errText, toast } from '../util.js';
 import { t } from '../i18n.js';
@@ -12,6 +13,29 @@ function formatBytes(bytes) {
   return `${gb.toFixed(2)} GB`;
 }
 
+function formatCount(n) {
+  if (!Number.isFinite(n)) return '0';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+function formatRelativeDate(unixSec) {
+  if (!unixSec) return '';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, nowSec - unixSec);
+  if (diff < 3600) return t('mods.browse.justNow');
+  if (diff < 86400) return t('mods.browse.hoursAgo', { count: Math.floor(diff / 3600) });
+  if (diff < 86400 * 14) return t('mods.browse.daysAgo', { count: Math.floor(diff / 86400) });
+  if (diff < 86400 * 60) return t('mods.browse.weeksAgo', { count: Math.floor(diff / (86400 * 7)) });
+  return new Date(unixSec * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
+function formatDate(unixSec) {
+  if (!unixSec) return '';
+  return new Date(unixSec * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
 function conflictCount(groups) {
   return groups.reduce((sum, g) => sum + g.total_files, 0);
 }
@@ -22,6 +46,8 @@ export async function render(el, ctx) {
 
   let snap = await api('list_mods');
   if (!isActive()) return;
+
+  let activeTab = 'installed'; // 'installed' | 'browse'
   let query = '';
   let busy = false;
   let confirmDelete = null;
@@ -31,11 +57,189 @@ export async function render(el, ctx) {
   let activeMenu = null;
   const openDetails = new Set();
 
+  // Browse tab state
+  let browseSource = 'all'; // 'all' | 'registry' | 'gamebanana'
+  let browseSort = 'popular'; // 'popular' | 'updated' | 'newest' | 'downloads'
+  let browseQuery = '';
+  let browseLoaded = false;
+  let browseLoading = false;
+  let browseLoadingMore = false;
+  let browsePage = 1;
+  let browseHasMore = false;
+  let browseItems = [];
+  let browseError = null;
+  let browseRetryPage = null;
+  let browseReqSeq = 0;
+  let searchTimer = null;
+
+  // Detail modal state
+  let detailState = null; // { seq, loading, item, detail, error, downloadingFileId, progress, returnFocusSelector }
+  let detailSeq = 0;
+  let stageSeq = 0;
+  let pendingFocusSelector = null;
+
   function closeMenu() {
     if (activeMenu) {
       activeMenu.remove();
       activeMenu = null;
     }
+  }
+
+  function stripFolderPrefixes(folder) {
+    return folder.replace(/^[_-]+/, '').replace(/^(\d+[-_])+/, '');
+  }
+
+  function installedStateFor(item) {
+    const gbId = item.gamebanana_id || (item.source === 'gamebanana' ? item.id : null);
+    const matches = snap.mods.filter(
+      (m) =>
+        m.source &&
+        ((m.source.kind === item.source && m.source.id === item.id) ||
+          (gbId && (m.source.gamebanana_id === gbId || (m.source.kind === 'gamebanana' && m.source.id === gbId)))),
+    );
+    if (matches.length === 0) return { installed: false, updateAvailable: false, folder: null };
+    const updateAvailable = matches.some((m) => {
+      const newerTime = Boolean(item.updated_at && m.source.updated_at && item.updated_at > m.source.updated_at);
+      const savedVer = m.source.catalog_version ?? m.version;
+      const newerVer = Boolean(item.version && savedVer && item.version.trim() !== savedVer.trim());
+      return newerTime || newerVer;
+    });
+    return { installed: true, updateAvailable, folder: matches[0].folder };
+  }
+
+  async function loadBrowse(reset = true, pageOverride = null) {
+    const req = ++browseReqSeq;
+    const nextPage = pageOverride ?? (reset ? 1 : browsePage + 1);
+    if (reset) {
+      browseLoading = true;
+      browseError = null;
+      browseRetryPage = null;
+      browseItems = [];
+      browseHasMore = false;
+    } else {
+      browseLoadingMore = true;
+      browseError = null;
+    }
+    draw();
+    try {
+      const res = await api('browse_mods', {
+        source: browseSource,
+        sort: browseSort,
+        query: browseQuery,
+        page: nextPage,
+      });
+      if (!isActive() || req !== browseReqSeq) return;
+      const errMsg = res.gamebanana_error || res.registry_error || null;
+      if (!reset && pageOverride == null && errMsg && res.items.length === 0) {
+        // Keep current page and Load more state so the user can retry without losing remaining pages.
+        browseError = errMsg;
+        browseRetryPage = nextPage;
+      } else {
+        browseLoaded = true;
+        browsePage = reset ? res.page : Math.max(browsePage, res.page);
+        browseHasMore = res.has_more;
+        if (reset) {
+          browseItems = res.items;
+        } else {
+          const seen = new Set(browseItems.map((i) => `${i.source}:${i.id}`));
+          const seenGb = new Set(browseItems.map((i) => i.gamebanana_id).filter(Boolean));
+          for (const it of res.items) {
+            if (seen.has(`${it.source}:${it.id}`)) continue;
+            if (it.gamebanana_id && seenGb.has(it.gamebanana_id)) continue;
+            browseItems.push(it);
+          }
+        }
+        browseError = browseItems.length === 0 ? errMsg : res.gamebanana_error || null;
+        browseRetryPage = browseError ? nextPage : null;
+      }
+    } catch (e) {
+      if (!isActive() || req !== browseReqSeq) return;
+      browseError = errText(e);
+      browseRetryPage = nextPage;
+    } finally {
+      if (isActive() && req === browseReqSeq) {
+        browseLoading = false;
+        browseLoadingMore = false;
+        draw();
+      }
+    }
+  }
+
+  async function openModDetail(item, autoInstallSingle = false, returnFocusSelector = null) {
+    const seq = ++detailSeq;
+    detailState = {
+      seq,
+      loading: true,
+      item,
+      detail: null,
+      error: null,
+      downloadingFileId: null,
+      progress: null,
+      returnFocusSelector,
+    };
+    draw();
+    try {
+      const detail = await api('mod_detail', { source: item.source, id: item.id });
+      if (!isActive() || !detailState || detailState.seq !== seq) return;
+      detailState.loading = false;
+      detailState.detail = detail;
+      if (autoInstallSingle && detail.files.length === 1) {
+        draw();
+        await startRemoteDownload(detail.files[0]);
+        return;
+      }
+    } catch (e) {
+      if (!isActive() || !detailState || detailState.seq !== seq) return;
+      detailState.loading = false;
+      detailState.error = errText(e);
+    }
+    draw();
+  }
+
+  function closeDetailModal() {
+    if (!detailState || detailState.downloadingFileId) return;
+    pendingFocusSelector = detailState.returnFocusSelector;
+    detailState = null;
+    draw();
+  }
+
+  async function startRemoteDownload(file) {
+    if (!detailState?.detail || detailState.downloadingFileId || busy) return;
+    const myDetailSeq = detailState.seq;
+    const myStageSeq = ++stageSeq;
+    const item = detailState.detail.item;
+    detailState.downloadingFileId = file.id;
+    detailState.progress = { done: 0, total: file.size_bytes || 0 };
+    draw();
+    try {
+      const preview = await api('download_remote_mod', { item, file });
+      if (!isActive() || myStageSeq !== stageSeq || !detailState || detailState.seq !== myDetailSeq) {
+        api('cancel_mod_install', { sessionId: preview.session_id }).catch(() => {});
+        return;
+      }
+      const installedMatch = installedStateFor(item);
+      const installedStem = installedMatch.folder && !installedMatch.folder.includes('/') ? stripFolderPrefixes(installedMatch.folder) : null;
+      detailState = null;
+      installState = {
+        preview,
+        items: preview.candidates.map((c) => {
+          const useInstalledTarget = preview.candidates.length === 1 && installedStem && !c.existing_folder;
+          return {
+            id: c.id,
+            checked: true,
+            target_name: useInstalledTarget ? installedStem : c.target_name,
+            replace_existing: Boolean(c.existing_folder || useInstalledTarget),
+          };
+        }),
+      };
+    } catch (e) {
+      if (detailState && detailState.seq === myDetailSeq) {
+        detailState.downloadingFileId = null;
+        detailState.progress = null;
+      }
+      toast(errText(e), 'error');
+    }
+    draw();
   }
 
   function openInstallMenu(anchor) {
@@ -91,7 +295,8 @@ export async function render(el, ctx) {
   }
 
   async function inspectPath(path) {
-    if (busy || !isActive()) return;
+    if (busy || detailState?.downloadingFileId || !isActive()) return;
+    const myStageSeq = ++stageSeq;
     if (installState) {
       api('cancel_mod_install', { sessionId: installState.preview.session_id }).catch(() => {});
       installState = null;
@@ -100,7 +305,7 @@ export async function render(el, ctx) {
     draw();
     try {
       const preview = await api('inspect_mod_source', { path });
-      if (!isActive()) {
+      if (!isActive() || myStageSeq !== stageSeq) {
         api('cancel_mod_install', { sessionId: preview.session_id }).catch(() => {});
         return;
       }
@@ -162,6 +367,35 @@ export async function render(el, ctx) {
     }
   }
 
+  // Listen for download progress events while this page visit is active.
+  let unlistenProg = null;
+  listen('mod-download-progress', (ev) => {
+    if (!isActive()) {
+      if (unlistenProg) {
+        unlistenProg();
+        unlistenProg = null;
+      }
+      return;
+    }
+    const p = ev.payload;
+    if (detailState && detailState.downloadingFileId === p.file_id) {
+      detailState.progress = { done: p.done, total: p.total };
+      const bar = el.querySelector(`[data-dl-bar="${CSS.escape(p.file_id)}"]`);
+      const label = el.querySelector(`[data-dl-label="${CSS.escape(p.file_id)}"]`);
+      if (bar && label) {
+        const pct = p.total > 0 ? Math.min(100, Math.round((p.done / p.total) * 100)) : 0;
+        bar.value = p.done;
+        bar.max = Math.max(1, p.total);
+        label.textContent = p.total > 0 ? t('mods.browse.downloadingPct', { pct }) : t('mods.browse.downloadingSize', { size: formatBytes(p.done) });
+      }
+    }
+  })
+    .then((fn) => {
+      if (!isActive()) fn();
+      else unlistenProg = fn;
+    })
+    .catch(() => {});
+
   // Native Tauri drag-and-drop listener for archives/folders dropped onto the Mods page.
   let unlistenDrop = null;
   getCurrentWebview()
@@ -173,7 +407,7 @@ export async function render(el, ctx) {
         }
         return;
       }
-      if (dragFolder) return; // ignore internal card drag-to-reorder
+      if (dragFolder) return;
       const type = ev.payload.type;
       if (type === 'enter' || type === 'over') {
         if (!dropActive) {
@@ -197,6 +431,19 @@ export async function render(el, ctx) {
       else unlistenDrop = fn;
     })
     .catch(() => {});
+
+  ctx.onLeave?.(() => {
+    if (unlistenProg) {
+      unlistenProg();
+      unlistenProg = null;
+    }
+    if (unlistenDrop) {
+      unlistenDrop();
+      unlistenDrop = null;
+    }
+    clearTimeout(searchTimer);
+    closeMenu();
+  });
 
   function topLevelFolders() {
     return snap.mods.filter((m) => m.top_level).map((m) => m.folder);
@@ -298,6 +545,12 @@ export async function render(el, ctx) {
           </button>
         </div>
 
+        ${
+          m.thumb_data_url
+            ? `<img class="mod-thumb" src="${esc(m.thumb_data_url)}" alt="">`
+            : `<div class="mod-thumb-placeholder" aria-hidden="true">${icon('package')}</div>`
+        }
+
         <div class="mod-body">
           <div class="mod-top">
             <label class="mod-toggle">
@@ -339,6 +592,152 @@ export async function render(el, ctx) {
           </details>
         </div>
       </article>
+    `;
+  }
+
+  function browseCard(item, idx) {
+    const st = installedStateFor(item);
+    const sourceBadge =
+      item.source === 'registry'
+        ? `<span class="badge accent">${esc(t('mods.browse.sourceFeatured'))}</span>`
+        : `<span class="badge">${esc(t('mods.browse.sourceGameBanana'))}</span>`;
+    const stateBadge = st.updateAvailable
+      ? `<span class="badge warn">${esc(t('mods.browse.updateAvailable'))}</span>`
+      : st.installed
+        ? `<span class="badge ok">${esc(t('mods.browse.installedBadge'))}</span>`
+        : '';
+    const relTime = formatRelativeDate(item.updated_at);
+    return `
+      <article class="browse-card">
+        ${
+          item.thumbnail_url
+            ? `<img class="browse-thumb" src="${esc(item.thumbnail_url)}" alt="" loading="lazy">`
+            : `<div class="browse-thumb-placeholder" aria-hidden="true">${icon('package')}</div>`
+        }
+        <div class="browse-body">
+          <div>
+            <div class="browse-title-row">
+              <h2 title="${esc(item.name)}">${esc(item.name)}</h2>
+              ${sourceBadge}
+              ${stateBadge}
+            </div>
+            ${item.summary ? `<p class="browse-summary">${esc(item.summary)}</p>` : ''}
+          </div>
+          <div class="browse-foot">
+            <div class="browse-meta">
+              <span>${esc(item.author)}</span>
+              ${item.category ? `<span>·</span><span>${esc(item.category)}</span>` : ''}
+              ${relTime ? `<span>·</span><span>${esc(relTime)}</span>` : ''}
+              ${item.downloads != null ? `<span>·</span><span class="browse-stat">${icon('download')}${esc(formatCount(item.downloads))}</span>` : item.views != null ? `<span>·</span><span class="browse-stat">${icon('eye')}${esc(formatCount(item.views))}</span>` : ''}
+              ${item.likes != null ? `<span class="browse-stat">${icon('heart')}${esc(formatCount(item.likes))}</span>` : ''}
+            </div>
+            <div class="row">
+              <button type="button" class="btn sm" data-browse-detail="${idx}">${esc(t('mods.browse.detailsBtn'))}</button>
+              ${
+                st.updateAvailable
+                  ? `<button type="button" class="btn sm primary" data-browse-install="${idx}">${icon('circle-arrow-up')}${esc(t('mods.browse.updateBtn'))}</button>`
+                  : !st.installed
+                    ? `<button type="button" class="btn sm primary" data-browse-install="${idx}">${icon('download')}${esc(t('mods.install.confirm'))}</button>`
+                    : ''
+              }
+            </div>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function detailModalHtml() {
+    if (!detailState) return '';
+    const item = detailState.detail?.item || detailState.item;
+    const d = detailState.detail;
+    const openLabel =
+      item.source === 'gamebanana' || item.page_url?.includes('gamebanana.com')
+        ? t('mods.browse.openGameBanana')
+        : t('mods.browse.openPage');
+    const subParts = [
+      item.version ? (item.version.startsWith('v') ? item.version : `v${item.version}`) : null,
+      t('mods.details.byAuthor', { author: item.author }),
+      item.updated_at ? t('mods.browse.updatedOn', { date: formatDate(item.updated_at) }) : null,
+    ].filter(Boolean);
+
+    return `
+      <div class="modal-backdrop" id="detail-backdrop" role="dialog" aria-modal="true" aria-label="${esc(item.name)}">
+        <div class="card modal detail-modal">
+          <div class="detail-head">
+            <div class="stack" style="gap: var(--space-1);">
+              <div class="browse-title-row">
+                <h2>${esc(item.name)}</h2>
+                <span class="badge ${item.source === 'registry' ? 'accent' : ''}">${esc(t(item.source === 'registry' ? 'mods.browse.sourceFeatured' : 'mods.browse.sourceGameBanana'))}</span>
+              </div>
+              <p class="dim">${esc(subParts.join(' · '))}</p>
+            </div>
+            <div class="row">
+              ${
+                item.page_url
+                  ? `<button type="button" class="btn sm" id="detail-open-url">${icon('external-link')}${esc(openLabel)}</button>`
+                  : ''
+              }
+              <button type="button" class="icon-btn" id="detail-close" aria-label="${esc(t('mods.browse.closeModal'))}" ${detailState.downloadingFileId ? 'disabled' : ''}>${icon('x')}</button>
+            </div>
+          </div>
+
+          ${
+            detailState.loading
+              ? `<div class="browse-loading">
+                  ${icon('loader-circle', 'spin')}
+                  <span class="dim">${esc(t('mods.browse.loadingDetail'))}</span>
+                </div>`
+              : detailState.error
+                ? `<div class="banner danger">${icon('circle-x')}<span>${esc(detailState.error)}</span></div>`
+                : `
+                  ${
+                    d.screenshots.length > 0
+                      ? `<div class="detail-screenshots">
+                          ${d.screenshots.slice(0, 3).map((src) => `<img src="${esc(src)}" alt="">`).join('')}
+                        </div>`
+                      : ''
+                  }
+                  ${d.description ? `<div class="detail-desc">${esc(d.description)}</div>` : ''}
+                  <div class="detail-files">
+                    <h3>${esc(t('mods.browse.filesHeading'))}</h3>
+                    ${
+                      d.files.length === 0
+                        ? `<p class="dim">${esc(t('mods.browse.noFiles'))}</p>`
+                        : d.files
+                            .map((f, fIdx) => {
+                              const isDl = detailState.downloadingFileId === f.id;
+                              const prog = isDl ? detailState.progress : null;
+                              const pct = prog && prog.total > 0 ? Math.min(100, Math.round((prog.done / prog.total) * 100)) : 0;
+                              const meta = [formatBytes(f.size_bytes), f.added_at ? formatDate(f.added_at) : null, f.description].filter(Boolean).join(' · ');
+                              return `
+                                <div class="detail-file">
+                                  <div class="detail-file-row">
+                                    <div class="detail-file-info">
+                                      <div class="detail-file-name">${esc(f.name)}</div>
+                                      <div class="detail-file-meta">${esc(meta)}</div>
+                                    </div>
+                                    ${
+                                      isDl
+                                        ? `<span class="mono" data-dl-label="${esc(f.id)}">${esc(prog && prog.total > 0 ? t('mods.browse.downloadingPct', { pct }) : t('mods.browse.downloading'))}</span>`
+                                        : `<button type="button" class="btn sm primary" data-dl-file="${fIdx}" ${detailState.downloadingFileId ? 'disabled' : ''}>${icon('download')}${esc(t('mods.install.confirm'))}</button>`
+                                    }
+                                  </div>
+                                  ${
+                                    isDl
+                                      ? `<progress data-dl-bar="${esc(f.id)}" value="${prog?.done || 0}" max="${Math.max(1, prog?.total || 1)}"></progress>`
+                                      : ''
+                                  }
+                                </div>
+                              `;
+                            })
+                            .join('')
+                    }
+                  </div>
+                `
+          }
+        </div>
+      </div>
     `;
   }
 
@@ -432,9 +831,7 @@ export async function render(el, ctx) {
     `;
   }
 
-  function draw() {
-    if (!isActive()) return;
-    closeMenu();
+  function installedTabHtml() {
     const q = query.trim().toLowerCase();
     const filtering = q.length > 0;
     const total = snap.mods.length;
@@ -445,75 +842,161 @@ export async function render(el, ctx) {
     const topOrder = topLevelFolders();
     const summaryText = t(total === 1 ? 'mods.summaryOne' : 'mods.summaryMany', { total, enabled: enabledCount });
 
+    return `
+      <div class="installed-actions">
+        <button type="button" class="btn primary" id="mods-install" ${busy ? 'disabled' : ''}>${icon('file-plus')}${esc(t('mods.install.button'))}</button>
+        <button type="button" class="btn" id="mods-open-dir" ${busy ? 'disabled' : ''}>${icon('folder-open')}${esc(t('play.openModsFolder'))}</button>
+        <button type="button" class="icon-btn" id="mods-refresh" aria-label="${esc(t('mods.refresh'))}" title="${esc(t('mods.refresh'))}" ${busy ? 'disabled' : ''}>${icon('refresh-cw', busy ? 'spin' : '')}</button>
+      </div>
+
+      ${
+        snap.rebuild_needed
+          ? `<div class="banner warn" role="region" aria-label="${esc(t('mods.rebuildBannerLabel'))}">
+              ${icon('triangle-alert')}
+              <div class="banner-body">
+                <span>${esc(t('mods.rebuildBannerBody'))}</span>
+                <button type="button" class="btn primary sm" id="mods-go-rebuild">${icon('hammer')}${esc(t('mods.goToRebuild'))}</button>
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${
+        total === 0
+          ? `<section class="mods-empty">
+              <span class="mods-empty-icon">${icon('package')}</span>
+              <h2>${esc(t('mods.emptyTitle'))}</h2>
+              <p>${esc(t('mods.emptyBody', { romfs: 'romfs/', exefs: 'exefs/' }))}</p>
+              <div class="row wrap">
+                <button type="button" class="btn primary" id="mods-empty-install" ${busy ? 'disabled' : ''}>${icon('file-plus')}${esc(t('mods.install.button'))}</button>
+                <button type="button" class="btn" id="mods-empty-open" ${busy ? 'disabled' : ''}>${icon('folder-open')}${esc(t('play.openModsFolder'))}</button>
+              </div>
+            </section>`
+          : `
+            <section class="mods-toolbar">
+              <div class="mods-toolbar-left">
+                <span class="mods-summary">${esc(summaryText)}</span>
+                <div class="mods-search">
+                  ${icon('search')}
+                  <input type="search" id="mods-search" value="${esc(query)}" aria-label="${esc(t('mods.filterLabel'))}" placeholder="${esc(t('mods.filterPlaceholder'))}">
+                </div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="mods-dll-toggle" ${snap.dll_mods ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+                <span class="switch-label">${esc(t('mods.allowDll'))}</span>
+              </label>
+            </section>
+
+            <p class="mods-hint">${esc(t('mods.loadOrderHint'))}</p>
+
+            ${
+              visible.length === 0
+                ? `<div class="card"><p class="dim">${esc(t('mods.noFilterMatch'))}</p></div>`
+                : `<div class="mods-list" id="mods-list">
+                    ${visible.map((m) => modCard(m, topOrder.indexOf(m.folder), topOrder.length, filtering)).join('')}
+                  </div>`
+            }
+          `
+      }
+    `;
+  }
+
+  function browseTabHtml() {
+    return `
+      <section class="browse-toolbar">
+        <div class="browse-toolbar-top">
+          <div class="mods-search">
+            ${icon('search')}
+            <input type="search" id="browse-search" value="${esc(browseQuery)}" aria-label="${esc(t('mods.browse.searchLabel'))}" placeholder="${esc(t('mods.browse.searchPlaceholder'))}">
+          </div>
+          <div class="browse-sort">
+            <label for="browse-sort" class="dim">${esc(t('mods.browse.sortLabel'))}</label>
+            <select id="browse-sort">
+              <option value="popular" ${browseSort === 'popular' ? 'selected' : ''}>${esc(t('mods.browse.sortPopular'))}</option>
+              <option value="updated" ${browseSort === 'updated' ? 'selected' : ''}>${esc(t('mods.browse.sortUpdated'))}</option>
+              <option value="newest" ${browseSort === 'newest' ? 'selected' : ''}>${esc(t('mods.browse.sortNewest'))}</option>
+              <option value="downloads" ${browseSort === 'downloads' ? 'selected' : ''}>${esc(t('mods.browse.sortDownloads'))}</option>
+            </select>
+          </div>
+        </div>
+        <div class="browse-pills" role="group" aria-label="${esc(t('mods.browse.sourceLabel'))}">
+          <button type="button" class="pill" data-browse-src="all" aria-pressed="${browseSource === 'all' ? 'true' : 'false'}">${esc(t('mods.browse.sourceAll'))}</button>
+          <button type="button" class="pill" data-browse-src="registry" aria-pressed="${browseSource === 'registry' ? 'true' : 'false'}">${icon('star')}${esc(t('mods.browse.sourceFeatured'))}</button>
+          <button type="button" class="pill" data-browse-src="gamebanana" aria-pressed="${browseSource === 'gamebanana' ? 'true' : 'false'}">${icon('gamepad-2')}${esc(t('mods.browse.sourceGameBanana'))}</button>
+        </div>
+      </section>
+
+      ${
+        browseError
+          ? `<div class="banner danger" role="region" aria-label="${esc(t('mods.browse.errorLabel'))}">
+              ${icon('wifi-off')}
+              <div class="banner-body">
+                <span>${esc(t('mods.browse.errorBody'))}</span>
+                <button type="button" class="btn sm" id="browse-retry">${icon('refresh-cw')}${esc(t('mods.browse.retry'))}</button>
+              </div>
+            </div>`
+          : ''
+      }
+
+      ${
+        browseLoading
+          ? `<div class="browse-loading">
+              <div class="browse-skel-thumb"></div>
+              <div class="browse-skel-lines">
+                <div class="row" style="gap: var(--space-2);">${icon('loader-circle', 'spin')}<span class="dim">${esc(t('mods.browse.fetching'))}</span></div>
+                <div class="browse-skel-bar" style="width: 66%;"></div>
+                <div class="browse-skel-bar" style="width: 48%;"></div>
+              </div>
+            </div>`
+          : browseItems.length === 0 && !browseError
+            ? `<div class="card"><p class="dim">${esc(t('mods.browse.empty'))}</p></div>`
+            : `<div class="mods-list">
+                ${browseItems.map((it, idx) => browseCard(it, idx)).join('')}
+              </div>`
+      }
+
+      ${
+        browseHasMore && !browseLoading
+          ? `<div class="browse-load-more">
+              <button type="button" class="btn" id="browse-more" ${browseLoadingMore ? 'disabled' : ''}>
+                ${browseLoadingMore ? icon('loader-circle', 'spin') : ''}
+                ${esc(t('mods.browse.loadMore'))}
+              </button>
+            </div>`
+          : ''
+      }
+    `;
+  }
+
+  function draw() {
+    if (!isActive()) return;
+    closeMenu();
+
     const activeEl = document.activeElement;
-    const wasSearchFocused = activeEl?.id === 'mods-search';
+    const focusId = activeEl?.id === 'mods-search' || activeEl?.id === 'browse-search' ? activeEl.id : null;
     const wasInstNameIdx = activeEl?.dataset?.instName ?? null;
-    const selStart = wasSearchFocused || wasInstNameIdx !== null ? activeEl.selectionStart : null;
-    const selEnd = wasSearchFocused || wasInstNameIdx !== null ? activeEl.selectionEnd : null;
+    const selStart = focusId || wasInstNameIdx !== null ? activeEl.selectionStart : null;
+    const selEnd = focusId || wasInstNameIdx !== null ? activeEl.selectionEnd : null;
 
     el.innerHTML = `
       <div class="page">
-        <header class="mods-head">
+        <header class="stack">
           <div class="hero">
             <h1>${esc(t('mods.title'))}</h1>
-            <p class="dim">${esc(t('mods.intro', { folder: 'mods/' }))}</p>
+            <p class="dim">${esc(activeTab === 'installed' ? t('mods.intro', { folder: 'mods/' }) : t('mods.browse.intro'))}</p>
           </div>
-          <div class="mods-head-actions">
-            <button type="button" class="btn primary" id="mods-install" ${busy ? 'disabled' : ''}>${icon('file-plus')}${esc(t('mods.install.button'))}</button>
-            <button type="button" class="btn" id="mods-open-dir" ${busy ? 'disabled' : ''}>${icon('folder-open')}${esc(t('play.openModsFolder'))}</button>
-            <button type="button" class="icon-btn" id="mods-refresh" aria-label="${esc(t('mods.refresh'))}" title="${esc(t('mods.refresh'))}" ${busy ? 'disabled' : ''}>${icon('refresh-cw', busy ? 'spin' : '')}</button>
+
+          <div class="tabs mods-tabs" role="tablist" aria-label="${esc(t('mods.tabsLabel'))}">
+            <button type="button" role="tab" class="tab" data-mods-tab="installed" aria-selected="${activeTab === 'installed' ? 'true' : 'false'}">
+              ${icon('layers')}<span>${esc(t('mods.tab.installed'))}</span>
+            </button>
+            <button type="button" role="tab" class="tab" data-mods-tab="browse" aria-selected="${activeTab === 'browse' ? 'true' : 'false'}">
+              ${icon('globe')}<span>${esc(t('mods.tab.browse'))}</span>
+            </button>
           </div>
         </header>
 
-        ${
-          snap.rebuild_needed
-            ? `<div class="banner warn" role="region" aria-label="${esc(t('mods.rebuildBannerLabel'))}">
-                ${icon('triangle-alert')}
-                <div class="banner-body">
-                  <span>${esc(t('mods.rebuildBannerBody'))}</span>
-                  <button type="button" class="btn primary sm" id="mods-go-rebuild">${icon('hammer')}${esc(t('mods.goToRebuild'))}</button>
-                </div>
-              </div>`
-            : ''
-        }
-
-        ${
-          total === 0
-            ? `<section class="mods-empty">
-                <span class="mods-empty-icon">${icon('package')}</span>
-                <h2>${esc(t('mods.emptyTitle'))}</h2>
-                <p>${esc(t('mods.emptyBody', { romfs: 'romfs/', exefs: 'exefs/' }))}</p>
-                <div class="row wrap">
-                  <button type="button" class="btn primary" id="mods-empty-install" ${busy ? 'disabled' : ''}>${icon('file-plus')}${esc(t('mods.install.button'))}</button>
-                  <button type="button" class="btn" id="mods-empty-open" ${busy ? 'disabled' : ''}>${icon('folder-open')}${esc(t('play.openModsFolder'))}</button>
-                </div>
-              </section>`
-            : `
-              <section class="mods-toolbar">
-                <div class="mods-toolbar-left">
-                  <span class="mods-summary">${esc(summaryText)}</span>
-                  <div class="mods-search">
-                    ${icon('search')}
-                    <input type="search" id="mods-search" value="${esc(query)}" aria-label="${esc(t('mods.filterLabel'))}" placeholder="${esc(t('mods.filterPlaceholder'))}">
-                  </div>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" id="mods-dll-toggle" ${snap.dll_mods ? 'checked' : ''} ${busy ? 'disabled' : ''}>
-                  <span class="switch-label">${esc(t('mods.allowDll'))}</span>
-                </label>
-              </section>
-
-              <p class="mods-hint">${esc(t('mods.loadOrderHint'))}</p>
-
-              ${
-                visible.length === 0
-                  ? `<div class="card"><p class="dim">${esc(t('mods.noFilterMatch'))}</p></div>`
-                  : `<div class="mods-list" id="mods-list">
-                      ${visible.map((m) => modCard(m, topOrder.indexOf(m.folder), topOrder.length, filtering)).join('')}
-                    </div>`
-              }
-            `
-        }
+        ${activeTab === 'installed' ? installedTabHtml() : browseTabHtml()}
       </div>
       ${
         dropActive
@@ -523,13 +1006,14 @@ export async function render(el, ctx) {
             </div>`
           : ''
       }
+      ${detailModalHtml()}
       ${installModalHtml()}
     `;
 
     refreshIcons();
 
-    if (wasSearchFocused) {
-      const input = el.querySelector('#mods-search');
+    if (focusId) {
+      const input = el.querySelector(`#${focusId}`);
       if (input) {
         input.focus();
         if (selStart !== null && selEnd !== null) input.setSelectionRange(selStart, selEnd);
@@ -540,6 +1024,12 @@ export async function render(el, ctx) {
         input.focus();
         if (selStart !== null && selEnd !== null) input.setSelectionRange(selStart, selEnd);
       }
+    } else if (detailState) {
+      el.querySelector('#detail-close')?.focus();
+    } else if (pendingFocusSelector) {
+      const target = el.querySelector(pendingFocusSelector);
+      pendingFocusSelector = null;
+      target?.focus();
     }
 
     wire();
@@ -582,6 +1072,19 @@ export async function render(el, ctx) {
   }
 
   function wire() {
+    el.querySelectorAll('[data-mods-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.modsTab;
+        if (next === activeTab) return;
+        activeTab = next;
+        draw();
+        if (activeTab === 'browse' && !browseLoaded && !browseLoading) {
+          loadBrowse(true);
+        }
+      });
+    });
+
+    // Installed tab controls
     el.querySelector('#mods-install')?.addEventListener('click', (ev) => openInstallMenu(ev.currentTarget));
     el.querySelector('#mods-empty-install')?.addEventListener('click', (ev) => openInstallMenu(ev.currentTarget));
 
@@ -660,6 +1163,75 @@ export async function render(el, ctx) {
       det.addEventListener('toggle', () => {
         if (det.open) openDetails.add(det.dataset.details);
         else openDetails.delete(det.dataset.details);
+      });
+    });
+
+    // Browse tab controls
+    el.querySelector('#browse-search')?.addEventListener('input', (ev) => {
+      browseQuery = ev.target.value;
+      browseLoaded = false;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        if (isActive() && activeTab === 'browse') loadBrowse(true);
+      }, 350);
+    });
+    el.querySelector('#browse-search')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        clearTimeout(searchTimer);
+        loadBrowse(true);
+      }
+    });
+    el.querySelector('#browse-sort')?.addEventListener('change', (ev) => {
+      browseSort = ev.target.value;
+      loadBrowse(true);
+    });
+    el.querySelectorAll('[data-browse-src]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const src = btn.dataset.browseSrc;
+        if (src === browseSource) return;
+        browseSource = src;
+        loadBrowse(true);
+      });
+    });
+    el.querySelector('#browse-retry')?.addEventListener('click', () => {
+      if (browseItems.length === 0) loadBrowse(true);
+      else loadBrowse(false, browseRetryPage ?? browsePage);
+    });
+    el.querySelector('#browse-more')?.addEventListener('click', () => loadBrowse(false));
+    el.querySelectorAll('[data-browse-detail]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.browseDetail);
+        const item = browseItems[idx];
+        if (item) openModDetail(item, false, `[data-browse-detail="${idx}"]`);
+      });
+    });
+    el.querySelectorAll('[data-browse-install]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.browseInstall);
+        const item = browseItems[idx];
+        if (item) openModDetail(item, true, `[data-browse-install="${idx}"]`);
+      });
+    });
+
+    // Detail modal controls
+    el.querySelector('#detail-close')?.addEventListener('click', () => closeDetailModal());
+    el.querySelector('#detail-backdrop')?.addEventListener('click', (ev) => {
+      if (ev.target.id === 'detail-backdrop') closeDetailModal();
+    });
+    el.querySelector('#detail-backdrop')?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeDetailModal();
+      }
+    });
+    el.querySelector('#detail-open-url')?.addEventListener('click', () => {
+      const url = detailState?.detail?.item?.page_url || detailState?.item?.page_url;
+      if (url) api('open_external_url', { url }).catch((e) => toast(errText(e), 'error'));
+    });
+    el.querySelectorAll('[data-dl-file]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const file = detailState?.detail?.files?.[Number(btn.dataset.dlFile)];
+        if (file) startRemoteDownload(file);
       });
     });
 

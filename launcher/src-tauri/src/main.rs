@@ -17,6 +17,7 @@ mod lock;
 mod lsfg;
 mod manifest;
 mod memory;
+mod mod_browse;
 mod mod_install;
 mod mods;
 mod nup;
@@ -1048,6 +1049,44 @@ fn cancel_mod_install(session_id: String) {
 }
 
 #[tauri::command]
+async fn browse_mods(source: String, sort: String, query: String, page: u32) -> Result<mod_browse::BrowsePage, String> {
+    tauri::async_runtime::spawn_blocking(move || mod_browse::browse_mods(&source, &sort, &query, page)).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn mod_detail(source: String, id: String) -> Result<mod_browse::BrowseModDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || mod_browse::fetch_mod_detail(&source, &id)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_remote_mod(
+    app: AppHandle,
+    item: mod_browse::BrowseModItem,
+    file: mod_browse::BrowseFile,
+) -> Result<mod_install::InstallPreview, String> {
+    let cfg = load_config(&app);
+    let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
+    let mods_dir = game_dir.join("mods");
+    let app_ev = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        mod_browse::download_and_inspect(&mods_dir, &item, &file, |prog| {
+            let _ = app_ev.emit("mod-download-progress", prog);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Only HTTPS URLs can be opened.".into());
+    }
+    play::open_with_shell(Path::new(trimmed))
+}
+
+#[tauri::command]
 fn open_setup_log(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
@@ -1406,6 +1445,10 @@ fn main() {
             inspect_mod_source,
             install_staged_mods,
             cancel_mod_install,
+            browse_mods,
+            mod_detail,
+            download_remote_mod,
+            open_external_url,
             open_setup_log,
             check_update,
             update_status,

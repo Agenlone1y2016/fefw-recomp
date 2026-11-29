@@ -33,6 +33,26 @@ pub struct ConflictGroup {
     pub total_files: usize,
 }
 
+/// Maximum thumbnail file size loaded into the UI as a data URI (2 MiB).
+const MAX_THUMB_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ModSource {
+    /// "gamebanana" or "registry"
+    pub kind: String,
+    pub id: String,
+    #[serde(default)]
+    pub gamebanana_id: Option<String>,
+    #[serde(default)]
+    pub catalog_version: Option<String>,
+    #[serde(default)]
+    pub page_url: Option<String>,
+    #[serde(default)]
+    pub file_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct ModEntry {
     /// Relative path under `mods/` using forward slashes (e.g. `01-60fps` or `_04-camera`).
@@ -53,6 +73,10 @@ pub struct ModEntry {
     pub version: Option<String>,
     pub author: Option<String>,
     pub description: Option<String>,
+    /// Optional remote catalog origin recorded in `mod.json`.
+    pub source: Option<ModSource>,
+    /// Local thumbnail (`thumb.{jpg,jpeg,png,webp}` or `icon.*`) encoded as a `data:` URI.
+    pub thumb_data_url: Option<String>,
     /// True when this enabled mod has hook sites or ExeFS patches not reflected in the current build.
     pub needs_rebuild: bool,
     /// Validation error from `exefs/*.sites`, if any.
@@ -78,6 +102,48 @@ struct ModManifest {
     version: Option<String>,
     author: Option<String>,
     description: Option<String>,
+    source: Option<ModSource>,
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Loads `<mod>/thumb.{jpg,jpeg,png,webp}` or `icon.*` as a `data:` URI (capped at `MAX_THUMB_BYTES`).
+fn read_thumb_data_url(dir: &Path) -> Option<String> {
+    const NAMES: &[(&str, &str)] = &[
+        ("thumb.jpg", "image/jpeg"),
+        ("thumb.jpeg", "image/jpeg"),
+        ("thumb.png", "image/png"),
+        ("thumb.webp", "image/webp"),
+        ("icon.png", "image/png"),
+        ("icon.jpg", "image/jpeg"),
+        ("icon.jpeg", "image/jpeg"),
+        ("icon.webp", "image/webp"),
+    ];
+    for (file, mime) in NAMES {
+        let p = dir.join(file);
+        let Ok(meta) = fs::metadata(&p) else { continue };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMB_BYTES {
+            continue;
+        }
+        if let Ok(bytes) = fs::read(&p) {
+            return Some(format!("data:{mime};base64,{}", base64_encode(&bytes)));
+        }
+    }
+    None
 }
 
 struct DiscoveredMod {
@@ -351,6 +417,8 @@ pub fn list_mods(game_dir: &Path, setup_paths: Option<&Paths>) -> ModsSnapshot {
             version: non_empty(manifest.version),
             author: non_empty(manifest.author),
             description: non_empty(manifest.description),
+            source: manifest.source,
+            thumb_data_url: read_thumb_data_url(&dm.path),
             needs_rebuild,
             sites_error,
             overridden_by: Vec::new(),
