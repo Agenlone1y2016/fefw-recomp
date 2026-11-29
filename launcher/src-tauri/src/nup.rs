@@ -233,6 +233,48 @@ impl Extractor<'_> {
     }
 }
 
+fn chosen_romfs_package(nup: &Nup) -> Option<usize> {
+    // Matches runtime/src/core/nup.cpp: highest update with a RomFS, else base game with a RomFS.
+    nup.packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.kind == KIND_UPDATE && p.romfs_dir != NO_DIR && (p.romfs_dir as usize) < nup.dirs.len())
+        .max_by_key(|(_, p)| p.version)
+        .or_else(|| {
+            nup.packages.iter().enumerate().find(|(_, p)| p.kind == KIND_BASE && p.romfs_dir != NO_DIR && (p.romfs_dir as usize) < nup.dirs.len())
+        })
+        .map(|(i, _)| i)
+}
+
+fn dir_file_count(nup: &Nup, d: u32, depth: u32) -> Result<u64, String> {
+    if depth > 64 {
+        return Err("The .nup folder tree is too deep.".into());
+    }
+    let dir = nup.dirs.get(d as usize).ok_or("The .nup refers to a folder that does not exist.")?;
+    let dc = nup.dirs.len() as u32;
+    let mut count = 0u64;
+    for slot in dir.first_child..dir.first_child.saturating_add(dir.child_count) {
+        let id = *nup.children.get(slot as usize).ok_or("The .nup folder listing is out of bounds.")?;
+        if id < dc {
+            count = count.saturating_add(dir_file_count(nup, id, depth + 1)?);
+        } else {
+            if (id - dc) as usize >= nup.files.len() {
+                return Err("The .nup refers to a file that does not exist.".into());
+            }
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// Counts the files in the chosen RomFS tree of a `.nup` package without unpacking it.
+pub fn romfs_file_count(nup_path: &Path) -> Result<u64, String> {
+    let mut file = File::open(nup_path).map_err(|e| format!("cannot open {}: {}", nup_path.display(), e))?;
+    let nup = parse(&mut file)?;
+    let idx = chosen_romfs_package(&nup).ok_or("This .nup has no RomFS in it.")?;
+    dir_file_count(&nup, nup.packages[idx].romfs_dir, 0)
+}
+
 fn uuid_hex(u: &[u8; 16]) -> String {
     u.iter().map(|b| format!("{:02x}", b)).collect()
 }
@@ -261,17 +303,7 @@ pub fn extract(nup_path: &Path, out: &Path, progress: &mut dyn FnMut(u64, u64, &
         return Err("This .nup has no base game or update in it.".into());
     }
 
-    // Matches runtime/src/core/nup.cpp: highest update with a RomFS, else base game with a RomFS.
-    let chosen_idx = nup
-        .packages
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.kind == KIND_UPDATE && p.romfs_dir != NO_DIR && (p.romfs_dir as usize) < nup.dirs.len())
-        .max_by_key(|(_, p)| p.version)
-        .or_else(|| {
-            nup.packages.iter().enumerate().find(|(_, p)| p.kind == KIND_BASE && p.romfs_dir != NO_DIR && (p.romfs_dir as usize) < nup.dirs.len())
-        })
-        .map(|(i, _)| i);
+    let chosen_idx = chosen_romfs_package(&nup);
 
     let mut ex = Extractor { nup: &nup, src: BufReader::with_capacity(1 << 20, file), done: 0, total: 0, progress, cancel };
     // Only use direct .nup RomFS mode when:

@@ -96,7 +96,7 @@ in Desktop Mode, or with the plugin's **Build the game**.
 - 16 GB of RAM and about 30 GB of free disk space
 - Your own decrypted dump of the game at update **131072**, in one of these forms:
   - a folder with `exefs\` and `romfs\`
-  - a dump folder with `base\` and `updates\<version>\`
+  - a dump folder with `base\` and `updates\<version>\` (with `updates\<version>\romfs\` already containing the full merged RomFS, base + update)
   - a [`.nup`](https://github.com/a55uka/nup) package
 
 <details>
