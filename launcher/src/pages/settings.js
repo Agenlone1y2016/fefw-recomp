@@ -19,6 +19,8 @@ const switchOn = (x) => !['0', 'false', 'off', 'no'].includes(lowerOf(x));
 const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
 const fwd = (s) => String(s ?? '').trim().replace(/\\/g, '/');
 
+const wideAspect = (w, h) => w > 0 && h > 0 && w * 9 > h * 16 * 1.01;
+
 /** Whether an [fefw] output value can be wider than 16:9 (so [fefw] ultrawide has an effect). */
 function outputAllowsUltrawide(raw) {
   const s = lowerOf(raw);
@@ -26,24 +28,53 @@ function outputAllowsUltrawide(raw) {
   if (s === 'window') return true;
   const m = s.match(/^(\d+)x(\d+)$/);
   if (!m) return false;
-  const w = Number(m[1]), h = Number(m[2]);
-  return w > 0 && h > 0 && w * 9 > h * 16 * 1.01;
+  return wideAspect(Number(m[1]), Number(m[2]));
 }
 
-/** Output pixel dimensions for the Render scale live readout, or null when dynamic/unknown. */
-function outputPixels(output, windowMode, windowSize) {
+/** Output pixel dimensions as the runtime fits them (fefw_res.cpp: window_output + res_fit_output), or null when dynamic/unknown. */
+function outputPixels(output, windowMode, windowSize, ultrawide, { handheld = false, wideMaxW = 5120 } = {}) {
   const s = lowerOf(output);
-  if (s === '720p') return [1280, 720];
-  if (s === '1080p') return [1920, 1080];
-  if (s === '1440p' || s === 'console' || !s) return [2560, 1440];
-  if (s === '2160p' || s === '4k') return [3840, 2160];
-  if (s === 'window') {
+  const wide = ultrawide !== false;
+  let w = 0, h = 0;
+  if (s === '720p') { w = 1280; h = 720; }
+  else if (s === '1080p') { w = 1920; h = 1080; }
+  else if (s === '1440p' || (!handheld && (s === 'console' || !s))) { w = 2560; h = 1440; }
+  else if (s === '2160p' || s === '4k') { w = 3840; h = 2160; }
+  else if (s === 'window') {
     if (windowMode !== 'windowed') return null;
     const m = lowerOf(windowSize).match(/^(\d+)x(\d+)$/);
-    return m ? [Number(m[1]), Number(m[2])] : null;
+    if (!m) return null;
+    const pw = Number(m[1]), ph = Number(m[2]);
+    if (pw <= 0 || ph <= 0) return null;
+    if (wide && wideAspect(pw, ph)) {
+      w = pw & ~1;
+      h = ph & ~1;
+    } else {
+      const fw = Math.min(pw, Math.floor((ph * 16) / 9));
+      const fh = Math.floor((fw * 9) / 16);
+      w = fw & ~1;
+      h = fh & ~1;
+    }
+  } else {
+    const m = s.match(/^(\d+)x(\d+)$/);
+    if (!m) return null;
+    w = Number(m[1]);
+    h = Number(m[2]);
+    if (w < 64 || h < 64) return null;
+    if (wide && w * 9 * 1.01 < h * 16) h = Math.floor((w * 9) / 16) & ~1;
   }
-  const m = s.match(/^(\d+)x(\d+)$/);
-  return m ? [Number(m[1]), Number(m[2])] : null;
+  // res_fit_output()
+  if (!wide || !wideAspect(w, h)) {
+    w = Math.min(w, 3840);
+    h = Math.min(h, 2160);
+  } else {
+    const scale = Math.min(1.0, wideMaxW / w, 2160 / h);
+    if (scale < 1.0) {
+      w = 2 * Math.round((w * scale) / 2);
+      h = 2 * Math.round((h * scale) / 2);
+    }
+  }
+  return w > 0 && h > 0 ? [w, h] : null;
 }
 
 function normalizeNumChoice(raw, zeroTo) {
@@ -89,8 +120,8 @@ const TABS = [
       {
         title: 'settings.sec.resolution', icon: 'monitor', file: 'game',
         fields: [
-          { id: 'output', type: 'select', label: 'settings.output.label', sec: 'fefw', key: 'output', def: '1440p',
-            normalize: (v) => { const l = lowerOf(v); return l === 'console' ? '1440p' : l === '4k' ? '2160p' : l; },
+          { id: 'output', type: 'select', label: 'settings.output.label', sec: 'fefw', key: 'output', def: '1440p', handheldDef: 'console',
+            normalize: (v, hh) => { const l = lowerOf(v); return l === 'console' && !hh ? '1440p' : l === '4k' ? '2160p' : l; },
             options: [['720p', '720p'], ['1080p', '1080p'], ['1440p', 'settings.output.1440p'], ['2160p', '2160p (4K)'],
               ['2560x1080', 'settings.output.uw2560'], ['3440x1440', 'settings.output.uw3440'], ['5120x1440', 'settings.output.uw5120'],
               ['window', 'settings.output.window']],
@@ -161,8 +192,8 @@ const TABS = [
       {
         title: 'settings.sec.detail', icon: 'layers', file: 'game',
         fields: [
-          { id: 'shadow_size', type: 'select', label: 'settings.shadowSize.label', sec: 'fefw', key: 'shadow_size', def: '2048',
-            normalize: (v) => normalizeNumChoice(v, '2048'),
+          { id: 'shadow_size', type: 'select', label: 'settings.shadowSize.label', sec: 'fefw', key: 'shadow_size', def: '2048', handheldDef: '0',
+            normalize: (v, hh) => normalizeNumChoice(v, hh ? undefined : '2048'),
             options: [['1024', '1024'], ['2048', 'settings.shadowSize.console'], ['4096', '4096'], ['8192', '8192']],
             hint: 'settings.shadowSize.hint' },
           // the game's own graphics data, edited as it loads (games/fefw/fefw_detail.cpp)
@@ -181,8 +212,8 @@ const TABS = [
       {
         id: 'gfx_advanced', collapsible: true, title: 'settings.sec.advanced', icon: 'sliders-horizontal', file: 'game',
         fields: [
-          { id: 'quality', type: 'select', label: 'settings.quality.label', sec: 'fefw', key: 'quality', def: 'docked',
-            normalize: (v) => { const l = lowerOf(v); return l === 'console' ? 'docked' : l; },
+          { id: 'quality', type: 'select', label: 'settings.quality.label', sec: 'fefw', key: 'quality', def: 'docked', handheldDef: 'console',
+            normalize: (v, hh) => { const l = lowerOf(v); return l === 'console' && !hh ? 'docked' : l; },
             options: [['docked', 'settings.quality.docked'], ['handheld', 'settings.quality.handheld']],
             hint: 'settings.quality.hint' },
           { id: 'npc_distance', type: 'select', label: 'settings.npcDistance.label', sec: 'fefw', key: 'npc_distance', def: '1',
@@ -333,11 +364,11 @@ const PRESETS = [
 
 /** The preset the fields hold now ('' = Custom), compared by meaning as the runtime reads them. A fixed [fefw] render size (fixed) wins over
  *  render_ratio, so with one in the file no preset is in force until a picked preset or render scale clears it on Save. */
-const presetOf = (m, fixed) => {
+const presetOf = (m, fixed, handheld = false) => {
   if (fixed && !m.preset) return '';
   const ratio = Number(m.render_ratio) === 0 ? 0.5 : Number(m.render_ratio);
-  const shadow = Number(m.shadow_size) === 0 ? 2048 : Number(m.shadow_size);
-  const qual = lowerOf(m.quality) === 'console' ? 'docked' : lowerOf(m.quality);
+  const shadow = !handheld && Number(m.shadow_size) === 0 ? 2048 : Number(m.shadow_size);
+  const qual = !handheld && lowerOf(m.quality) === 'console' ? 'docked' : lowerOf(m.quality);
   const hit = PRESETS.find(([, , v]) => ratio === Number(v.render_ratio) && shadow === Number(v.shadow_size)
     && qual === v.quality
     && ['reflections', 'crowd_detail', 'scenery_detail'].every((k) => lowerOf(m[k]) === v[k])
@@ -388,6 +419,9 @@ export async function render(el, ctx) {
   };
   const keyOf = (f, k) => (f.file === 'config' ? k : `${f.sec}.${k}`);
   const get = (f, k, def) => files[f.file][keyOf(f, k)] ?? def;
+  const handheldMode = lowerOf(files.game['am.operation_mode']) === 'handheld';
+  const rtOverflowRaw = Number(files.game['fefw.rt_pool_overflow_mb']);
+  const rtOverflowMb = files.game['fefw.rt_pool_overflow_mb'] !== undefined && Number.isFinite(rtOverflowRaw) ? rtOverflowRaw : 3072;
   let fixedRender = String(files.game['fefw.render'] ?? '').trim();
   const readCustomFpsLimit = () => {
     for (const k of ['display.fps_limit', 'display.fps_cap']) {
@@ -413,8 +447,9 @@ export async function render(el, ctx) {
   // ----- model: one UI value per field -----
   const READ = {
     select: (f) => {
-      const raw = get(f, f.key, f.def);
-      const v = f.normalize ? f.normalize(raw) : raw;
+      const def = handheldMode && f.handheldDef !== undefined ? f.handheldDef : f.def;
+      const raw = get(f, f.key, def);
+      const v = f.normalize ? f.normalize(raw, handheldMode) : raw;
       return f.unsupported?.includes(lowerOf(v)) ? f.def : v;
     },
     toggle: (f) => (f.off !== undefined ? ![f.off, '0', 'false', 'no'].includes(lowerOf(get(f, f.key, f.def))) : truthy(get(f, f.key, f.def))),
@@ -500,7 +535,7 @@ export async function render(el, ctx) {
     number: (f, x) => `<input type="number" id="f-${f.id}" data-f="${f.id}" min="${f.min}" max="${f.max}" value="${esc(x)}" ${dis(f)}>`,
     path: (f, x) => `<input type="text" id="f-${f.id}" data-f="${f.id}" spellcheck="false" placeholder="${esc(placeholderOf(f))}" value="${esc(x)}" ${dis(f)}><button class="btn" data-browse="${f.id}" ${dis(f)}>${icon('folder-open')}${esc(t('common.browse'))}</button>`,
     preset: (f) => {
-      const cur = presetOf(model, !!fixedRender);
+      const cur = presetOf(model, !!fixedRender, handheldMode);
       const custom = cur ? '' : `<option value="" selected disabled>${esc(t('settings.preset.custom'))}</option>`;
       return `<select id="f-${f.id}" data-f="${f.id}" ${dis(f)}>${custom}${PRESETS.map(([v, l]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${esc(t(l))}</option>`).join('')}</select>`;
     },
@@ -516,13 +551,18 @@ export async function render(el, ctx) {
 
   /** Live internal → output resolution readout for Render scale. */
   const renderReadoutHtml = () => {
-    const px = outputPixels(model.output, model.window_mode, model.size);
+    const wideMaxW = !handheldMode && rtOverflowMb >= 2048 ? 5120 : 3840;
+    const px = outputPixels(model.output, model.window_mode, model.size, model.ultrawide, { handheld: handheldMode, wideMaxW });
     if (!px) return '';
     const [ow, oh] = px;
     const raw = Number(model.render_ratio);
     const ratio = !Number.isFinite(raw) || raw <= 0 ? 0.5 : Math.abs(raw - 0.33) < 0.006 ? 1 / 3 : Math.abs(raw - 0.67) < 0.006 ? 2 / 3 : clamp(raw, 0.25, 1.0);
-    const rw = 2 * Math.round((ow * ratio) / 2);
-    const rh = 2 * Math.round((oh * ratio) / 2);
+    let rw = clamp(2 * Math.round((ow * ratio) / 2), 64, ow);
+    let rh = clamp(2 * Math.round((oh * ratio) / 2), 64, oh);
+    if (rtOverflowMb <= 0 && ow * oh > 2560 * 1440 && (rw > Math.floor((ow + 1) / 2) || rh > Math.floor((oh + 1) / 2))) {
+      rw = Math.floor((ow + 1) / 2);
+      rh = Math.floor((oh + 1) / 2);
+    }
     return `<span class="hint">${esc(t('settings.renderRatio.readout', { rw, rh, ow, oh }))}</span>`;
   };
 
@@ -710,8 +750,12 @@ export async function render(el, ctx) {
   let lastFiles = null;
   async function checkFiles() {
     const seq = ++checkSeq;
-    const r = await api('upscaler_files', { fsrDir: fwd(model.fsr_dll || ''), dlssDir: fwd(model.dlss_dll || ''), xessDir: fwd(model.xess_dll || '') })
-      .catch(() => null);
+    const r = await api('upscaler_files', {
+      fsrDir: fwd(model.fsr_dll || ''),
+      dlssDir: fwd(model.dlss_dll || ''),
+      xessDir: fwd(model.xess_dll || ''),
+      frameGenDir: fwd(files.game['dlss.frame_gen_dll'] || ''),
+    }).catch(() => null);
     if (seq !== checkSeq || !r) return;
     lastFiles = r;
     const line = (name, x) => `${t(name)}: ${x.found ? t('settings.files.found', { detail: x.detail }) : t('settings.files.notFound', { detail: fileDetail(x.detail) })}`;
@@ -851,17 +895,18 @@ export async function render(el, ctx) {
       box.innerHTML = fetchHtml(which);
       box.querySelectorAll('[data-fetch-ask]').forEach((b) => b.addEventListener('click', () => { fetchAsk = { box: which, kind: b.dataset.fetchAsk }; drawFetch(); }));
       box.querySelector('[data-fetch-no]')?.addEventListener('click', () => { fetchAsk = null; drawFetch(); });
-      box.querySelector('[data-fetch-go]')?.addEventListener('click', (ev) => startFetch(ev.currentTarget.dataset.fetchGo));
+      box.querySelector('[data-fetch-go]')?.addEventListener('click', (ev) => startFetch(ev.currentTarget.dataset.fetchGo, which));
       box.querySelector('[data-fetch-stop]')?.addEventListener('click', () => api('cancel_fetch'));
     });
     refreshIcons();
   }
 
-  async function startFetch(kind) {
+  async function startFetch(kind, which = '') {
     fetchAsk = null;
     try {
       // into the folder set for this upscaler, as the file check above looks there first
-      const dir = kind === 'fsr' ? model.fsr_dll : kind === 'xess' ? model.xess_dll : model.dlss_dll;
+      const fgOverride = which === 'inline-fsr-fg' ? files.game['dlss.frame_gen_dll'] : '';
+      const dir = kind === 'fsr' ? (fgOverride || model.fsr_dll) : kind === 'xess' ? model.xess_dll : model.dlss_dll;
       await api('fetch_upscaler', { kind, dir: fwd(dir || '') });
     } catch (e) {
       toast(errText(e), 'error');

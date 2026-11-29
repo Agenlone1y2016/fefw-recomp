@@ -55,18 +55,21 @@ inline bool on(const std::string& v) {
     const std::string l = lower(v);
     return !(l == "0" || l == "false" || l == "off" || l == "no");
 }
-// Compares by meaning: render_ratio (0 == 0.5), shadow_size (0 == 2048), quality (console == docked), ambient_occlusion as a switch, the rest as text.
-inline bool same(int key, const std::string& have, const char* want) {
+// Compares by meaning: render_ratio (0 == 0.5), shadow_size (0 == 2048 when docked), quality (console == docked when docked),
+// ambient_occlusion as a switch, the rest as text.
+inline bool same(int key, const std::string& have, const char* want, bool handheld = false) {
     if (key == 0) {
         const double a = std::atof(have.c_str()), b = std::atof(want);
         return (a == 0.0 ? 0.5 : a) == (b == 0.0 ? 0.5 : b);
     }
     if (key == 1) {
         const double a = std::atof(have.c_str()), b = std::atof(want);
+        if (handheld) return a == b;
         return (a == 0.0 ? 2048.0 : a) == (b == 0.0 ? 2048.0 : b);
     }
     if (key == 2) {
         const std::string a = lower(have), b = lower(want);
+        if (handheld) return a == b;
         return (a == "console" ? "docked" : a) == (b == "console" ? "docked" : b);
     }
     if (key == 4) return on(have) == (want[0] == '1');
@@ -78,11 +81,12 @@ inline bool same(int key, const std::string& have, const char* want) {
 // force; picking a preset clears it.
 inline int graphics_preset_current() {
     if (!config_get_str("fefw", "render", "").empty()) return -1;
+    const bool handheld = preset_detail::lower(config_get_str("am", "operation_mode", "docked")) == "handheld";
     std::string have[kPresetKeyCount];
     for (int k = 0; k < kPresetKeyCount; ++k) have[k] = config_get_str("fefw", kPresetKeys[k], kPresetDefaults[k]);
     for (int i = 0; i < kGraphicsPresetCount; ++i) {
         bool all = true;
-        for (int k = 0; k < kPresetKeyCount && all; ++k) all = preset_detail::same(k, have[k], kGraphicsPresets[i].values[k]);
+        for (int k = 0; k < kPresetKeyCount && all; ++k) all = preset_detail::same(k, have[k], kGraphicsPresets[i].values[k], handheld);
         if (all) return i;
     }
     return -1;

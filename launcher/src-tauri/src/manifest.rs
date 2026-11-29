@@ -73,15 +73,22 @@ fn meaning(v: &str) -> String {
     }
 }
 
+/// Whether fefw.ini explicitly requests handheld operation mode.
+fn handheld_mode(ini: &Ini) -> bool {
+    ini.get("am", "operation_mode").is_some_and(|v| v.trim().eq_ignore_ascii_case("handheld"))
+}
+
 /// Normalises equivalent legacy/console values so existing fefw.ini files match the deduplicated choices and presets.
-fn canonical(key: &str, v: &str) -> String {
+/// When [am] operation_mode = handheld, console-owned output, shadow_size and quality use the handheld config rather than docked,
+/// so they are kept distinct from docked values.
+fn canonical(key: &str, v: &str, handheld: bool) -> String {
     let m = meaning(v);
     match (key, m.as_str()) {
-        ("fefw/output", "console") => "1440p".into(),
+        ("fefw/output", "console") if !handheld => "1440p".into(),
         ("fefw/output", "4k") => "2160p".into(),
         ("fefw/render_ratio", "0") => "0.5".into(),
-        ("fefw/shadow_size", "0") => "2048".into(),
-        ("fefw/quality", "console") => "docked".into(),
+        ("fefw/shadow_size", "0") if !handheld => "2048".into(),
+        ("fefw/quality", "console") if !handheld => "docked".into(),
         ("dlss/upscaler", "fsr") => "fsr3".into(),
         ("dlss/frame_gen", "1" | "2" | "dlssg") => "dlss".into(),
         ("dlss/frame_gen", "3" | "fsr") => "fsr3".into(),
@@ -102,14 +109,15 @@ pub fn current<'a>(s: &'a Setting, ini: &Ini) -> Option<&'a Choice> {
     if fixed_render(s, ini) {
         return None;
     }
+    let handheld = handheld_mode(ini);
     let held = |key: &str| {
         let (section, name) = split(key);
-        canonical(key, &ini.get(section, name).or_else(|| s.defaults.get(key).cloned()).unwrap_or_default())
+        canonical(key, &ini.get(section, name).or_else(|| s.defaults.get(key).cloned()).unwrap_or_default(), handheld)
     };
     s.choices.iter().find(|c| {
         c.set.iter().all(|(key, value)| {
             let now = if key == "fefw/fps60" && c.set.contains_key("fefw/fps120") && held("fefw/fps120") == "1" { "0".into() } else { held(key) };
-            now == canonical(key, value)
+            now == canonical(key, value, handheld)
         })
     })
 }
@@ -213,6 +221,27 @@ mod tests {
         pick(preset, "High", &mut ini);
         assert_eq!((held(preset, &ini), ini.get("fefw", "render").as_deref()), (Some("High"), Some("")));
         assert_eq!(ini.get("fefw", "output").as_deref(), Some("1080p"));
+    }
+
+    #[test]
+    fn handheld_operation_mode_keeps_console_values_distinct_from_docked() {
+        let all = shipped();
+        let mut ini = Ini::parse("[am]\noperation_mode = handheld\n");
+        // In handheld mode, unset/console output, shadow_size and quality use handheld configs, not docked overrides
+        assert_eq!(held(setting(&all, "output"), &ini), None);
+        assert_eq!(held(setting(&all, "shadow_size"), &ini), None);
+        assert_eq!(held(setting(&all, "quality"), &ini), None);
+        assert_eq!(held(setting(&all, "preset"), &ini), None);
+        // Selecting Docked (console) / 1440p / 2048 writes the explicit docked values and reads them back
+        pick(setting(&all, "quality"), "Docked (console)", &mut ini);
+        assert_eq!(ini.get("fefw", "quality").as_deref(), Some("docked"));
+        assert_eq!(held(setting(&all, "quality"), &ini), Some("Docked (console)"));
+        pick(setting(&all, "output"), "1440p (console)", &mut ini);
+        assert_eq!(ini.get("fefw", "output").as_deref(), Some("1440p"));
+        assert_eq!(held(setting(&all, "output"), &ini), Some("1440p (console)"));
+        pick(setting(&all, "shadow_size"), "2048 (console)", &mut ini);
+        assert_eq!(ini.get("fefw", "shadow_size").as_deref(), Some("2048"));
+        assert_eq!(held(setting(&all, "shadow_size"), &ini), Some("2048 (console)"));
     }
 
     #[test]

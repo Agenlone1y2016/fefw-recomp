@@ -114,9 +114,9 @@
             "help": "Sets render scale, shadows, detail, and effect profile together. Output resolution and upscaler stay as set.",
             "group": "Graphics",
             "defaults": {
-                "fefw/render_ratio": "0.5",
-                "fefw/shadow_size": "2048",
-                "fefw/quality": "docked",
+                "fefw/render_ratio": "0",
+                "fefw/shadow_size": "0",
+                "fefw/quality": "console",
                 "fefw/reflections": "full",
                 "fefw/ambient_occlusion": "1",
                 "fefw/crowd_detail": "full",
@@ -220,7 +220,7 @@
             "help": "3D render size per side as a share of the output resolution; the upscaler fills in the rest.",
             "group": "Graphics",
             "defaults": {
-                "fefw/render_ratio": "0.5"
+                "fefw/render_ratio": "0"
             },
             "choices": [
                 {
@@ -273,7 +273,7 @@
             "help": "The size the game draws its picture, UI, and effects at.",
             "group": "Display",
             "defaults": {
-                "fefw/output": "1440p"
+                "fefw/output": "console"
             },
             "choices": [
                 {
@@ -420,7 +420,7 @@
             "group": "Detail",
             "advanced": true,
             "defaults": {
-                "fefw/shadow_size": "2048"
+                "fefw/shadow_size": "0"
             },
             "choices": [
                 {
@@ -558,7 +558,7 @@
             "group": "Detail",
             "advanced": true,
             "defaults": {
-                "fefw/quality": "docked"
+                "fefw/quality": "console"
             },
             "choices": [
                 {
