@@ -94,6 +94,7 @@ std::atomic<uint64_t> g_lazy_faults{0}, g_lazy_bytes{0};
 std::atomic<uint64_t> g_lazy_raced{0};    // faults on a page another thread committed first (the access ran again)
 std::atomic<uint64_t> g_heap_epoch{0};    // bumped by every change of the table, inside the change's OsWriteScope
 std::atomic<bool> g_wine_section_ok{false};  // set by the Vulkan back end after probing section-alias host imports under Wine
+std::atomic<RestrictHook> g_restrict_hook{nullptr};
 struct Alias {
     uint64_t size;
     uint64_t offset;                      // section offset of the first byte of the view
@@ -451,6 +452,17 @@ bool reserve_fixed(uint64_t addr, uint64_t size, const char* tag) {
 }
 
 bool release_fixed(uint64_t addr) {
+    uint64_t size = 0;
+    {
+        std::lock_guard lk(g_fixed_mu);
+        auto it = g_fixed.find(addr);
+        if (it == g_fixed.end()) {
+            NXLOG_W(kTag, "release %llx: no reservation of this module starts there", static_cast<unsigned long long>(addr));
+            return false;
+        }
+        size = it->second.size;
+    }
+    if (size && !prepare_host_restrict(addr, size)) return false;
     std::lock_guard lk(g_fixed_mu);
     auto it = g_fixed.find(addr);
     if (it == g_fixed.end()) {
@@ -485,6 +497,7 @@ bool decommit(uint64_t addr, uint64_t size) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
+    if (!prepare_host_restrict(start, end - start)) return false;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);
     if (!VirtualFree(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start), MEM_DECOMMIT)) {
         DWORD e = GetLastError();
@@ -499,6 +512,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
     uint64_t start = 0, end = 0;
     if (!page_span(addr, size, &start, &end)) return false;
     if (start == end) return true;
+    if ((p == Prot::None || p == Prot::R || p == Prot::RX) && !prepare_host_restrict(start, end - start)) return false;
     const DWORD np = protect_of(p);
     const ww::OsWriteScope wws(reinterpret_cast<void*>(start), end - start);   // pages the write tracker armed get this protection, not its own
     {   // heap: the page table says whether every page is committed, so one VirtualProtect does it (no VirtualQuery over the view)
@@ -599,6 +613,12 @@ bool is_mapped(uint64_t addr, uint64_t size) {
 
 void set_wine_section_supported(bool ok) { g_wine_section_ok.store(ok, std::memory_order_release); }
 bool wine_section_supported() { return g_wine_section_ok.load(std::memory_order_acquire); }
+void set_restrict_hook(RestrictHook fn) { g_restrict_hook.store(fn, std::memory_order_release); }
+bool prepare_host_restrict(uint64_t addr, uint64_t size) {
+    if (!size) return true;
+    const RestrictHook fn = g_restrict_hook.load(std::memory_order_acquire);
+    return fn ? fn(addr, size) : true;
+}
 
 bool heap_create(uint64_t reserve_bytes) {
     if (!initialised() && !init()) return false;
@@ -786,6 +806,7 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
         start = offset & ~(kPage - 1);
         end = align_up(offset + size, kPage);
     }
+    if (!prepare_host_restrict(kHeapBase + start, end - start)) return false;
     const ww::OsWriteScope wws(reinterpret_cast<void*>(kHeapBase + start), end - start);   // before g_heap_mu, as in heap_commit
     std::lock_guard lk(g_heap_mu);
     if (!g_heap_size || end > g_heap_size) return false;   // the heap went away meanwhile

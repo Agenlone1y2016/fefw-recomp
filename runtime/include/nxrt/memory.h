@@ -63,6 +63,14 @@ bool is_mapped(uint64_t addr, uint64_t size);                // every byte of th
 // Without a section there are no alias or private views (heap_alias / heap_private_view return 0 / nullptr).
 void set_wine_section_supported(bool ok);
 bool wine_section_supported();
+// Hook called before host pages in [addr, addr + size) lose read/write access (VirtualProtect to PAGE_NOACCESS / PAGE_READONLY,
+// or VirtualFree MEM_DECOMMIT / MEM_RELEASE). Without a section heap (Wine/RADV), GPU pools imported directly at their primary
+// heap address via VK_EXT_external_memory_host cannot tolerate non-RW pages (Linux hmm_range_fault returns -EPERM on the next
+// vkQueueSubmit2); the NVN back end registers a hook here to drain and retire overlapping direct imports first.
+// Returns true when no direct GPU import covers the range afterwards, false if an active one still overlaps.
+using RestrictHook = bool (*)(uint64_t addr, uint64_t size);
+void set_restrict_hook(RestrictHook fn);
+bool prepare_host_restrict(uint64_t addr, uint64_t size);
 bool heap_create(uint64_t reserve_bytes);       // 0 = use the configured size; a second call is ignored
 bool heap_exists();
 bool heap_has_section();                        // false: private memory, no other views of the heap pages

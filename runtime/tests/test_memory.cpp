@@ -747,3 +747,97 @@ NXTEST(heap_protect_cycle_is_fast_with_full_heap) {
     CHECK_MSG(ms < 2000, "50 protect cycles on a 256 MiB committed heap took " + std::to_string(ms) + " ms");
     mem::shutdown();
 }
+
+NXTEST(restrict_hook_runs_before_protect_decommit_and_release) {
+    mem::shutdown();
+    CHECK(mem::init());
+    CHECK(mem::heap_create(kHeapSmall));
+    CHECK(mem::heap_commit(0, 2 * kPg));
+
+    static uint64_t g_hook_addr = 0, g_hook_size = 0;
+    static int g_hook_calls = 0;
+    static bool g_hook_saw_rw = false;
+    g_hook_addr = g_hook_size = 0;
+    g_hook_calls = 0;
+    g_hook_saw_rw = false;
+
+    mem::set_restrict_hook([](uint64_t addr, uint64_t size) -> bool {
+        g_hook_addr = addr;
+        g_hook_size = size;
+        ++g_hook_calls;
+        g_hook_saw_rw = touch(addr, true);
+        return true;
+    });
+
+    const uint64_t p0 = mem::kHeapBase;
+    CHECK(mem::protect(p0, kPg, mem::Prot::None));
+    CHECK_EQ(g_hook_calls, 1);
+    CHECK_EQ(g_hook_addr, p0);
+    CHECK_EQ(g_hook_size, kPg);
+    CHECK(g_hook_saw_rw);
+
+    // Restoring RW must not invoke the restrict hook.
+    CHECK(mem::protect(p0, kPg, mem::Prot::RW));
+    CHECK_EQ(g_hook_calls, 1);
+
+    // Read-only drops write permission and must invoke the hook while still writable.
+    g_hook_saw_rw = false;
+    CHECK(mem::protect(p0, kPg, mem::Prot::R));
+    CHECK_EQ(g_hook_calls, 2);
+    CHECK(g_hook_saw_rw);
+    CHECK(mem::protect(p0, kPg, mem::Prot::RW));
+
+    // heap_decommit invokes the hook before making pages PAGE_NOACCESS.
+    g_hook_saw_rw = false;
+    CHECK(mem::heap_decommit(kPg, kPg));
+    CHECK_EQ(g_hook_calls, 3);
+    CHECK_EQ(g_hook_addr, mem::kHeapBase + kPg);
+    CHECK_EQ(g_hook_size, kPg);
+    CHECK(g_hook_saw_rw);
+
+    // Plain fixed reservation: decommit and release_fixed both invoke the hook.
+    const uint64_t fixed = mem::kMainBase + (64ull << 20);
+    CHECK(mem::reserve_fixed(fixed, kGr, "restrict-test"));
+    CHECK(mem::commit(fixed, kPg, mem::Prot::RW));
+    g_hook_saw_rw = false;
+    CHECK(mem::decommit(fixed, kPg));
+    CHECK_EQ(g_hook_calls, 4);
+    CHECK_EQ(g_hook_addr, fixed);
+    CHECK_EQ(g_hook_size, kPg);
+    CHECK(g_hook_saw_rw);
+
+    CHECK(mem::release_fixed(fixed));
+    CHECK_EQ(g_hook_calls, 5);
+    CHECK_EQ(g_hook_addr, fixed);
+    CHECK_EQ(g_hook_size, kGr);
+
+    // When the hook refuses (e.g. an active direct GPU pool still covers the range), the page restriction must fail and leave pages RW.
+    static bool g_hook_allow = true;
+    g_hook_allow = false;
+    mem::set_restrict_hook([](uint64_t addr, uint64_t size) -> bool {
+        g_hook_addr = addr;
+        g_hook_size = size;
+        ++g_hook_calls;
+        g_hook_saw_rw = touch(addr, true);
+        return g_hook_allow;
+    });
+    CHECK(!mem::protect(p0, kPg, mem::Prot::None));
+    CHECK(touch(p0, true));
+    CHECK(!mem::protect(p0, kPg, mem::Prot::R));
+    CHECK(touch(p0, true));
+    CHECK(!mem::heap_decommit(0, kPg));
+    CHECK(touch(p0, true));
+
+    const uint64_t fixed2 = mem::kMainBase + (80ull << 20);
+    CHECK(mem::reserve_fixed(fixed2, kGr, "restrict-deny-test"));
+    CHECK(mem::commit(fixed2, kPg, mem::Prot::RW));
+    CHECK(!mem::decommit(fixed2, kPg));
+    CHECK(touch(fixed2, true));
+    CHECK(!mem::release_fixed(fixed2));
+    CHECK(touch(fixed2, true));
+    g_hook_allow = true;
+    CHECK(mem::release_fixed(fixed2));
+
+    mem::set_restrict_hook(nullptr);
+    mem::shutdown();
+}

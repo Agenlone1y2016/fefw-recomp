@@ -333,7 +333,12 @@ void map_memory(::Ctx* c) {
     ft::event(ft::zone_id("mm.commit"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
     std::memcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(src), size);
     ft::event(ft::zone_id("mm.memcpy"), tq0, ft::now_ns(), 0); tq0 = ft::now_ns();
-    if (!mem::protect(src, size, mem::Prot::None)) {
+    if (!mem::prepare_host_restrict(src, size)) {
+        // An active direct GPU import (Wine/RADV without section views) still covers src; leave host pages RW so amdgpu CS does not
+        // reject the next submission with -EPERM, while vm_set below still hides src from guest QueryMemory.
+        NXLOG_W(kTag, "MapMemory(dst %llx, src %llx, size %llx): active direct GPU pool still covers src; keeping host RW",
+                U(dst), U(src), U(size));
+    } else if (!mem::protect(src, size, mem::Prot::None)) {
         mem::decommit(dst, size);
         fail(c, "MapMemory (protect source)", kernel::kInvalidMemoryState, dst, src, size);
         return;
@@ -721,6 +726,10 @@ void unmap_physical_memory(::Ctx* c) {
                 fail(c, "UnmapPhysicalMemory (range holds other memory)", kernel::kInvalidMemoryState, addr, size, 0);
                 return;
             }
+    }
+    if (!mem::prepare_host_restrict(addr, size)) {
+        fail(c, "UnmapPhysicalMemory (active direct GPU pool)", kernel::kInvalidMemoryState, addr, size, 0);
+        return;
     }
     for (uint64_t g = addr & ~(kGranule - 1); g < end; g += kGranule) {
         auto it = g_phys.find(g);
