@@ -19,6 +19,7 @@ use crate::update::{curl, sha256_file};
 pub const GAMEBANANA_GAME_ID: u64 = 26274;
 pub const DEFAULT_REGISTRY_URL: &str = "https://raw.githubusercontent.com/metrist38/fefw-mods/main/index.json";
 const MAX_THUMB_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
 const PER_PAGE: u32 = 15;
 
 static NEXT_DL_DIR: AtomicU64 = AtomicU64::new(1);
@@ -28,6 +29,8 @@ pub struct BrowseModItem {
     /// "registry" or "gamebanana"
     pub source: String,
     pub id: String,
+    #[serde(default)]
+    pub gamebanana_id: Option<String>,
     pub name: String,
     pub author: String,
     pub version: Option<String>,
@@ -275,6 +278,7 @@ fn parse_gb_record(r: &Value) -> Option<BrowseModItem> {
 
     Some(BrowseModItem {
         source: "gamebanana".into(),
+        gamebanana_id: Some(id.clone()),
         id,
         name,
         author,
@@ -348,6 +352,7 @@ fn resolve_registry_item(m: &RegistryMod) -> Option<BrowseModItem> {
         let mut item = fetch_mod_detail("gamebanana", &gb_id.to_string()).ok()?.item;
         item.source = "registry".into();
         item.id = registry_mod_id(m);
+        item.gamebanana_id = Some(gb_id.to_string());
         if !m.name.trim().is_empty() {
             item.name = m.name.trim().to_string();
         }
@@ -366,6 +371,7 @@ fn resolve_registry_item(m: &RegistryMod) -> Option<BrowseModItem> {
     Some(BrowseModItem {
         source: "registry".into(),
         id,
+        gamebanana_id: None,
         name: m.name.clone(),
         author: if m.author.trim().is_empty() { "FEFW Community".into() } else { m.author.clone() },
         version: non_empty_str(m.version.as_deref()),
@@ -389,37 +395,32 @@ pub fn browse_mods(source: &str, sort: &str, query: &str, page: u32) -> BrowsePa
     let mut gamebanana_error = None;
     let mut featured_gb_ids = std::collections::HashSet::new();
 
-    // Featured registry items are returned on page 1 (and filtered/sorted locally).
-    if source == "all" || source == "registry" {
+    // Featured registry items are only fetched and resolved on page 1 (later pages avoid repeating profile requests;
+    // the frontend deduplicates newly appended GameBanana items against page 1 by gamebanana_id).
+    if (source == "all" || source == "registry") && page == 1 {
         match fetch_registry_mods() {
             Ok(regs) => {
-                let mut resolved = Vec::new();
-                for r in &regs {
-                    if let Some(item) = resolve_registry_item(r) {
-                        if let Some(gb_id) = r.gamebanana_id {
-                            featured_gb_ids.insert(gb_id.to_string());
-                        }
-                        if page == 1 {
-                            resolved.push(item);
-                        }
+                let mut resolved: Vec<BrowseModItem> = regs.iter().filter_map(resolve_registry_item).collect();
+                let q = query.trim().to_ascii_lowercase();
+                if !q.is_empty() {
+                    resolved.retain(|m| {
+                        m.name.to_ascii_lowercase().contains(&q)
+                            || m.summary.to_ascii_lowercase().contains(&q)
+                            || m.author.to_ascii_lowercase().contains(&q)
+                    });
+                }
+                match sort {
+                    "updated" | "newest" => resolved.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
+                    "downloads" => resolved.sort_by_key(|a| std::cmp::Reverse(a.downloads.unwrap_or(0))),
+                    _ => resolved.sort_by_key(|a| std::cmp::Reverse(a.likes.unwrap_or(0))),
+                }
+                // Only suppress a GameBanana index entry when its featured counterpart is actually included in results.
+                for item in &resolved {
+                    if let Some(gb_id) = &item.gamebanana_id {
+                        featured_gb_ids.insert(gb_id.clone());
                     }
                 }
-                if page == 1 {
-                    let q = query.trim().to_ascii_lowercase();
-                    if !q.is_empty() {
-                        resolved.retain(|m| {
-                            m.name.to_ascii_lowercase().contains(&q)
-                                || m.summary.to_ascii_lowercase().contains(&q)
-                                || m.author.to_ascii_lowercase().contains(&q)
-                        });
-                    }
-                    match sort {
-                        "updated" | "newest" => resolved.sort_by_key(|a| std::cmp::Reverse(a.updated_at)),
-                        "downloads" => resolved.sort_by_key(|a| std::cmp::Reverse(a.downloads.unwrap_or(0))),
-                        _ => resolved.sort_by_key(|a| std::cmp::Reverse(a.likes.unwrap_or(0))),
-                    }
-                    items.extend(resolved);
-                }
+                items.extend(resolved);
             }
             Err(e) => registry_error = Some(e),
         }
@@ -447,6 +448,7 @@ pub fn fetch_mod_detail(source: &str, id: &str) -> Result<BrowseModDetail, Strin
             let mut detail = fetch_mod_detail("gamebanana", &gb_id.to_string())?;
             detail.item.source = "registry".into();
             detail.item.id = registry_mod_id(&m);
+            detail.item.gamebanana_id = Some(gb_id.to_string());
             if !m.name.trim().is_empty() {
                 detail.item.name = m.name.trim().to_string();
             }
@@ -579,7 +581,18 @@ where
     let archive_path = dl_dir.join(format!("download.{ext}"));
 
     let mut cmd = curl();
-    cmd.args(["--globoff", "--connect-timeout", "15", "-o"]);
+    cmd.args([
+        "--globoff",
+        "--connect-timeout",
+        "15",
+        "--speed-limit",
+        "1024",
+        "--speed-time",
+        "30",
+        "--max-filesize",
+        &MAX_ARCHIVE_DOWNLOAD_BYTES.to_string(),
+        "-o",
+    ]);
     cmd.arg(&archive_path).arg(&file.url);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
 
@@ -591,9 +604,37 @@ where
         }
     };
 
+    // Drain stderr on a background thread (capped at 8 KiB) so curl can never deadlock on a full pipe.
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let room = 8192usize.saturating_sub(buf.len());
+                if room > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
     on_progress(DownloadProgress { file_id: file.id.clone(), done: 0, total: file.size_bytes });
     let status = loop {
         let done = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+        if done > MAX_ARCHIVE_DOWNLOAD_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            let _ = fs::remove_dir_all(&dl_dir);
+            return Err("Downloaded file exceeds the maximum allowed size.".into());
+        }
         on_progress(DownloadProgress { file_id: file.id.clone(), done, total: file.size_bytes.max(done) });
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -601,20 +642,19 @@ where
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 let _ = fs::remove_dir_all(&dl_dir);
                 return Err(format!("Download error: {e}"));
             }
         }
     };
 
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut err_pipe) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut err_pipe, &mut stderr);
-        }
         let _ = fs::remove_dir_all(&dl_dir);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() { format!("Download failed ({status})") } else { msg.to_string() });
+        return Err(if stderr.is_empty() { format!("Download failed ({status})") } else { stderr });
     }
 
     let final_size = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
@@ -641,6 +681,8 @@ where
         source: ModSource {
             kind: item.source.clone(),
             id: item.id.clone(),
+            gamebanana_id: item.gamebanana_id.clone(),
+            catalog_version: item.version.clone(),
             page_url: if item.page_url.is_empty() { None } else { Some(item.page_url.clone()) },
             file_id: Some(file.id.clone()),
             updated_at: Some(item.updated_at),

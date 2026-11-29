@@ -84,18 +84,23 @@ export async function render(el, ctx) {
     }
   }
 
+  function stripFolderPrefixes(folder) {
+    return folder.replace(/^[_-]+/, '').replace(/^(\d+[-_])+/, '');
+  }
+
   function installedStateFor(item) {
-    const gbId = item.source === 'gamebanana' ? item.id : item.id.startsWith('gb-') ? item.id.slice(3) : null;
+    const gbId = item.gamebanana_id || (item.source === 'gamebanana' ? item.id : null);
     const match = snap.mods.find(
       (m) =>
         m.source &&
         ((m.source.kind === item.source && m.source.id === item.id) ||
-          (gbId && (m.source.id === gbId || m.source.id === `gb-${gbId}`))),
+          (gbId && (m.source.gamebanana_id === gbId || (m.source.kind === 'gamebanana' && m.source.id === gbId)))),
     );
-    if (!match) return { installed: false, updateAvailable: false };
+    if (!match) return { installed: false, updateAvailable: false, folder: null };
     const newerTime = Boolean(item.updated_at && match.source.updated_at && item.updated_at > match.source.updated_at);
-    const newerVer = Boolean(item.version && match.version && item.version.trim() !== match.version.trim());
-    return { installed: true, updateAvailable: newerTime || newerVer };
+    const savedVer = match.source.catalog_version ?? match.version;
+    const newerVer = Boolean(item.version && savedVer && item.version.trim() !== savedVer.trim());
+    return { installed: true, updateAvailable: newerTime || newerVer, folder: match.folder };
   }
 
   async function loadBrowse(reset = true) {
@@ -125,8 +130,11 @@ export async function render(el, ctx) {
         browseItems = res.items;
       } else {
         const seen = new Set(browseItems.map((i) => `${i.source}:${i.id}`));
+        const seenGb = new Set(browseItems.map((i) => i.gamebanana_id).filter(Boolean));
         for (const it of res.items) {
-          if (!seen.has(`${it.source}:${it.id}`)) browseItems.push(it);
+          if (seen.has(`${it.source}:${it.id}`)) continue;
+          if (it.gamebanana_id && seenGb.has(it.gamebanana_id)) continue;
+          browseItems.push(it);
         }
       }
       if (browseItems.length === 0 && (res.gamebanana_error || res.registry_error)) {
@@ -198,15 +206,20 @@ export async function render(el, ctx) {
         api('cancel_mod_install', { sessionId: preview.session_id }).catch(() => {});
         return;
       }
+      const installedMatch = installedStateFor(item);
+      const installedStem = installedMatch.folder && !installedMatch.folder.includes('/') ? stripFolderPrefixes(installedMatch.folder) : null;
       detailState = null;
       installState = {
         preview,
-        items: preview.candidates.map((c) => ({
-          id: c.id,
-          checked: true,
-          target_name: c.target_name,
-          replace_existing: Boolean(c.existing_folder),
-        })),
+        items: preview.candidates.map((c) => {
+          const useInstalledTarget = preview.candidates.length === 1 && installedStem && !c.existing_folder;
+          return {
+            id: c.id,
+            checked: true,
+            target_name: useInstalledTarget ? installedStem : c.target_name,
+            replace_existing: Boolean(c.existing_folder || useInstalledTarget),
+          };
+        }),
       };
     } catch (e) {
       if (detailState && detailState.seq === myDetailSeq) {

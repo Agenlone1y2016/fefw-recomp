@@ -42,6 +42,10 @@ pub struct ModSource {
     pub kind: String,
     pub id: String,
     #[serde(default)]
+    pub gamebanana_id: Option<String>,
+    #[serde(default)]
+    pub catalog_version: Option<String>,
+    #[serde(default)]
     pub page_url: Option<String>,
     #[serde(default)]
     pub file_id: Option<String>,
