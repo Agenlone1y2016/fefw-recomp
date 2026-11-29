@@ -37,6 +37,7 @@ pub struct RemoteMeta {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct StagedSession {
+    mods_dir: PathBuf,
     root: PathBuf,
     is_temp: bool,
     /// Map of candidate `id` -> `(candidate_dir, preview_display_name)`.
@@ -790,7 +791,13 @@ pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option
         });
     }
 
-    let staged_session = StagedSession { root: stage_root, is_temp, candidates: cand_map, remote };
+    let staged_session = StagedSession {
+        mods_dir: fs::canonicalize(mods_dir).unwrap_or_else(|_| mods_dir.to_path_buf()),
+        root: stage_root,
+        is_temp,
+        candidates: cand_map,
+        remote,
+    };
     let session_id = match save_session_file(&staged_session) {
         Ok(id) => id,
         Err(e) => {
@@ -990,6 +997,11 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
     let sess = take_session(session_id).ok_or_else(|| "Install session expired. Please pick the file again.".to_string())?;
 
     let result = (|| -> Result<usize, String> {
+        let req_mods = fs::canonicalize(mods_dir).unwrap_or_else(|_| mods_dir.to_path_buf());
+        let sess_mods = fs::canonicalize(&sess.mods_dir).unwrap_or_else(|_| sess.mods_dir.clone());
+        if req_mods != sess_mods {
+            return Err("This install preview belongs to a different game folder. Please pick the file again.".into());
+        }
         if selections.is_empty() {
             return Err("Select at least one mod to install.".into());
         }
@@ -1349,6 +1361,18 @@ mod tests {
         assert!(mods.join("cool-mod/romfs/data.bin").is_file());
         assert!(!session_file_path(&preview.session_id).unwrap().exists());
         assert!(!is_valid_session_id("../escape"));
+
+        // Reject installing a session into a different mods folder
+        let other_mods = base.join("other-mods");
+        fs::create_dir_all(&other_mods).unwrap();
+        let preview_other = inspect_source(&mods, &src).unwrap();
+        assert!(install_session(
+            &other_mods,
+            &preview_other.session_id,
+            &[InstallSelection { id: preview_other.candidates[0].id.clone(), target_name: "cool-mod".into(), replace_existing: false }],
+        )
+        .is_err());
+        assert!(!other_mods.join("cool-mod").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

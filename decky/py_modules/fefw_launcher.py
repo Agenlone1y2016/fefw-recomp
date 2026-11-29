@@ -316,6 +316,7 @@ class Controller:
         self.mods = None  # None until read, and with a launcher from before --mods-list
         self._mods_rev = 0  # bumped whenever self.mods changes, so watch() can omit large base64 thumbnails
         self._mods_lock = asyncio.Lock()  # serializes --mods-list reads with mod mutations
+        self._install_sessions = {}  # session_id -> install_dir it was inspected against
         self.job = None
         self.result = None
         self.error = None
@@ -552,18 +553,28 @@ class Controller:
             raise LauncherError("Wait for the running job to finish.")
         if not self.install_dir:
             raise LauncherError("Choose the game's folder first.")
+        folder = self.install_dir
         # Archive extraction can take minutes on large mods or slow SD cards: no short QUERY_TIMEOUT.
         answer = await self._run(self._new("--mods-inspect", NO_DISPLAY, [str(source_path)]), timeout=None)
         if answer.get("state") != "done":
             raise LauncherError(answer.get("message") or "Could not inspect mod source.")
+        session_id = answer["session_id"]
+        if self.install_dir != folder:
+            await self.cancel_mod_install(session_id)
+            raise LauncherError("The game folder changed while inspecting the mod. Please pick the file again.")
+        self._install_sessions[session_id] = folder
         return {
-            "session_id": answer["session_id"],
+            "session_id": session_id,
             "source_name": answer["source_name"],
             "has_any_dll": bool(answer.get("has_any_dll")),
             "candidates": answer.get("candidates") or [],
         }
 
     async def install_staged_mods(self, session_id, selections):
+        expected = self._install_sessions.pop(str(session_id), None)
+        if expected is not None and expected != self.install_dir:
+            await self.cancel_mod_install(session_id)
+            raise LauncherError("The game folder changed since this preview was opened. Please pick the file again.")
         # Copying large RomFS mods can exceed QUERY_TIMEOUT; leave it unbounded and never SIGKILL mid-swap.
         await self._mutate_mods(
             "--mods-install",
@@ -573,6 +584,7 @@ class Controller:
         )
 
     async def cancel_mod_install(self, session_id):
+        self._install_sessions.pop(str(session_id), None)
         if not session_id or self._closing or not self.install_dir:
             return
         try:
