@@ -64,4 +64,9 @@ Unpack the zip into Decky's plugin folder (`~/homebrew/plugins/`, which may need
   bar is off (remembered). The power button works as usual. It uses an undocumented part of the Steam client (`src/sleep.ts`); the
   old values are saved first, and put back at the next load if the plugin stopped in between. Not a `systemd-inhibit` block: Steam
   ignores one for its timers, and a sleep the block refuses leaves Steam stuck on a black screen until a restart.
+- **Anonymous issue reports** (opt-in, shared with the desktop launcher's `launcher.json`): can be toggled in the Quick Access
+  panel or the game page's **Settings** tab (including while the game runs). When the game's Steam shortcut exits in Game Mode,
+  the plugin asks the launcher (`--report-run`) to inspect fresh log and crash files from that session, scrub local paths,
+  usernames, hostnames and Steam IDs, save `fefw_last_report.json`, and upload the report if a crash, freeze, fatal error,
+  heavy hitch or sustained low FPS was detected.
 - Closing the panel does not stop a job. Unloading the plugin cancels it.

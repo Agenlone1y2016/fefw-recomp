@@ -43,7 +43,7 @@ fn set_status(app: &AppHandle, s: Status) {
     let _ = app.emit("game-status", s);
 }
 
-fn report_files(dir: &Path, started: SystemTime) -> Vec<ReportFile> {
+pub(crate) fn report_files(dir: &Path, started: SystemTime) -> Vec<ReportFile> {
     REPORT_FILES
         .iter()
         .filter_map(|n| {
@@ -475,7 +475,9 @@ pub fn start(
         let prepared_report = crate::report::prepare(&report_opts, &dir, code, &files, other_fatal.as_deref());
         set_status(&app2, Status { state: "exited".into(), code, crashed, files, message });
         if let Some(prepared) = prepared_report {
-            std::thread::spawn(move || crate::report::send(prepared));
+            std::thread::spawn(move || {
+                let _ = crate::report::send(prepared);
+            });
         }
         if minimize {
             if let Some(w) = app2.get_webview_window("main") {
@@ -536,7 +538,7 @@ fn ini_dirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// "The game stopped: <cause>" from a crash report whose first line is "LIKELY CAUSE: <cause>" (runtime crash_set_hint), else None.
-fn likely_cause(report: &str) -> Option<String> {
+pub(crate) fn likely_cause(report: &str) -> Option<String> {
     let cause = report.lines().next()?.strip_prefix("LIKELY CAUSE: ")?.trim();
     (!cause.is_empty()).then(|| format!("The game stopped: {cause}"))
 }
@@ -570,7 +572,7 @@ fn exit_message(wait_err: Option<&str>, code: Option<i32>, other_fatal: Option<&
 }
 
 /// The explanation in fefw_fatal.txt: the text after its first line (a heading), on one line.
-fn fatal_message(text: &str) -> String {
+pub(crate) fn fatal_message(text: &str) -> String {
     let body = text.split_once('\n').map_or(text, |(_, rest)| rest);
     body.split_whitespace().collect::<Vec<_>>().join(" ")
 }

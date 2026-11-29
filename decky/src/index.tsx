@@ -23,14 +23,17 @@ import { ProgressTrack, progressText } from "./progress-bar";
 import { AppStore, SteamApps, startGame } from "./play";
 import { askToUpdate } from "./self_update";
 import { shownSettings } from "./settings";
+import { GameExitTracker } from "./shortcuts";
 import { SleepKeeper, SleepStatus, SteamSettings } from "./sleep";
 import {
+  applySendReports,
   bootstrapStore,
   busyText,
   cancelJob,
   chooseInstallFolder,
   clock,
   decky,
+  getShortcutIds,
   getState,
   holdSleep,
   jobStepTitle,
@@ -38,6 +41,7 @@ import {
   NOT_ASKED,
   note,
   releaseSleep,
+  reportGameExit,
   isGameRunning,
   MODS_BROWSE_ROUTE,
   rereadState,
@@ -227,6 +231,19 @@ function Content({ sleep }: { sleep: () => SleepStatus }) {
           <Note text="Changes apply the next time the game starts." />
         </PanelSection>
       )}
+      {!job && typeof status?.send_reports === "boolean" && (
+        <PanelSection title="Issue reports">
+          <PanelSectionRow>
+            <ToggleField
+              label="Send anonymous issue reports"
+              description="Off by default. Uploads scrubbed logs only after a crash, freeze, heavy hitch, or sustained low FPS."
+              checked={status.send_reports}
+              disabled={saving || checking}
+              onChange={(on: boolean) => void applySendReports(on)}
+            />
+          </PanelSectionRow>
+        </PanelSection>
+      )}
       <PanelSection>
         {!job && update && !update.newer && !rebuildNeeded && <Note text="You have the latest version." />}
         {!job && <Button label={checking ? "Checking" : "Check for updates"} onClick={() => void runCheck()} disabled={checking || !state.install_dir} />}
@@ -300,15 +317,23 @@ export default definePlugin(() => {
         })
       : undefined;
 
-  // Refresh status once when a game exits so the game page updates without polling during gameplay.
+  // Track game start/exit so Game Mode runs trigger post-exit anonymous issue reporting and refresh the game page.
+  const exitTracker = new GameExitTracker();
   const lifetimeSub =
     typeof SteamClient !== "undefined"
       ? SteamClient.GameSessions?.RegisterForAppLifetimeNotifications?.((n) => {
-          if (n.bRunning) runningApps.add(n.unAppID);
-          else runningApps.delete(n.unAppID);
+          if (n.bRunning) {
+            runningApps.add(n.unAppID);
+            exitTracker.onStart(n.unAppID);
+          } else {
+            runningApps.delete(n.unAppID);
+          }
           syncPaused();
-          // only this game's end matters, and the status saw it running; polling is held back while it runs
-          if (!n.bRunning && isGameRunning()) void rereadState();
+          if (!n.bRunning) {
+            const exit = exitTracker.onStop(n.unAppID, getShortcutIds(), isGameRunning());
+            if (exit.shouldReport) void reportGameExit(exit.startedAt);
+            if (exit.shouldReread) void rereadState();
+          }
         })
       : undefined;
 

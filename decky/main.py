@@ -88,6 +88,21 @@ class Plugin:
             self.controller.error = str(e)
         return self._answer()
 
+    async def set_send_reports(self, enabled: bool):
+        try:
+            await self.controller.set_send_reports(bool(enabled))
+        except fefw_launcher.LauncherError as e:
+            self.controller.error = str(e)
+        return self._answer()
+
+    async def report_run(self, started_at: int = 0):
+        result = await self.controller.report_run(started_at)
+        if result.get("sent"):
+            decky.logger.info("anonymous issue report uploaded (trigger=%s)", result.get("trigger"))
+        elif result.get("error"):
+            decky.logger.warning("anonymous issue report failed: %s", result.get("error"))
+        return result
+
     async def list_mods(self):
         await self.controller.list_mods()
         return self._answer()

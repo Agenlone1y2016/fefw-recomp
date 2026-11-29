@@ -850,6 +850,69 @@ class Mods(Case):
         )
 
 
+class Reports(Case):
+    async def test_set_send_reports_updates_status_and_handles_errors(self):
+        status_off = dict(STATUS, send_reports=False)
+        await self.ready(
+            status=[["end", status_off]],
+            set_send_reports=[["end", {"state": "done", "send_reports": True, "message": "Enabled."}]],
+        )
+        self.assertIs(self.controller.status["send_reports"], False)
+
+        await self.controller.set_send_reports(True)
+        self.assertIs(self.controller.status["send_reports"], True)
+        self.assertEqual(
+            [(r["argument"], r["extra"]) for r in self.runs() if r["argument"] == "--set-send-reports"],
+            [("--set-send-reports", ["on"])],
+        )
+
+        self.write_plan(
+            status=[["end", status_off]],
+            set_send_reports=[["end", {"state": "error", "message": "Disk full."}]],
+        )
+        with self.assertRaisesRegex(fl.LauncherError, "Disk full"):
+            await self.controller.set_send_reports(False)
+        # Failed save leaves the in-memory preference unchanged.
+        self.assertIs(self.controller.status["send_reports"], True)
+
+    async def test_report_run_skips_when_disabled_or_unsupported(self):
+        # Older launcher without send_reports in --status must never be called with --report-run.
+        await self.ready(report_run=[["end", {"state": "done", "sent": True, "trigger": "crash"}]])
+        res = await self.controller.report_run(1700000000)
+        self.assertEqual(res, {"sent": False, "skipped": True})
+        self.assertEqual([r for r in self.runs() if r["argument"] == "--report-run"], [])
+
+        # Opted out: also skipped without spawning the launcher.
+        await self.ready(
+            status=[["end", dict(STATUS, send_reports=False)]],
+            report_run=[["end", {"state": "done", "sent": True, "trigger": "crash"}]],
+        )
+        res = await self.controller.report_run(1700000000)
+        self.assertEqual(res, {"sent": False, "skipped": True})
+        self.assertEqual([r for r in self.runs() if r["argument"] == "--report-run"], [])
+
+    async def test_report_run_invokes_launcher_when_opted_in_and_swallows_errors(self):
+        await self.ready(
+            status=[["end", dict(STATUS, send_reports=True)]],
+            report_run=[["end", {"state": "done", "sent": True, "trigger": "crash"}]],
+        )
+        res = await self.controller.report_run(1700000123)
+        self.assertEqual(res, {"sent": True, "trigger": "crash", "reason": None})
+        report_runs = [(r["argument"], r["extra"]) for r in self.runs() if r["argument"] == "--report-run"]
+        self.assertEqual(report_runs, [("--report-run", ["1700000123"])])
+        self.assertIsNone(self.controller.error)
+
+        # Launcher error during reporting never raises or pollutes controller.error.
+        self.write_plan(
+            status=[["end", dict(STATUS, send_reports=True)]],
+            report_run=[["die", "network error"]],
+        )
+        failed = await self.controller.report_run(1700000456)
+        self.assertFalse(failed["sent"])
+        self.assertIn("network error", failed["error"])
+        self.assertIsNone(self.controller.error)
+
+
 class Display(unittest.TestCase):
     def test_the_steam_clients_display_is_taken(self):
         with tempfile.TemporaryDirectory() as tmp:
