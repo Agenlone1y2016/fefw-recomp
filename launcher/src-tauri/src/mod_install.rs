@@ -342,6 +342,10 @@ fn extract_rar(archive_path: &Path, dest: &Path) -> Result<(), String> {
     let mut last_err = None;
     let mut found_any = false;
     for (bin, args) in candidates {
+        // Start each extractor attempt in a clean staging directory so failed extractors leave no leftovers.
+        let _ = fs::remove_dir_all(dest);
+        fs::create_dir_all(dest).map_err(|e| format!("Could not prepare staging folder: {e}"))?;
+
         let mut cmd = Command::new(bin);
         cmd.args(&args);
         quiet_cmd(&mut cmd);
@@ -357,16 +361,41 @@ fn extract_rar(archive_path: &Path, dest: &Path) -> Result<(), String> {
             }
         };
 
+        // Drain stderr on a background thread (capped at 8 KiB) so a noisy extractor can never deadlock on a full pipe.
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = 8192usize.saturating_sub(buf.len());
+                    if room > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+                String::from_utf8_lossy(&buf).trim().to_string()
+            })
+        });
+
         let status = loop {
             let (files, bytes) = staging_usage(dest);
             if files > MAX_ARCHIVE_FILES {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err("Archive contains too many files.".into());
             }
             if bytes > MAX_ARCHIVE_BYTES {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err("Archive uncompressed size exceeds limit.".into());
             }
             match child.try_wait() {
@@ -375,11 +404,15 @@ fn extract_rar(archive_path: &Path, dest: &Path) -> Result<(), String> {
                 Err(e) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     return Err(format!("{bin}: {e}"));
                 }
             }
         };
 
+        let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
         if status.success() {
             let (files, bytes) = staging_usage(dest);
             if files > MAX_ARCHIVE_FILES {
@@ -391,11 +424,6 @@ fn extract_rar(archive_path: &Path, dest: &Path) -> Result<(), String> {
             strip_symlinks(dest);
             return Ok(());
         }
-        let mut stderr = String::new();
-        if let Some(mut err_pipe) = child.stderr.take() {
-            let _ = io::Read::read_to_string(&mut err_pipe, &mut stderr);
-        }
-        let stderr = stderr.trim().to_string();
         last_err = Some(if stderr.is_empty() { format!("{bin} failed to extract the .rar archive.") } else { stderr });
     }
 
@@ -753,26 +781,9 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
         let mut existing = existing_top_level_stems(mods_dir);
         let mut next_num = next_order_number(mods_dir);
 
-        // Determine if any newly appended numbered mods will cross a prefix width boundary (e.g. 99 -> 100).
-        let new_additions = selections
-            .iter()
-            .filter(|sel| validate_target_name(&sel.target_name).ok().is_none_or(|n| !existing.contains_key(&n.to_ascii_lowercase())))
-            .count();
-        let prefix_width = if let Some(start) = next_num {
-            let max_n = start.saturating_add(new_additions.saturating_sub(1));
-            let w = digit_width(max_n);
-            if w > 2 {
-                widen_numbered_prefixes(mods_dir, w)?;
-                existing = existing_top_level_stems(mods_dir);
-            }
-            w
-        } else {
-            2
-        };
-
-        // Pre-validate all selections and check for duplicate target names within this batch.
+        // Pre-validate selections before staging or mutating anything in mods_dir.
         let mut batch_targets = HashSet::new();
-        let mut jobs: Vec<(PathBuf, PathBuf, Option<PathBuf>)> = Vec::with_capacity(selections.len());
+        let mut validated: Vec<(PathBuf, String, String, bool)> = Vec::with_capacity(selections.len());
 
         for sel in selections {
             let src_dir = sess.candidates.get(&sel.id).ok_or_else(|| format!("Unknown mod entry: {}", sel.id))?;
@@ -781,9 +792,7 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
             if !batch_targets.insert(key.clone()) {
                 return Err(format!("Two selected mods have the same name: \"{clean_name}\"."));
             }
-
-            let existing_match = existing.get(&key);
-            let (dest_name, replace_dir) = if let Some(existing_folder) = existing_match {
+            if let Some(existing_folder) = existing.get(&key) {
                 if !sel.replace_existing {
                     return Err(format!(
                         "A mod named \"{clean_name}\" is already installed ({existing_folder}). Choose Replace or pick a different name."
@@ -798,21 +807,14 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
                 if canon_src.starts_with(&canon_existing) {
                     return Err(format!("Cannot replace \"{existing_folder}\" with a source located inside it."));
                 }
-                (existing_folder.clone(), Some(existing_path))
-            } else if let Some(n) = next_num {
-                next_num = Some(n + 1);
-                (format!("{n:0prefix_width$}-{clean_name}"), None)
-            } else {
-                (clean_name, None)
-            };
-
-            jobs.push((src_dir.clone(), mods_dir.join(dest_name), replace_dir));
+            }
+            validated.push((src_dir.clone(), clean_name, key, sel.replace_existing));
         }
 
+        // Phase 1: copy ALL selected sources into separate staging folders before widening prefixes or replacing anything.
         let pid = std::process::id();
-        let mut installed = 0usize;
-        for (idx, (src_dir, dest_dir, replace_dir)) in jobs.into_iter().enumerate() {
-            // Prepare the complete replacement in a temporary sibling directory before touching the existing mod.
+        let mut staged: Vec<(PathBuf, String, String)> = Vec::with_capacity(validated.len());
+        for (idx, (src_dir, clean_name, key, _)) in validated.into_iter().enumerate() {
             let tmp_new = mods_dir.join(format!(".fefw-install-{pid}-{idx}"));
             let _ = fs::remove_dir_all(&tmp_new);
             let copy_res = (|| -> Result<(), String> {
@@ -830,25 +832,67 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
             })();
             if let Err(e) = copy_res {
                 let _ = fs::remove_dir_all(&tmp_new);
+                for (t, _, _) in staged {
+                    let _ = fs::remove_dir_all(&t);
+                }
                 return Err(e);
             }
+            staged.push((tmp_new, clean_name, key));
+        }
 
-            if let Some(old) = replace_dir {
+        // Phase 2: widen existing numbered prefixes if needed (safe now that every source is copied).
+        let new_additions = staged.iter().filter(|(_, _, key)| !existing.contains_key(key)).count();
+        let prefix_width = if let Some(start) = next_num {
+            let max_n = start.saturating_add(new_additions.saturating_sub(1));
+            let w = digit_width(max_n);
+            if w > 2 {
+                if let Err(e) = widen_numbered_prefixes(mods_dir, w) {
+                    for (t, _, _) in staged {
+                        let _ = fs::remove_dir_all(&t);
+                    }
+                    return Err(e);
+                }
+                existing = existing_top_level_stems(mods_dir);
+            }
+            w
+        } else {
+            2
+        };
+
+        // Phase 3: swap each staged folder into its final destination.
+        let mut installed = 0usize;
+        let staged_len = staged.len();
+        for (idx, (tmp_new, clean_name, key)) in staged.iter().enumerate() {
+            let (dest_dir, replace_dir) = if let Some(existing_folder) = existing.get(key) {
+                let existing_path = mods_dir.join(existing_folder);
+                (existing_path.clone(), Some(existing_path))
+            } else if let Some(n) = next_num {
+                next_num = Some(n + 1);
+                (mods_dir.join(format!("{n:0prefix_width$}-{clean_name}")), None)
+            } else {
+                (mods_dir.join(clean_name), None)
+            };
+
+            let swap_res = if let Some(old) = replace_dir {
                 let backup = mods_dir.join(format!(".fefw-backup-{pid}-{idx}"));
                 let _ = fs::remove_dir_all(&backup);
-                fs::rename(&old, &backup).map_err(|e| {
-                    let _ = fs::remove_dir_all(&tmp_new);
-                    format!("Could not prepare replacement for {}: {e}", old.display())
-                })?;
-                if let Err(e) = fs::rename(&tmp_new, &dest_dir) {
-                    let _ = fs::rename(&backup, &old);
-                    let _ = fs::remove_dir_all(&tmp_new);
-                    return Err(format!("Could not finalize replacement for {}: {e}", dest_dir.display()));
+                fs::rename(&old, &backup).map_err(|e| format!("Could not prepare replacement for {}: {e}", old.display())).and_then(|()| {
+                    if let Err(e) = fs::rename(tmp_new, &dest_dir) {
+                        let _ = fs::rename(&backup, &old);
+                        return Err(format!("Could not finalize replacement for {}: {e}", dest_dir.display()));
+                    }
+                    let _ = fs::remove_dir_all(&backup);
+                    Ok(())
+                })
+            } else {
+                fs::rename(tmp_new, &dest_dir).map_err(|e| format!("Could not install {}: {e}", dest_dir.display()))
+            };
+
+            if let Err(e) = swap_res {
+                for (rem_tmp, _, _) in &staged[idx..staged_len] {
+                    let _ = fs::remove_dir_all(rem_tmp);
                 }
-                let _ = fs::remove_dir_all(&backup);
-            } else if let Err(e) = fs::rename(&tmp_new, &dest_dir) {
-                let _ = fs::remove_dir_all(&tmp_new);
-                return Err(format!("Could not install {}: {e}", dest_dir.display()));
+                return Err(e);
             }
             installed += 1;
         }

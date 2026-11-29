@@ -152,7 +152,8 @@ export async function render(el, ctx) {
         'ok',
       );
     } catch (e) {
-      // Session was consumed by install_staged_mods on error too; close modal so the user can retry cleanly.
+      // Cancel the session in case install_staged_mods rejected before consuming it (e.g. while setup runs).
+      api('cancel_mod_install', { sessionId: sid }).catch(() => {});
       installState = null;
       toast(errText(e), 'error');
     } finally {
