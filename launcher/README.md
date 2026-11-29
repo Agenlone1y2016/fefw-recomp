@@ -41,6 +41,9 @@ the install the launcher is in, with the settings the window saved (`launcher.js
 | `--mods-reorder <json array>` | Reorders top-level mods by rewriting numeric folder prefixes. | `renames` (old → new folder map) plus the snapshot fields of `--mods-list` |
 | `--mods-delete <folder>` | Removes an installed mod folder inside `<run folder>/mods`. | Same snapshot fields as `--mods-list` |
 | `--mods-set-dll <on or off>` | Sets `[fs] dll_mods` in `fefw.ini`. | Same snapshot fields as `--mods-list` |
+| `--mods-inspect <path>` | Extracts (if archive) and inspects a `.zip`, `.7z`, `.rar`, or folder, staging a disk-backed install session. | `session_id`, `source_name`, `has_any_dll`, `candidates` |
+| `--mods-install <session_id> <selections_json>` | Installs the selected candidates from a staged session into `<run folder>/mods` and cleans up the session. | `installed` plus the snapshot fields of `--mods-list` |
+| `--mods-cancel <session_id>` | Cancels a staged install session and removes its temporary files. | — |
 
 - Every line on stdout is a JSON object with `event` and `api` (this interface's version, 1). `--update`, `--rebuild` and `--fetch-upscaler` print
   `"event": "progress"` lines (`phase`, `done`, `total`, `message`; `--rebuild` also `fraction`, 0 to 1). Every command ends with one

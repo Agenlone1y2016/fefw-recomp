@@ -4,7 +4,7 @@ import { callable, FileSelectionType, openFilePicker } from "@decky/api";
 import { useSyncExternalStore } from "react";
 import { needsRebuild, playButtonKey, resolvePlayButton, type PlayButtonState } from "./play-button";
 import { askToUpdate, type DeckyRoutes, type PluginOffer } from "./self_update";
-import type { ModsSnapshot } from "./mods";
+import type { InstallPreview, InstallSelection, ModsSnapshot } from "./mods";
 import type { SettingsList } from "./settings";
 import { isShortcutAppId } from "./shortcuts";
 import type { SleepStatus, Timers } from "./sleep";
@@ -77,6 +77,9 @@ export const toggleMod = callable<[folder: string, enable: boolean], ModMutation
 export const reorderMods = callable<[folders: string[]], ModMutationState>("reorder_mods");
 export const deleteMod = callable<[folder: string], State>("delete_mod");
 export const setDllMods = callable<[enabled: boolean], State>("set_dll_mods");
+export const inspectModSource = callable<[path: string], { preview: InstallPreview | null; error: string | null }>("inspect_mod_source");
+export const installStagedMods = callable<[session_id: string, selections: InstallSelection[]], State>("install_staged_mods");
+export const cancelModInstall = callable<[session_id: string], void>("cancel_mod_install");
 export const download = callable<[kind: string, setting: string, choice: string], State>("download");
 export const setKeepAwake = callable<[on: boolean], State>("set_keep_awake");
 export const holdSleep = callable<[battery: number, ac: number], void>("hold_sleep");
@@ -285,6 +288,48 @@ export async function applySetDllMods(enabled: boolean) {
     updateSnapshot({ state: await setDllMods(enabled) });
   } finally {
     updateSnapshot({ saving: false });
+  }
+}
+
+export async function pickAndInspectMod(
+  mode: "archive" | "folder",
+): Promise<{ preview: InstallPreview | null; error: string | null; cancelled?: boolean }> {
+  const current = snapshot.state;
+  if (!current) return { preview: null, error: "Plugin state not ready." };
+  const startPath = current.home || current.install_dir || "/";
+  let picked;
+  try {
+    picked =
+      mode === "archive"
+        ? await openFilePicker(FileSelectionType.FILE, startPath, true, false, undefined, ["zip", "7z", "rar"])
+        : await openFilePicker(FileSelectionType.FOLDER, startPath, false, true);
+  } catch {
+    return { preview: null, error: null, cancelled: true };
+  }
+  updateSnapshot({ saving: true });
+  try {
+    return await inspectModSource(picked.realpath);
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function applyInstallStagedMods(sessionId: string, selections: InstallSelection[]): Promise<State> {
+  updateSnapshot({ saving: true });
+  try {
+    const next = await installStagedMods(sessionId, selections);
+    updateSnapshot({ state: next });
+    return next;
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function discardModInstall(sessionId: string) {
+  try {
+    await cancelModInstall(sessionId);
+  } catch {
+    // Best-effort cleanup; abandoned staging folders are pruned after 1 hour.
   }
 }
 

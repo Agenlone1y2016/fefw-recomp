@@ -22,7 +22,7 @@ const THUMB_NAMES: &[&str] = &["thumb.jpg", "thumb.jpeg", "thumb.png", "thumb.we
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 /// Optional remote metadata attached when installing a mod downloaded from the Browse tab.
-#[derive(Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RemoteMeta {
     pub name: String,
     pub version: Option<String>,
@@ -35,7 +35,9 @@ pub struct RemoteMeta {
     pub download_temp_dir: Option<PathBuf>,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
 struct StagedSession {
+    mods_dir: PathBuf,
     root: PathBuf,
     is_temp: bool,
     /// Map of candidate `id` -> `(candidate_dir, preview_display_name)`.
@@ -46,6 +48,105 @@ struct StagedSession {
 fn sessions() -> &'static Mutex<HashMap<String, StagedSession>> {
     static MAP: OnceLock<Mutex<HashMap<String, StagedSession>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_valid_session_id(session_id: &str) -> bool {
+    !session_id.is_empty() && session_id.len() <= 96 && session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn session_file_path(session_id: &str) -> Option<PathBuf> {
+    if !is_valid_session_id(session_id) {
+        return None;
+    }
+    Some(std::env::temp_dir().join(format!("fefw-mod-session-{session_id}.json")))
+}
+
+fn is_temp_prefix(path: &Path, prefix: &str) -> bool {
+    let tmp = std::env::temp_dir();
+    path.parent() == Some(tmp.as_path()) && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix))
+}
+
+fn random_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            filled = f.read_exact(&mut bytes).is_ok();
+        }
+    }
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let a = RandomState::new().build_hasher().finish();
+        let b =
+            RandomState::new().build_hasher().finish() ^ (std::process::id() as u64) ^ NEXT_SESSION.fetch_add(1, Ordering::Relaxed).rotate_left(17);
+        bytes[..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..].copy_from_slice(&b.to_le_bytes());
+    }
+    let mut out = String::with_capacity(34);
+    out.push_str("s-");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn save_session_file(sess: &StagedSession) -> Result<String, String> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(sess).map_err(|e| format!("Could not serialize install session: {e}"))?;
+    for _ in 0..8 {
+        let session_id = random_session_id();
+        let path = session_file_path(&session_id).ok_or_else(|| "Could not create install session path.".to_string())?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(&bytes) {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("Could not write install session: {e}"));
+                }
+                return Ok(session_id);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not create install session file: {e}")),
+        }
+    }
+    Err("Could not allocate a unique install session file.".into())
+}
+
+fn remove_session_file(session_id: &str) {
+    if let Some(path) = session_file_path(session_id) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn take_session(session_id: &str) -> Option<StagedSession> {
+    let in_mem = sessions().lock().unwrap().remove(session_id);
+    if in_mem.is_some() {
+        remove_session_file(session_id);
+        return in_mem;
+    }
+    let path = session_file_path(session_id)?;
+    let raw = fs::read(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let sess: StagedSession = serde_json::from_slice(&raw).ok()?;
+    if sess.is_temp && !is_temp_prefix(&sess.root, "fefw-mod-stage-") {
+        return None;
+    }
+    if let Some(dl_dir) = sess.remote.as_ref().and_then(|r| r.download_temp_dir.as_deref()) {
+        if !is_temp_prefix(dl_dir, "fefw-mod-dl-") {
+            return None;
+        }
+    }
+    Some(sess)
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -690,15 +791,33 @@ pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option
         });
     }
 
-    let session_id = format!("s-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
-    sessions().lock().unwrap().insert(session_id.clone(), StagedSession { root: stage_root, is_temp, candidates: cand_map, remote });
+    let staged_session = StagedSession {
+        mods_dir: fs::canonicalize(mods_dir).unwrap_or_else(|_| mods_dir.to_path_buf()),
+        root: stage_root,
+        is_temp,
+        candidates: cand_map,
+        remote,
+    };
+    let session_id = match save_session_file(&staged_session) {
+        Ok(id) => id,
+        Err(e) => {
+            if staged_session.is_temp {
+                let _ = fs::remove_dir_all(&staged_session.root);
+            }
+            if let Some(dl_dir) = staged_session.remote.and_then(|r| r.download_temp_dir) {
+                let _ = fs::remove_dir_all(dl_dir);
+            }
+            return Err(e);
+        }
+    };
+    sessions().lock().unwrap().insert(session_id.clone(), staged_session);
 
     Ok(InstallPreview { session_id, source_name, has_any_dll, candidates })
 }
 
 /// Cancels a staged install session and removes its temporary extraction directory.
 pub fn cancel_session(session_id: &str) {
-    if let Some(sess) = sessions().lock().unwrap().remove(session_id) {
+    if let Some(sess) = take_session(session_id) {
         if sess.is_temp {
             let _ = fs::remove_dir_all(&sess.root);
         }
@@ -710,8 +829,9 @@ pub fn cancel_session(session_id: &str) {
 
 /// Cleans up all open staging sessions (called on launcher shutdown).
 pub fn cleanup_all_sessions() {
-    let drained: Vec<StagedSession> = sessions().lock().unwrap().drain().map(|(_, s)| s).collect();
-    for sess in drained {
+    let drained: Vec<(String, StagedSession)> = sessions().lock().unwrap().drain().collect();
+    for (id, sess) in drained {
+        remove_session_file(&id);
         if sess.is_temp {
             let _ = fs::remove_dir_all(&sess.root);
         }
@@ -721,18 +841,24 @@ pub fn cleanup_all_sessions() {
     }
 }
 
-/// Removes abandoned `fefw-mod-stage-*` / `fefw-mod-dl-*` temp folders older than 1 hour (called on startup).
+/// Removes abandoned `fefw-mod-stage-*` / `fefw-mod-dl-*` / `fefw-mod-session-*.json` temp items older than 1 hour (called on startup).
 pub fn cleanup_abandoned_staging() {
     let cutoff = std::time::Duration::from_secs(3600);
     let Ok(rd) = fs::read_dir(std::env::temp_dir()) else { return };
     for e in rd.flatten() {
         let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
-        if !name.starts_with("fefw-mod-stage-") && !name.starts_with("fefw-mod-dl-") {
+        let is_dir_item = name.starts_with("fefw-mod-stage-") || name.starts_with("fefw-mod-dl-");
+        let is_session_file = name.starts_with("fefw-mod-session-") && name.ends_with(".json");
+        if !is_dir_item && !is_session_file {
             continue;
         }
         let stale = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= cutoff);
         if stale {
-            let _ = fs::remove_dir_all(e.path());
+            if is_session_file {
+                let _ = fs::remove_file(e.path());
+            } else {
+                let _ = fs::remove_dir_all(e.path());
+            }
         }
     }
 }
@@ -868,9 +994,14 @@ fn widen_numbered_prefixes(mods_dir: &Path, target_width: usize) -> Result<(), S
 
 /// Installs the selected candidates from a staged session into `mods_dir` and cleans up the session.
 pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallSelection]) -> Result<usize, String> {
-    let sess = sessions().lock().unwrap().remove(session_id).ok_or_else(|| "Install session expired. Please pick the file again.".to_string())?;
+    let sess = take_session(session_id).ok_or_else(|| "Install session expired. Please pick the file again.".to_string())?;
 
     let result = (|| -> Result<usize, String> {
+        let req_mods = fs::canonicalize(mods_dir).unwrap_or_else(|_| mods_dir.to_path_buf());
+        let sess_mods = fs::canonicalize(&sess.mods_dir).unwrap_or_else(|_| sess.mods_dir.clone());
+        if req_mods != sess_mods {
+            return Err("This install preview belongs to a different game folder. Please pick the file again.".into());
+        }
         if selections.is_empty() {
             return Err("Select at least one mod to install.".into());
         }
@@ -1202,6 +1333,46 @@ mod tests {
         assert!(mods99.join("100-new-mod/romfs/x.bin").is_file());
         assert!("099-existing" < "100-new-mod");
         let _ = fs::remove_dir_all(&base99);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn disk_backed_session_survives_across_processes() {
+        let base = mktemp("disk-session");
+        let mods = base.join("mods");
+        fs::create_dir_all(&mods).unwrap();
+        let src = base.join("cool-mod");
+        fs::create_dir_all(src.join("romfs")).unwrap();
+        fs::write(src.join("romfs/data.bin"), b"abc").unwrap();
+
+        let preview = inspect_source(&mods, &src).unwrap();
+        // Simulate a separate headless CLI process where the in-memory session map is empty.
+        sessions().lock().unwrap().remove(&preview.session_id);
+        assert!(session_file_path(&preview.session_id).unwrap().is_file());
+
+        let count = install_session(
+            &mods,
+            &preview.session_id,
+            &[InstallSelection { id: preview.candidates[0].id.clone(), target_name: "cool-mod".into(), replace_existing: false }],
+        )
+        .unwrap();
+        assert_eq!(count, 1);
+        assert!(mods.join("cool-mod/romfs/data.bin").is_file());
+        assert!(!session_file_path(&preview.session_id).unwrap().exists());
+        assert!(!is_valid_session_id("../escape"));
+
+        // Reject installing a session into a different mods folder
+        let other_mods = base.join("other-mods");
+        fs::create_dir_all(&other_mods).unwrap();
+        let preview_other = inspect_source(&mods, &src).unwrap();
+        assert!(install_session(
+            &other_mods,
+            &preview_other.session_id,
+            &[InstallSelection { id: preview_other.candidates[0].id.clone(), target_name: "cool-mod".into(), replace_existing: false }],
+        )
+        .is_err());
+        assert!(!other_mods.join("cool-mod").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

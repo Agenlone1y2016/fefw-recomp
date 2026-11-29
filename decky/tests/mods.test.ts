@@ -5,11 +5,15 @@ import assert from "node:assert/strict";
 import {
   applyFolderRename,
   conflictCount,
+  findExistingModMatch,
   formatBytes,
+  initialInstallDraft,
   modBadges,
+  sanitizeFolderName,
   stripFolderPrefixes,
   topLevelMoveOrder,
   topLevelPosition,
+  validateInstallDraft,
   type ModEntry,
 } from "../src/mods.ts";
 
@@ -97,4 +101,86 @@ test("applyFolderRename tracks exact old-to-new folder mappings including swaps 
   // Unchanged or missing map keeps original folder
   assert.equal(applyFolderRename("01-alpha", {}), "01-alpha");
   assert.equal(applyFolderRename("01-alpha", null), "01-alpha");
+});
+
+test("findExistingModMatch and validateInstallDraft catch conflicts, duplicates, and invalid names", () => {
+  const installed = [
+    makeMod({ folder: "01-alpha", top_level: true }),
+    makeMod({ folder: "pack/nested", top_level: false }),
+  ];
+  assert.equal(findExistingModMatch(installed, "ALPHA"), "01-alpha");
+  assert.equal(findExistingModMatch(installed, "01-alpha"), "01-alpha");
+  assert.equal(findExistingModMatch(installed, "_02-Alpha"), "01-alpha");
+  assert.equal(findExistingModMatch(installed, "nested"), null);
+  assert.equal(sanitizeFolderName("01-02-Texture"), "Texture");
+  assert.equal(sanitizeFolderName("CON"), "mod");
+
+  const draft = initialInstallDraft({
+    session_id: "s-1",
+    source_name: "pack.zip",
+    has_any_dll: false,
+    candidates: [
+      {
+        id: "a",
+        name: "Alpha",
+        target_name: "alpha",
+        existing_folder: "01-alpha",
+        has_romfs: true,
+        has_dll: false,
+        has_patch: false,
+        has_sites: false,
+        file_count: 1,
+        size_bytes: 100,
+        version: null,
+        author: null,
+        description: null,
+      },
+      {
+        id: "b",
+        name: "Beta",
+        target_name: "beta",
+        existing_folder: null,
+        has_romfs: true,
+        has_dll: false,
+        has_patch: false,
+        has_sites: false,
+        file_count: 1,
+        size_bytes: 100,
+        version: null,
+        author: null,
+        description: null,
+      },
+    ],
+  });
+
+  // Initial draft auto-enables replace_existing for existing matches
+  assert.equal(validateInstallDraft(draft, installed), null);
+
+  // Unchecking replace_existing flags conflict
+  assert.match(
+    validateInstallDraft([{ ...draft[0], replace_existing: false }, draft[1]], installed) ?? "",
+    /already installed/i,
+  );
+
+  // Duplicate names across selected items (including after numeric-prefix sanitization)
+  assert.match(
+    validateInstallDraft([draft[0], { ...draft[1], target_name: "Alpha" }], installed) ?? "",
+    /Duplicate/i,
+  );
+  assert.match(
+    validateInstallDraft([draft[0], { ...draft[1], target_name: "01-alpha" }], installed) ?? "",
+    /Duplicate/i,
+  );
+
+  // Path separator rejected
+  assert.match(
+    validateInstallDraft([{ ...draft[1], target_name: "bad/name" }], installed) ?? "",
+    /Invalid folder name/i,
+  );
+
+  // None selected
+  assert.match(
+    validateInstallDraft([{ ...draft[0], checked: false }], installed) ?? "",
+    /Select at least one/i,
+  );
 });

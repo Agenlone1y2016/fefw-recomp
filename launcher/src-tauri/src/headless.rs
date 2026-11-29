@@ -4,7 +4,7 @@
 //! one JSON object: any number with "event": "progress", then one with "event": "end" and "state": "done", "error" or "cancelled".
 //! Exit code 0 for "done", else 1. A line "cancel" on stdin stops --update or --rebuild.
 
-use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, mods, settings, setup, steam, update, Config};
+use crate::{cpu, fetch, gpu, ini::Ini, lock, manifest, mod_install, mods, settings, setup, steam, update, Config};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::BufRead;
@@ -42,6 +42,12 @@ pub enum Command {
     ModsReorder(String),
     ModsDelete(String),
     ModsSetDll(String),
+    ModsInspect(String),
+    ModsInstall {
+        session_id: String,
+        selections: String,
+    },
+    ModsCancel(String),
 }
 
 pub fn command(args: &[String]) -> Option<Command> {
@@ -62,6 +68,9 @@ pub fn command(args: &[String]) -> Option<Command> {
         "--mods-reorder" => Some(Command::ModsReorder(value(i))),
         "--mods-delete" => Some(Command::ModsDelete(value(i))),
         "--mods-set-dll" => Some(Command::ModsSetDll(value(i))),
+        "--mods-inspect" => Some(Command::ModsInspect(value(i))),
+        "--mods-install" => Some(Command::ModsInstall { session_id: value(i), selections: value2(i) }),
+        "--mods-cancel" => Some(Command::ModsCancel(value(i))),
         _ => None,
     })
 }
@@ -82,6 +91,9 @@ pub fn run(cmd: Command) -> i32 {
         Command::ModsReorder(folders_json) => mods_reorder(&cfg, &folders_json),
         Command::ModsDelete(folder) => mods_delete(&cfg, &folder),
         Command::ModsSetDll(enabled) => mods_set_dll(&cfg, &enabled),
+        Command::ModsInspect(path) => mods_inspect(&cfg, &path),
+        Command::ModsInstall { session_id, selections } => mods_install(&cfg, &session_id, &selections),
+        Command::ModsCancel(session_id) => mods_cancel(&session_id),
     });
     let end = result.unwrap_or_else(|message| json!({ "state": "error", "message": message }));
     let code = if end["state"] == "done" { 0 } else { 1 };
@@ -571,6 +583,42 @@ fn mods_set_dll(cfg: &Config, enabled: &str) -> Result<Value, String> {
     mods_snapshot_value(cfg)
 }
 
+fn mods_inspect(cfg: &Config, source_path: &str) -> Result<Value, String> {
+    if source_path.is_empty() {
+        return Err("--mods-inspect needs <path>.".into());
+    }
+    mod_install::cleanup_abandoned_staging();
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let preview = mod_install::inspect_source(&game_dir.join("mods"), Path::new(source_path))?;
+    let mut val = serde_json::to_value(preview).map_err(|e| format!("cannot serialize install preview: {e}"))?;
+    val["state"] = "done".into();
+    Ok(val)
+}
+
+fn mods_install(cfg: &Config, session_id: &str, selections_json: &str) -> Result<Value, String> {
+    if session_id.is_empty() {
+        return Err("--mods-install needs <session_id> <selections_json>.".into());
+    }
+    let selections: Vec<mod_install::InstallSelection> =
+        serde_json::from_str(selections_json).map_err(|e| format!("--mods-install needs a JSON array of selections: {e}"))?;
+    let _lock = lock::acquire(&crate::exe_dir())?;
+    let repo = crate::need_repo(cfg)?;
+    let game_dir = crate::game_dir_of(cfg, &repo);
+    let _guard = mods::write_lock();
+    let installed = mod_install::install_session(&game_dir.join("mods"), session_id, &selections)?;
+    let mut val = mods_snapshot_value(cfg)?;
+    val["installed"] = installed.into();
+    Ok(val)
+}
+
+fn mods_cancel(session_id: &str) -> Result<Value, String> {
+    if !session_id.is_empty() {
+        mod_install::cancel_session(session_id);
+    }
+    Ok(json!({ "state": "done" }))
+}
+
 /// The parts fefw_build.py runs, in order, each counting from 0 again: the build step's share is split between them, so that a part
 /// that cannot count (linking says 0 of 1 until it ends) starts where the one before ended instead of at the step's start.
 const BUILD_PARTS: [&str; 5] = ["verify", "lift", "compile", "link", "finish"];
@@ -723,6 +771,12 @@ mod tests {
         assert_eq!(command(&args(&["--mods-reorder", r#"["a","b"]"#])), Some(Command::ModsReorder(r#"["a","b"]"#.into())));
         assert_eq!(command(&args(&["--mods-delete", "_02-old"])), Some(Command::ModsDelete("_02-old".into())));
         assert_eq!(command(&args(&["--mods-set-dll", "on"])), Some(Command::ModsSetDll("on".into())));
+        assert_eq!(command(&args(&["--mods-inspect", "/tmp/mod.zip"])), Some(Command::ModsInspect("/tmp/mod.zip".into())));
+        assert_eq!(
+            command(&args(&["--mods-install", "s-1", r#"[{"id":".","target_name":"a","replace_existing":false}]"#])),
+            Some(Command::ModsInstall { session_id: "s-1".into(), selections: r#"[{"id":".","target_name":"a","replace_existing":false}]"#.into() })
+        );
+        assert_eq!(command(&args(&["--mods-cancel", "s-1"])), Some(Command::ModsCancel("s-1".into())));
         assert_eq!(parse_bool_flag("on", "err"), Ok(true));
         assert_eq!(parse_bool_flag("OFF", "err"), Ok(false));
         assert!(parse_bool_flag("maybe", "err").is_err());

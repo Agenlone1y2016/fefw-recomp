@@ -30,9 +30,10 @@ QUESTIONS = (
     "--settings",
     "--set",
     "--mods-list",
+    "--mods-cancel",
 )  # read-only / short commands that do not listen for "cancel"
 # Commands that move, rename, or delete files in the install and must not be SIGKILL'd mid-operation on plugin unload.
-LEAVE_ON_STOP = ("--update", "--mods-toggle", "--mods-reorder", "--mods-delete", "--mods-set-dll")
+LEAVE_ON_STOP = ("--update", "--mods-toggle", "--mods-reorder", "--mods-delete", "--mods-set-dll", "--mods-install")
 LINE_LIMIT = 32 * 1024 * 1024  # the release notes and mod list (with thumbnails) come as one line
 QUERY_TIMEOUT = 120.0
 # The shader preparation runs the game. A display that does not work can leave it waiting for ever, with nothing said.
@@ -315,6 +316,7 @@ class Controller:
         self.mods = None  # None until read, and with a launcher from before --mods-list
         self._mods_rev = 0  # bumped whenever self.mods changes, so watch() can omit large base64 thumbnails
         self._mods_lock = asyncio.Lock()  # serializes --mods-list reads with mod mutations
+        self._install_sessions = {}  # session_id -> install_dir it was inspected against
         self.job = None
         self.result = None
         self.error = None
@@ -509,7 +511,7 @@ class Controller:
             await self._read_status(quietly=True)
             await self._read_mods()
 
-    async def _mutate_mods(self, argument, extra, fallback_error):
+    async def _mutate_mods(self, argument, extra, fallback_error, timeout=QUERY_TIMEOUT):
         async with self._mods_lock:
             if self.job:
                 raise LauncherError("Wait for the running job to finish.")
@@ -519,7 +521,7 @@ class Controller:
             folder = self.install_dir
             self._mods_number += 1
             number = self._mods_number
-            answer = await self._run(self._new(argument, NO_DISPLAY, extra), timeout=QUERY_TIMEOUT)
+            answer = await self._run(self._new(argument, NO_DISPLAY, extra), timeout=timeout)
             if answer.get("state") != "done":
                 try:
                     fresh = await self._run(self._new("--mods-list", NO_DISPLAY), timeout=QUERY_TIMEOUT)
@@ -545,6 +547,50 @@ class Controller:
 
     async def set_dll_mods(self, enabled):
         await self._mutate_mods("--mods-set-dll", ["on" if enabled else "off"], "The DLL mods setting could not be changed.")
+
+    async def inspect_mod_source(self, source_path):
+        if self.job:
+            raise LauncherError("Wait for the running job to finish.")
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        folder = self.install_dir
+        # Archive extraction can take minutes on large mods or slow SD cards: no short QUERY_TIMEOUT.
+        answer = await self._run(self._new("--mods-inspect", NO_DISPLAY, [str(source_path)]), timeout=None)
+        if answer.get("state") != "done":
+            raise LauncherError(answer.get("message") or "Could not inspect mod source.")
+        session_id = answer["session_id"]
+        if self.install_dir != folder:
+            await self.cancel_mod_install(session_id)
+            raise LauncherError("The game folder changed while inspecting the mod. Please pick the file again.")
+        self._install_sessions[session_id] = folder
+        return {
+            "session_id": session_id,
+            "source_name": answer["source_name"],
+            "has_any_dll": bool(answer.get("has_any_dll")),
+            "candidates": answer.get("candidates") or [],
+        }
+
+    async def install_staged_mods(self, session_id, selections):
+        expected = self._install_sessions.pop(str(session_id), None)
+        if expected is not None and expected != self.install_dir:
+            await self.cancel_mod_install(session_id)
+            raise LauncherError("The game folder changed since this preview was opened. Please pick the file again.")
+        # Copying large RomFS mods can exceed QUERY_TIMEOUT; leave it unbounded and never SIGKILL mid-swap.
+        await self._mutate_mods(
+            "--mods-install",
+            [str(session_id), json.dumps(list(selections))],
+            "Could not install selected mods.",
+            timeout=None,
+        )
+
+    async def cancel_mod_install(self, session_id):
+        self._install_sessions.pop(str(session_id), None)
+        if not session_id or self._closing or not self.install_dir:
+            return
+        try:
+            await self._run(self._new("--mods-cancel", NO_DISPLAY, [str(session_id)]), timeout=QUERY_TIMEOUT)
+        except LauncherError:
+            pass
 
     async def _read_status(self, quietly=False):
         """Reads the install's status, which stays on this device. False when it cannot be read, with the reason in `error`.

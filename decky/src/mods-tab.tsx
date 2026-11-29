@@ -11,28 +11,37 @@ import {
   Focusable,
   ModalRoot,
   showModal,
+  TextField,
   ToggleField,
 } from "@decky/ui";
-import { useEffect, useState } from "react";
-import { FaArrowDown, FaArrowUp, FaExclamationTriangle, FaPuzzlePiece, FaTrash } from "react-icons/fa";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { FaArrowDown, FaArrowUp, FaExclamationTriangle, FaFileArchive, FaFolderOpen, FaPuzzlePiece, FaTrash } from "react-icons/fa";
 import { JobProgress, TabContainer } from "./game-tabs";
 import {
   applyFolderRename,
   conflictCount,
+  findExistingModMatch,
   formatBytes,
+  initialInstallDraft,
   modBadges,
   topLevelMoveOrder,
   topLevelPosition,
+  validateInstallDraft,
   type ConflictGroup,
+  type InstallDraftItem,
+  type InstallPreview,
   type ModEntry,
 } from "./mods";
 import type { SleepStatus } from "./sleep";
 import {
   applyDeleteMod,
+  applyInstallStagedMods,
   applyReorderMods,
   applySetDllMods,
   applyToggleMod,
   busyText,
+  discardModInstall,
+  pickAndInspectMod,
   refreshMods,
   startJob,
   useStore,
@@ -386,14 +395,220 @@ function ModRow({ mod, disabled, isLast }: { mod: ModEntry; disabled: boolean; i
   );
 }
 
+export function InstallPreviewModal({
+  preview,
+  closeModal,
+  onInstalled,
+  onError,
+}: {
+  preview: InstallPreview;
+  closeModal?: () => void;
+  onInstalled?: () => void;
+  onError?: (message: string) => void;
+}) {
+  const { state, saving } = useStore();
+  const [items, setItems] = useState<InstallDraftItem[]>(() => initialInstallDraft(preview));
+  const finishedRef = useRef(false);
+
+  // Clean up staged temp files if the modal is dismissed with B / Esc without installing.
+  useEffect(() => {
+    return () => {
+      if (!finishedRef.current) {
+        void discardModInstall(preview.session_id);
+      }
+    };
+  }, [preview.session_id]);
+
+  const installedMods = state?.mods?.mods ?? [];
+  const multiple = preview.candidates.length > 1;
+  const validationError = validateInstallDraft(items, installedMods);
+  const selectedItems = items.filter((i) => i.checked);
+  const hasSelectedDll = preview.candidates.some(
+    (c, idx) => items[idx]?.checked && c.has_dll,
+  );
+
+  const updateItem = (idx: number, patch: Partial<InstallDraftItem>) => {
+    setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+  };
+
+  const handleInstall = async () => {
+    if (validationError || saving) return;
+    const selections = selectedItems.map((i) => ({
+      id: i.id,
+      target_name: i.target_name.trim(),
+      replace_existing: i.replace_existing,
+    }));
+    // install_session always consumes and cleans up the staged session (even on error),
+    // so close the preview modal on both success and failure rather than leaving an expired session open.
+    finishedRef.current = true;
+    const next = await applyInstallStagedMods(preview.session_id, selections);
+    if (next.error) {
+      onError?.(next.error);
+      closeModal?.();
+      return;
+    }
+    onInstalled?.();
+    closeModal?.();
+  };
+
+  const handleCancel = () => {
+    finishedRef.current = true;
+    void discardModInstall(preview.session_id);
+    closeModal?.();
+  };
+
+  return (
+    <ModalRoot closeModal={handleCancel}>
+      <DialogHeader>Install from {preview.source_name}</DialogHeader>
+      <DialogBody>
+        {(preview.has_any_dll || hasSelectedDll) && (
+          <div
+            style={{
+              background: "rgba(234, 179, 8, 0.16)",
+              border: "1px solid rgba(234, 179, 8, 0.4)",
+              borderRadius: "6px",
+              padding: "10px 12px",
+              marginBottom: "12px",
+              fontSize: "12.5px",
+              color: "#fef08a",
+              lineHeight: 1.4,
+            }}
+          >
+            <strong>DLL mod warning:</strong> This package includes native DLL code that runs with your full user
+            permissions. Only install DLL mods from sources you trust.
+          </div>
+        )}
+
+        {preview.candidates.map((cand, idx) => {
+          const item = items[idx];
+          if (!item) return null;
+          const badges = modBadges(cand);
+          const existingMatch = findExistingModMatch(installedMods, item.target_name);
+          const meta = [
+            cand.version ? `v${cand.version}` : null,
+            cand.author ? `by ${cand.author}` : null,
+            `${cand.file_count} ${cand.file_count === 1 ? "file" : "files"}`,
+            formatBytes(cand.size_bytes),
+          ]
+            .filter(Boolean)
+            .join(" · ");
+
+          return (
+            <div
+              key={cand.id}
+              style={{
+                background: "rgba(255, 255, 255, 0.04)",
+                borderRadius: "6px",
+                padding: "10px 14px",
+                marginBottom: "10px",
+                opacity: item.checked ? 1 : 0.55,
+              }}
+            >
+              {multiple ? (
+                <ToggleField
+                  label={cand.name}
+                  description={meta}
+                  checked={item.checked}
+                  disabled={saving}
+                  onChange={(on: boolean) => updateItem(idx, { checked: on })}
+                  bottomSeparator={item.checked ? "standard" : "none"}
+                />
+              ) : (
+                <div style={{ marginBottom: "8px" }}>
+                  <div style={{ fontSize: "15px", fontWeight: 600 }}>{cand.name}</div>
+                  <div style={{ fontSize: "12px", color: "rgba(255, 255, 255, 0.65)", marginTop: "2px" }}>{meta}</div>
+                </div>
+              )}
+
+              {item.checked && (
+                <>
+                  {badges.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "6px", marginBottom: "8px" }}>
+                      {badges.map((b) => (
+                        <span key={b} style={badgeStyle(b === "DLL" ? "warn" : "default")}>
+                          {b}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <TextField
+                    label="Folder name"
+                    value={item.target_name}
+                    disabled={saving}
+                    onChange={(e: ChangeEvent<HTMLInputElement>) => {
+                      const nextName = e.target.value;
+                      const match = findExistingModMatch(installedMods, nextName);
+                      updateItem(idx, {
+                        target_name: nextName,
+                        replace_existing: match ? item.replace_existing : false,
+                      });
+                    }}
+                  />
+                  {existingMatch && (
+                    <ToggleField
+                      label={`Replace existing (${existingMatch})`}
+                      description="Overwrites the installed mod with this version, keeping its load-order slot."
+                      checked={item.replace_existing}
+                      disabled={saving}
+                      onChange={(on: boolean) => updateItem(idx, { replace_existing: on })}
+                      bottomSeparator="none"
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
+
+        {validationError && (
+          <div style={{ fontSize: "12.5px", color: "#fde047", marginBottom: "10px" }}>{validationError}</div>
+        )}
+
+        <Focusable flow-children="row" style={{ display: "flex", gap: "10px", justifyContent: "flex-end", marginTop: "12px" }}>
+          <DialogButton style={{ minWidth: "unset", padding: "8px 16px" }} disabled={saving} onClick={handleCancel}>
+            Cancel
+          </DialogButton>
+          <DialogButton
+            style={{ minWidth: "unset", padding: "8px 20px" }}
+            disabled={saving || !!validationError}
+            onClick={() => void handleInstall()}
+          >
+            {saving
+              ? "Installing…"
+              : `Install ${selectedItems.length} ${selectedItems.length === 1 ? "mod" : "mods"}`}
+          </DialogButton>
+        </Focusable>
+      </DialogBody>
+    </ModalRoot>
+  );
+}
+
 export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
   const { state, checking, saving } = useStore();
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspecting, setInspecting] = useState(false);
 
   useEffect(() => {
     if (state?.install_dir && !state.job && !state.mods) {
       void refreshMods();
     }
   }, [state?.install_dir]);
+
+  const handleInstallPick = async (mode: "archive" | "folder") => {
+    setInspectError(null);
+    setInspecting(true);
+    try {
+      const res = await pickAndInspectMod(mode);
+      if (res.cancelled) return;
+      if (res.error || !res.preview) {
+        setInspectError(res.error || "Could not inspect the selected mod.");
+        return;
+      }
+      showModal(<InstallPreviewModal preview={res.preview} onError={(msg) => setInspectError(msg)} />);
+    } finally {
+      setInspecting(false);
+    }
+  };
 
   if (!state) {
     return (
@@ -407,7 +622,7 @@ export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
 
   const { status, job, error, mods } = state;
   const busy = busyText(status);
-  const controlsDisabled = saving || checking || !!job || status?.busy === "job";
+  const controlsDisabled = saving || checking || inspecting || !!job || status?.busy === "job";
 
   const unavailableDescription = !state.install_dir
     ? "Choose the game's folder in Setup first."
@@ -419,9 +634,9 @@ export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
     <TabContainer>
       {job && <JobProgress state={state} sleep={sleep} />}
 
-      {error && (
+      {(error || inspectError) && (
         <DialogControlsSection>
-          <Field label="Error" description={error} bottomSeparator="none" />
+          <Field label="Error" description={inspectError || error} bottomSeparator="none" />
         </DialogControlsSection>
       )}
 
@@ -435,12 +650,40 @@ export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
                 description="One or more enabled mods include hook sites or ExeFS patches that are not yet in fefw.exe."
                 bottomSeparator="none"
               >
-                <DialogButton onClick={() => void startJob("rebuild")} disabled={!!busy || checking || saving}>
+                <DialogButton onClick={() => void startJob("rebuild")} disabled={!!busy || checking || saving || inspecting}>
                   Build the game
                 </DialogButton>
               </Field>
             </DialogControlsSection>
           )}
+
+          <DialogControlsSection>
+            <DialogControlsSectionHeader>Install mods</DialogControlsSectionHeader>
+            <Field
+              label={inspecting ? "Inspecting mod package…" : "Add from local files"}
+              description="Install from a .zip, .7z, or .rar archive, or an extracted mod folder."
+              bottomSeparator="none"
+            >
+              <Focusable flow-children="row" style={{ display: "flex", gap: "8px" }}>
+                <DialogButton
+                  style={{ minWidth: "unset", padding: "8px 14px" }}
+                  disabled={controlsDisabled}
+                  onClick={() => void handleInstallPick("archive")}
+                >
+                  <FaFileArchive style={{ marginRight: "6px" }} />
+                  From archive
+                </DialogButton>
+                <DialogButton
+                  style={{ minWidth: "unset", padding: "8px 14px" }}
+                  disabled={controlsDisabled}
+                  onClick={() => void handleInstallPick("folder")}
+                >
+                  <FaFolderOpen style={{ marginRight: "6px" }} />
+                  From folder
+                </DialogButton>
+              </Focusable>
+            </Field>
+          </DialogControlsSection>
 
           <DialogControlsSection>
             <DialogControlsSectionHeader>Mod settings</DialogControlsSectionHeader>
