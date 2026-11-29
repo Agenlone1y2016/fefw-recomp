@@ -242,11 +242,13 @@ struct CompactPlan {
 };
 
 // Selects sparse draining Demotable blocks to evacuate via GPU-side vkCmdCopyImage into the active generation.
-// Only picks blocks where 100% of live allocations are relocatable, fill < max_fill_percent (default 60%), and
+// Normally picks blocks where 100% of live allocations are relocatable, fill < max_fill_percent (default 60%), and
 // evacuating them strictly saves at least one full block of OS VRAM after accounting for destination block allocations.
+// When consolidate_oldest is true (many older draining pools lingering), also allows evacuating a small oldest generation
+// (<= 2 destination blocks of live textures, all relocatable) so that pool can be destroyed and its cached empty block freed.
 inline CompactPlan select_residency_compactions(const std::vector<CompactCandidate>& candidates, uint32_t current_gen,
                                                 uint64_t active_free_bytes, uint64_t dest_block_bytes,
-                                                uint32_t max_fill_percent = 60) {
+                                                uint32_t max_fill_percent = 60, bool consolidate_oldest = false) {
     CompactPlan plan;
     if (candidates.empty() || current_gen == 0 || dest_block_bytes == 0) return plan;
 
@@ -278,11 +280,35 @@ inline CompactPlan select_residency_compactions(const std::vector<CompactCandida
         bg.live_bytes += c.alloc_bytes;
     }
 
+    // Optionally pick the oldest small draining generation whose blocks are all relocatable so lingering dense-block pools get reaped.
+    uint32_t drain_gen = 0;
+    if (consolidate_oldest) {
+        struct GenInfo {
+            bool all_relocatable = true;
+            uint64_t live_bytes = 0;
+        };
+        std::unordered_map<uint32_t, GenInfo> gens;
+        for (const BlockGroup& bg : blocks) {
+            GenInfo& gi = gens[bg.pool_gen];
+            if (bg.indices.size() != bg.block_allocs || bg.block_bytes == 0) gi.all_relocatable = false;
+            gi.live_bytes += bg.live_bytes;
+        }
+        const uint64_t max_consolidate_bytes = dest_block_bytes * 2;
+        for (const auto& [gen, gi] : gens) {
+            if (!gi.all_relocatable || gi.live_bytes == 0 || gi.live_bytes > max_consolidate_bytes) continue;
+            if (drain_gen == 0 || gen < drain_gen) drain_gen = gen;
+        }
+    }
+
     std::vector<size_t> eligible;
+    bool draining_oldest = false;
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
         const BlockGroup& bg = blocks[bi];
-        if (bg.indices.size() != bg.block_allocs) continue;
-        if (bg.block_bytes == 0 || bg.live_bytes * 100 >= bg.block_bytes * max_fill_percent) continue;
+        if (bg.indices.size() != bg.block_allocs || bg.block_bytes == 0) continue;
+        const bool sparse = bg.live_bytes * 100 < bg.block_bytes * max_fill_percent;
+        const bool oldest_match = drain_gen != 0 && bg.pool_gen == drain_gen;
+        if (!sparse && !oldest_match) continue;
+        if (oldest_match) draining_oldest = true;
         eligible.push_back(bi);
     }
     if (eligible.empty()) return plan;
@@ -305,7 +331,7 @@ inline CompactPlan select_residency_compactions(const std::vector<CompactCandida
     }
     const uint64_t spill = total_copy > active_free_bytes ? total_copy - active_free_bytes : 0;
     const uint64_t new_dest_bytes = spill ? ((spill + dest_block_bytes - 1) / dest_block_bytes) * dest_block_bytes : 0;
-    if (total_reclaim <= new_dest_bytes) return plan;
+    if (draining_oldest ? (total_reclaim < new_dest_bytes) : (total_reclaim <= new_dest_bytes)) return plan;
 
     for (size_t bi : eligible) {
         BlockGroup& bg = blocks[bi];

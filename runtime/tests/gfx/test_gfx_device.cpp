@@ -472,6 +472,22 @@ NXTEST(image_pools_isolate_blocks_and_free_to_os) {
     CHECK(ds.total_blocks < static_cast<uint64_t>(seen_blocks.size()));
     for (Image& img : packed) dev->destroy_image(img);
 
+    // Repeated rotation past 8 non-empty draining pools must keep advancing generations and reap cleanly once freed.
+    std::vector<Image> many_gens(10);
+    uint32_t prev_gen = dev->demotable_pool_stats().current_gen;
+    for (size_t i = 0; i < many_gens.size(); ++i) {
+        make_tex(ImagePool::Demotable, 1024, 11, VK_FORMAT_BC7_SRGB_BLOCK, 1400ull << 10, &many_gens[i]);
+        REQUIRE(many_gens[i]);
+        CHECK_EQ(many_gens[i].pool_gen, prev_gen);
+        const uint32_t next_gen = dev->advance_demotable_pool_gen();
+        CHECK(next_gen > prev_gen);
+        prev_gen = next_gen;
+    }
+    CHECK_EQ(dev->demotable_pool_stats().draining_pools, 10u);
+    for (Image& img : many_gens) dev->destroy_image(img);
+    CHECK_EQ(dev->reap_demotable_pools(), 10u);
+    CHECK_EQ(dev->demotable_pool_stats().draining_pools, 0u);
+
     dev->destroy_image(dmd);
     dev->destroy_image(sml);
     dev->destroy_image(def);

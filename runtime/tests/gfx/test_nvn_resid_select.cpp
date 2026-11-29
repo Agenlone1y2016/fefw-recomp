@@ -244,3 +244,21 @@ NXTEST(compact_skips_pointless_one_for_one_block_move) {
     CHECK_EQ(pack.blocks_planned, 1u);
     CHECK_EQ(pack.tags.size(), 1u);
 }
+
+NXTEST(compact_consolidates_oldest_dense_pool_when_many_draining) {
+    // Gen 1 has 1 dense 75%-full block (24 MiB / 32 MiB); gen 2 has 1 dense 75%-full block; current gen is 10.
+    // Normally neither is picked (>= 60% full). With consolidate_oldest=true, gen 1 is evacuated so its VmaPool can be reaped.
+    std::vector<CompactCandidate> cands = {
+        {0, 10, 12 * kMiB, 32 * kMiB, 2, 1, false},
+        {1, 10, 12 * kMiB, 32 * kMiB, 2, 1, false},
+        {2, 20, 24 * kMiB, 32 * kMiB, 1, 2, false},
+    };
+    const auto normal = select_residency_compactions(cands, 10, /*active_free=*/0, 32 * kMiB, 60, /*consolidate_oldest=*/false);
+    CHECK_EQ(normal.blocks_planned, 0u);
+
+    const auto drain = select_residency_compactions(cands, 10, /*active_free=*/0, 32 * kMiB, 60, /*consolidate_oldest=*/true);
+    CHECK_EQ(drain.blocks_planned, 1u);
+    CHECK_EQ(drain.tags.size(), 2u);
+    CHECK_EQ(drain.tags[0], 0u);
+    CHECK_EQ(drain.tags[1], 1u);
+}

@@ -2407,7 +2407,7 @@ void schedule_residency_compact(int os_pct, int residency_percent, bool pressure
     const uint64_t active_free = ds.active_block_bytes > ds.active_alloc_bytes ? ds.active_block_bytes - ds.active_alloc_bytes : 0;
     const uint64_t dest_block = ds.active_blocks ? ds.active_block_bytes / ds.active_blocks
                                                  : gfx::vma_image_pool_block_size(gfx::ImagePool::Demotable, device().gpu().vram_bytes);
-    const CompactPlan plan = select_residency_compactions(cands, ds.current_gen, active_free, dest_block);
+    const CompactPlan plan = select_residency_compactions(cands, ds.current_gen, active_free, dest_block, 60, ds.draining_pools >= 8);
     if (plan.tags.empty()) return;
     g_compact_queue.reserve(plan.tags.size());
     for (size_t tag : plan.tags) {

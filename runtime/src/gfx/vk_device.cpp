@@ -1632,12 +1632,18 @@ uint32_t Device::advance_demotable_pool_gen() {
     if (!vma_ || !impl_) return 1;
     reap_demotable_pools();
     std::lock_guard<std::mutex> lk(impl_->image_pools_mu);
-    if (impl_->demotable_active.empty() || impl_->demotable_draining.size() >= 8)
-        return impl_->demotable_gen;
+    if (impl_->demotable_active.empty()) return impl_->demotable_gen;
     const uint32_t old_gen = impl_->demotable_gen;
+    const bool can_destroy_empty = impl_->demotable_creating.load(std::memory_order_acquire) == 0;
     for (auto& [mt, pool] : impl_->demotable_active) {
         if (!pool) continue;
-        impl_->demotable_draining.push_back({old_gen, pool});
+        VmaStatistics ps{};
+        vmaGetPoolStatistics(vma_, pool, &ps);
+        if (can_destroy_empty && ps.allocationCount == 0) {
+            vmaDestroyPool(vma_, pool);
+        } else {
+            impl_->demotable_draining.push_back({old_gen, pool});
+        }
     }
     impl_->demotable_active.clear();
     impl_->demotable_gen = old_gen + 1 == 0 ? 1 : old_gen + 1;
