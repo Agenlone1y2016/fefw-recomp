@@ -399,14 +399,15 @@ export function InstallPreviewModal({
   preview,
   closeModal,
   onInstalled,
+  onError,
 }: {
   preview: InstallPreview;
   closeModal?: () => void;
   onInstalled?: () => void;
+  onError?: (message: string) => void;
 }) {
   const { state, saving } = useStore();
   const [items, setItems] = useState<InstallDraftItem[]>(() => initialInstallDraft(preview));
-  const [submitError, setSubmitError] = useState<string | null>(null);
   const finishedRef = useRef(false);
 
   // Clean up staged temp files if the modal is dismissed with B / Esc without installing.
@@ -427,22 +428,23 @@ export function InstallPreviewModal({
   );
 
   const updateItem = (idx: number, patch: Partial<InstallDraftItem>) => {
-    setSubmitError(null);
     setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
   };
 
   const handleInstall = async () => {
     if (validationError || saving) return;
-    setSubmitError(null);
     const selections = selectedItems.map((i) => ({
       id: i.id,
       target_name: i.target_name.trim(),
       replace_existing: i.replace_existing,
     }));
+    // install_session always consumes and cleans up the staged session (even on error),
+    // so close the preview modal on both success and failure rather than leaving an expired session open.
     finishedRef.current = true;
     const next = await applyInstallStagedMods(preview.session_id, selections);
     if (next.error) {
-      setSubmitError(next.error);
+      onError?.(next.error);
+      closeModal?.();
       return;
     }
     onInstalled?.();
@@ -474,23 +476,6 @@ export function InstallPreviewModal({
           >
             <strong>DLL mod warning:</strong> This package includes native DLL code that runs with your full user
             permissions. Only install DLL mods from sources you trust.
-          </div>
-        )}
-
-        {submitError && (
-          <div
-            style={{
-              background: "rgba(239, 68, 68, 0.16)",
-              border: "1px solid rgba(239, 68, 68, 0.4)",
-              borderRadius: "6px",
-              padding: "8px 10px",
-              marginBottom: "12px",
-              fontSize: "12.5px",
-              color: "#fecaca",
-              overflowWrap: "anywhere",
-            }}
-          >
-            {submitError}
           </div>
         )}
 
@@ -619,7 +604,7 @@ export function ModsTab({ sleep }: { sleep: () => SleepStatus }) {
         setInspectError(res.error || "Could not inspect the selected mod.");
         return;
       }
-      showModal(<InstallPreviewModal preview={res.preview} />);
+      showModal(<InstallPreviewModal preview={res.preview} onError={(msg) => setInspectError(msg)} />);
     } finally {
       setInspecting(false);
     }

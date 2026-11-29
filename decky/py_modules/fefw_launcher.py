@@ -510,7 +510,7 @@ class Controller:
             await self._read_status(quietly=True)
             await self._read_mods()
 
-    async def _mutate_mods(self, argument, extra, fallback_error):
+    async def _mutate_mods(self, argument, extra, fallback_error, timeout=QUERY_TIMEOUT):
         async with self._mods_lock:
             if self.job:
                 raise LauncherError("Wait for the running job to finish.")
@@ -520,7 +520,7 @@ class Controller:
             folder = self.install_dir
             self._mods_number += 1
             number = self._mods_number
-            answer = await self._run(self._new(argument, NO_DISPLAY, extra), timeout=QUERY_TIMEOUT)
+            answer = await self._run(self._new(argument, NO_DISPLAY, extra), timeout=timeout)
             if answer.get("state") != "done":
                 try:
                     fresh = await self._run(self._new("--mods-list", NO_DISPLAY), timeout=QUERY_TIMEOUT)
@@ -552,7 +552,8 @@ class Controller:
             raise LauncherError("Wait for the running job to finish.")
         if not self.install_dir:
             raise LauncherError("Choose the game's folder first.")
-        answer = await self._run(self._new("--mods-inspect", NO_DISPLAY, [str(source_path)]), timeout=QUERY_TIMEOUT)
+        # Archive extraction can take minutes on large mods or slow SD cards: no short QUERY_TIMEOUT.
+        answer = await self._run(self._new("--mods-inspect", NO_DISPLAY, [str(source_path)]), timeout=None)
         if answer.get("state") != "done":
             raise LauncherError(answer.get("message") or "Could not inspect mod source.")
         return {
@@ -563,10 +564,12 @@ class Controller:
         }
 
     async def install_staged_mods(self, session_id, selections):
+        # Copying large RomFS mods can exceed QUERY_TIMEOUT; leave it unbounded and never SIGKILL mid-swap.
         await self._mutate_mods(
             "--mods-install",
             [str(session_id), json.dumps(list(selections))],
             "Could not install selected mods.",
+            timeout=None,
         )
 
     async def cancel_mod_install(self, session_id):

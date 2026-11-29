@@ -155,15 +155,63 @@ export function applyFolderRename(folder: string, renames: Record<string, string
   return Object.prototype.hasOwnProperty.call(renames, folder) ? renames[folder] : folder;
 }
 
+const WINDOWS_RESERVED_NAMES = new Set([
+  "CON",
+  "PRN",
+  "AUX",
+  "NUL",
+  "COM1",
+  "COM2",
+  "COM3",
+  "COM4",
+  "COM5",
+  "COM6",
+  "COM7",
+  "COM8",
+  "COM9",
+  "LPT1",
+  "LPT2",
+  "LPT3",
+  "LPT4",
+  "LPT5",
+  "LPT6",
+  "LPT7",
+  "LPT8",
+  "LPT9",
+]);
+
 /**
- * Finds an existing top-level installed mod whose bare stem matches `targetName` (case-insensitive).
+ * Mirrors Rust's `mod_install::sanitize_folder_name` so preview duplicate and
+ * replacement checks match what the backend will actually install.
+ */
+export function sanitizeFolderName(raw: string): string {
+  let out = "";
+  for (const ch of raw.trim()) {
+    const code = ch.charCodeAt(0);
+    if (code < 0x20 || code === 0x7f || `/\\:*?"<>|`.includes(ch)) {
+      out += "-";
+    } else {
+      out += ch;
+    }
+  }
+  const trimmed = out.replace(/^[\s._-]+|[\s._-]+$/g, "");
+  const cleaned = trimmed.replace(/^(\d+[-_])+/, "");
+  const finalName = cleaned.length > 0 ? cleaned : trimmed;
+  if (!finalName || WINDOWS_RESERVED_NAMES.has(finalName.toUpperCase())) {
+    return "mod";
+  }
+  return finalName;
+}
+
+/**
+ * Finds an existing top-level installed mod whose bare stem matches the sanitized `targetName` (case-insensitive).
  */
 export function findExistingModMatch(
   mods: readonly Pick<ModEntry, "folder" | "top_level">[],
   targetName: string,
 ): string | null {
-  const key = targetName.trim().toLowerCase();
-  if (!key) return null;
+  if (!targetName.trim()) return null;
+  const key = sanitizeFolderName(targetName).toLowerCase();
   const found = mods.find((m) => m.top_level && stripFolderPrefixes(m.folder).toLowerCase() === key);
   return found ? found.folder : null;
 }
@@ -194,12 +242,13 @@ export function validateInstallDraft(
     if (trimmed.includes("/") || trimmed.includes("\\") || trimmed === "." || trimmed === "..") {
       return `Invalid folder name: "${trimmed}".`;
     }
-    const key = trimmed.toLowerCase();
-    if (seen.has(key)) return `Duplicate folder name: "${trimmed}".`;
+    const clean = sanitizeFolderName(trimmed);
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return `Duplicate folder name: "${clean}".`;
     seen.add(key);
     const existing = findExistingModMatch(installedMods, trimmed);
     if (existing && !item.replace_existing) {
-      return `"${trimmed}" is already installed (${existing}). Enable Replace or rename it.`;
+      return `"${clean}" is already installed (${existing}). Enable Replace or rename it.`;
     }
   }
   return null;

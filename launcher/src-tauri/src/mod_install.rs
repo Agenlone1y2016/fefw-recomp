@@ -65,21 +65,60 @@ fn is_temp_prefix(path: &Path, prefix: &str) -> bool {
     path.parent() == Some(tmp.as_path()) && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix))
 }
 
-fn save_session_file(session_id: &str, sess: &StagedSession) {
-    let Some(path) = session_file_path(session_id) else { return };
-    let Ok(bytes) = serde_json::to_vec(sess) else { return };
+fn random_session_id() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = false;
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut f) = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path) {
-            let _ = f.write_all(&bytes);
+        use std::io::Read;
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            filled = f.read_exact(&mut bytes).is_ok();
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = fs::write(&path, bytes);
+    if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let a = RandomState::new().build_hasher().finish();
+        let b =
+            RandomState::new().build_hasher().finish() ^ (std::process::id() as u64) ^ NEXT_SESSION.fetch_add(1, Ordering::Relaxed).rotate_left(17);
+        bytes[..8].copy_from_slice(&a.to_le_bytes());
+        bytes[8..].copy_from_slice(&b.to_le_bytes());
     }
+    let mut out = String::with_capacity(34);
+    out.push_str("s-");
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn save_session_file(sess: &StagedSession) -> Result<String, String> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(sess).map_err(|e| format!("Could not serialize install session: {e}"))?;
+    for _ in 0..8 {
+        let session_id = random_session_id();
+        let path = session_file_path(&session_id).ok_or_else(|| "Could not create install session path.".to_string())?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(&bytes) {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("Could not write install session: {e}"));
+                }
+                return Ok(session_id);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Could not create install session file: {e}")),
+        }
+    }
+    Err("Could not allocate a unique install session file.".into())
 }
 
 fn remove_session_file(session_id: &str) {
@@ -751,10 +790,19 @@ pub fn inspect_source_with_remote(mods_dir: &Path, source: &Path, remote: Option
         });
     }
 
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let session_id = format!("s-{}-{}-{}", std::process::id(), now_ms, NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
     let staged_session = StagedSession { root: stage_root, is_temp, candidates: cand_map, remote };
-    save_session_file(&session_id, &staged_session);
+    let session_id = match save_session_file(&staged_session) {
+        Ok(id) => id,
+        Err(e) => {
+            if staged_session.is_temp {
+                let _ = fs::remove_dir_all(&staged_session.root);
+            }
+            if let Some(dl_dir) = staged_session.remote.and_then(|r| r.download_temp_dir) {
+                let _ = fs::remove_dir_all(dl_dir);
+            }
+            return Err(e);
+        }
+    };
     sessions().lock().unwrap().insert(session_id.clone(), staged_session);
 
     Ok(InstallPreview { session_id, source_name, has_any_dll, candidates })

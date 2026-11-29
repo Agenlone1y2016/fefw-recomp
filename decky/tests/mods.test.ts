@@ -9,6 +9,7 @@ import {
   formatBytes,
   initialInstallDraft,
   modBadges,
+  sanitizeFolderName,
   stripFolderPrefixes,
   topLevelMoveOrder,
   topLevelPosition,
@@ -108,7 +109,11 @@ test("findExistingModMatch and validateInstallDraft catch conflicts, duplicates,
     makeMod({ folder: "pack/nested", top_level: false }),
   ];
   assert.equal(findExistingModMatch(installed, "ALPHA"), "01-alpha");
+  assert.equal(findExistingModMatch(installed, "01-alpha"), "01-alpha");
+  assert.equal(findExistingModMatch(installed, "_02-Alpha"), "01-alpha");
   assert.equal(findExistingModMatch(installed, "nested"), null);
+  assert.equal(sanitizeFolderName("01-02-Texture"), "Texture");
+  assert.equal(sanitizeFolderName("CON"), "mod");
 
   const draft = initialInstallDraft({
     session_id: "s-1",
@@ -157,9 +162,13 @@ test("findExistingModMatch and validateInstallDraft catch conflicts, duplicates,
     /already installed/i,
   );
 
-  // Duplicate names across selected items
+  // Duplicate names across selected items (including after numeric-prefix sanitization)
   assert.match(
     validateInstallDraft([draft[0], { ...draft[1], target_name: "Alpha" }], installed) ?? "",
+    /Duplicate/i,
+  );
+  assert.match(
+    validateInstallDraft([draft[0], { ...draft[1], target_name: "01-alpha" }], installed) ?? "",
     /Duplicate/i,
   );
 
