@@ -112,12 +112,9 @@ export function topLevelPosition(
 }
 
 /**
- * Resolves a mod entry in a freshly updated snapshot after a toggle or reorder renamed its folder.
+ * Applies an old-to-new folder rename map returned by a toggle or reorder mutation.
  */
-export function findModAfterMutation(mods: readonly ModEntry[], previousFolder: string): ModEntry | undefined {
-  const exact = mods.find((m) => m.folder === previousFolder);
-  if (exact) return exact;
-  const base = stripFolderPrefixes(previousFolder).toLowerCase();
-  if (!base) return undefined;
-  return mods.find((m) => stripFolderPrefixes(m.folder).toLowerCase() === base);
+export function applyFolderRename(folder: string, renames: Record<string, string> | null | undefined): string {
+  if (!renames) return folder;
+  return Object.prototype.hasOwnProperty.call(renames, folder) ? renames[folder] : folder;
 }

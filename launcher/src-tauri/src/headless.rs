@@ -514,8 +514,10 @@ fn mods_toggle(cfg: &Config, folder: &str, enable: &str) -> Result<Value, String
     let repo = crate::need_repo(cfg)?;
     let game_dir = crate::game_dir_of(cfg, &repo);
     let _guard = mods::write_lock();
-    mods::toggle_mod(&game_dir.join("mods"), folder, on)?;
-    mods_snapshot_value(cfg)
+    let new_folder = mods::toggle_mod(&game_dir.join("mods"), folder, on)?;
+    let mut val = mods_snapshot_value(cfg)?;
+    val["renames"] = json!({ folder: new_folder });
+    Ok(val)
 }
 
 fn mods_reorder(cfg: &Config, folders_json: &str) -> Result<Value, String> {
@@ -524,8 +526,10 @@ fn mods_reorder(cfg: &Config, folders_json: &str) -> Result<Value, String> {
     let repo = crate::need_repo(cfg)?;
     let game_dir = crate::game_dir_of(cfg, &repo);
     let _guard = mods::write_lock();
-    mods::reorder_top_level(&game_dir.join("mods"), &folders)?;
-    mods_snapshot_value(cfg)
+    let renames = mods::reorder_top_level_mapped(&game_dir.join("mods"), &folders)?;
+    let mut val = mods_snapshot_value(cfg)?;
+    val["renames"] = json!(renames);
+    Ok(val)
 }
 
 fn mods_delete(cfg: &Config, folder: &str) -> Result<Value, String> {

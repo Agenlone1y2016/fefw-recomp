@@ -92,18 +92,20 @@ class Plugin:
         return self._answer()
 
     async def toggle_mod(self, folder: str, enable: bool):
+        renames = {}
         try:
-            await self.controller.toggle_mod(folder, enable)
+            renames = await self.controller.toggle_mod(folder, enable)
         except fefw_launcher.LauncherError as e:
             self.controller.error = str(e)
-        return self._answer()
+        return dict(self._answer(), mod_renames=renames)
 
     async def reorder_mods(self, folders: list):
+        renames = {}
         try:
-            await self.controller.reorder_mods(folders)
+            renames = await self.controller.reorder_mods(folders)
         except fefw_launcher.LauncherError as e:
             self.controller.error = str(e)
-        return self._answer()
+        return dict(self._answer(), mod_renames=renames)
 
     async def delete_mod(self, folder: str):
         try:

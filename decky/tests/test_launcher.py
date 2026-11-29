@@ -740,18 +740,34 @@ class Mods(Case):
         self.assertIsNone(self.controller.error)
 
     async def test_mod_mutations_pass_arguments_and_update_snapshot(self):
-        toggled = dict(MODS, rebuild_needed=True, mods=[dict(MODS["mods"][0], folder="_01-alpha", enabled=False)])
+        toggled = dict(MODS, rebuild_needed=True, renames={"01-alpha": "_01-alpha"},
+                       mods=[dict(MODS["mods"][0], folder="_01-alpha", enabled=False)])
+        reordered = dict(MODS, renames={"02-beta": "01-beta", "01-alpha": "02-alpha"})
         dll_on = dict(MODS, dll_mods=True)
-        await self.ready(mods_toggle=[["end", toggled]], mods_set_dll=[["end", dll_on]])
+        await self.ready(mods_toggle=[["end", toggled]], mods_reorder=[["end", reordered]], mods_set_dll=[["end", dll_on]])
 
-        await self.controller.toggle_mod("01-alpha", False)
+        # watch() omits full mods payload (including base64 thumbnails) while reporting mods_rev
+        watched = self.controller.watch()
+        self.assertNotIn("mods", watched)
+        self.assertEqual(watched["mods_rev"], self.controller.state()["mods_rev"])
+
+        renames = await self.controller.toggle_mod("01-alpha", False)
+        self.assertEqual(renames, {"01-alpha": "_01-alpha"})
         self.assertFalse(self.controller.mods["mods"][0]["enabled"])
         self.assertTrue(self.controller.mods["rebuild_needed"])
+        self.assertGreater(self.controller.watch()["mods_rev"], watched["mods_rev"])
 
-        await self.controller.reorder_mods(["02-beta", "01-alpha"])
+        reorder_renames = await self.controller.reorder_mods(["02-beta", "01-alpha"])
+        self.assertEqual(reorder_renames, {"02-beta": "01-beta", "01-alpha": "02-alpha"})
         await self.controller.delete_mod("_01-alpha")
         await self.controller.set_dll_mods(True)
         self.assertTrue(self.controller.mods["dll_mods"])
+
+        # list_mods() refreshes both status and mods so Play stays in sync with Refresh
+        before_runs = len(self.runs())
+        await self.controller.list_mods()
+        refresh_args = [r["argument"] for r in self.runs()[before_runs:]]
+        self.assertEqual(refresh_args, ["--status", "--mods-list"])
 
         mod_runs = [(r["argument"], r["extra"]) for r in self.runs() if r["argument"].startswith("--mods-") and r["argument"] != "--mods-list"]
         self.assertEqual(mod_runs, [

@@ -315,6 +315,7 @@ class Controller:
         self.update = None
         self.settings = None  # None until read, and with a launcher that lists none
         self.mods = None  # None until read, and with a launcher from before --mods-list
+        self._mods_rev = 0  # bumped whenever self.mods changes, so watch() can omit large base64 thumbnails
         self.job = None
         self.result = None
         self.error = None
@@ -371,12 +372,20 @@ class Controller:
             self.held_sleep = before
             raise
 
-    def state(self):
+    def _set_mods(self, value):
+        self.mods = value
+        self._mods_rev += 1
+
+    def state(self, include_mods=True):
         # counted here, so that it is right when the panel is opened again
         job = self.job and dict(self.job, elapsed=int(time.monotonic() - self._started))
-        return {"install_dir": self.install_dir, "home": str(self.home), "status": self.status, "update": self.update,
-                "settings": self.settings, "mods": self.mods, "job": job, "result": self.result, "error": self.error,
-                "keep_awake": self.keep_awake, "held_sleep": self.held_sleep, "plugin_update": self.plugin_update}
+        out = {"install_dir": self.install_dir, "home": str(self.home), "status": self.status, "update": self.update,
+               "settings": self.settings, "mods_rev": self._mods_rev, "job": job, "result": self.result,
+               "error": self.error, "keep_awake": self.keep_awake, "held_sleep": self.held_sleep,
+               "plugin_update": self.plugin_update}
+        if include_mods:
+            out["mods"] = self.mods
+        return out
 
     def set_install(self, folder):
         if self.job:
@@ -385,7 +394,8 @@ class Controller:
             raise LauncherError("That folder is not the game's: choose the one with fefw-launcher.AppImage in it.")
         self.install_dir = str(folder)
         self._save()
-        self.status = self.update = self.settings = self.mods = self.result = self.error = None
+        self.status = self.update = self.settings = self.result = self.error = None
+        self._set_mods(None)
         self.plugin_update = None
 
     def _new(self, argument, display=None, extra=()):
@@ -436,7 +446,7 @@ class Controller:
                and not (self.job or self._looking or self._closing) and (not self._watching or self._watching.done()))
         if due:
             self._watching = asyncio.ensure_future(self._read_status(quietly=True))
-        return self.state()
+        return self.state(include_mods=False)
 
     async def _look(self):
         self._looking += 1
@@ -489,11 +499,12 @@ class Controller:
         except LauncherError:
             answer = None
         if number == self._mods_number and folder == self.install_dir:
-            self.mods = answer if answer and answer.get("state") == "done" else None
+            self._set_mods(answer if answer and answer.get("state") == "done" else None)
 
     async def list_mods(self):
-        """Refreshes installed mods on demand (when opening the Mods tab). Not during a job."""
+        """Refreshes installed mods and status on demand (when opening the Mods tab or pressing Refresh). Not during a job."""
         if not self.job and self.install_dir:
+            await self._read_status(quietly=True)
             await self._read_mods()
 
     async def _mutate_mods(self, argument, extra, fallback_error):
@@ -509,15 +520,17 @@ class Controller:
         if answer.get("state") != "done":
             await self._read_mods()
             raise LauncherError(answer.get("message") or fallback_error)
+        renames = answer.get("renames") if isinstance(answer.get("renames"), dict) else {}
         if number == self._mods_number and folder == self.install_dir:
-            self.mods = answer
+            self._set_mods(answer)
         await self._read_status(quietly=True)
+        return renames
 
     async def toggle_mod(self, folder, enable):
-        await self._mutate_mods("--mods-toggle", [str(folder), "on" if enable else "off"], "The mod could not be toggled.")
+        return await self._mutate_mods("--mods-toggle", [str(folder), "on" if enable else "off"], "The mod could not be toggled.")
 
     async def reorder_mods(self, folders):
-        await self._mutate_mods("--mods-reorder", [json.dumps(list(folders))], "The mods could not be reordered.")
+        return await self._mutate_mods("--mods-reorder", [json.dumps(list(folders))], "The mods could not be reordered.")
 
     async def delete_mod(self, folder):
         await self._mutate_mods("--mods-delete", [str(folder)], "The mod could not be deleted.")
@@ -575,7 +588,8 @@ class Controller:
             self.update = check
 
     def _forget_everything(self):
-        self.status = self.update = self.settings = self.mods = None
+        self.status = self.update = self.settings = None
+        self._set_mods(None)
 
     def _forget(self, folder):
         """What was read before is not shown for an install that can no longer be read: it may have changed."""

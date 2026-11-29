@@ -3,8 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyFolderRename,
   conflictCount,
-  findModAfterMutation,
   formatBytes,
   modBadges,
   stripFolderPrefixes,
@@ -86,14 +86,15 @@ test("topLevelMoveOrder swaps adjacent top-level mods and ignores nested ones", 
   assert.equal(topLevelPosition(mods, "pack/nested"), null);
 });
 
-test("findModAfterMutation follows a mod across enable/disable and numeric renames", () => {
+test("applyFolderRename tracks exact old-to-new folder mappings including swaps and nested mods", () => {
   assert.equal(stripFolderPrefixes("_02-camera"), "camera");
   assert.equal(stripFolderPrefixes("-01_hud"), "hud");
 
-  const afterToggle = [makeMod({ folder: "_01-alpha", enabled: false }), makeMod({ folder: "02-beta" })];
-  assert.equal(findModAfterMutation(afterToggle, "01-alpha")?.folder, "_01-alpha");
-
-  const afterReorder = [makeMod({ folder: "01-beta" }), makeMod({ folder: "_02-alpha", enabled: false })];
-  assert.equal(findModAfterMutation(afterReorder, "_01-alpha")?.folder, "_02-alpha");
-  assert.equal(findModAfterMutation(afterReorder, "missing"), undefined);
+  // Swapping two mods with the same bare stem ("01-alpha" <-> "02-alpha")
+  assert.equal(applyFolderRename("01-alpha", { "01-alpha": "02-alpha", "02-alpha": "01-alpha" }), "02-alpha");
+  // Toggling a nested mod ("pack/alpha" -> "pack/_alpha")
+  assert.equal(applyFolderRename("pack/alpha", { "pack/alpha": "pack/_alpha" }), "pack/_alpha");
+  // Unchanged or missing map keeps original folder
+  assert.equal(applyFolderRename("01-alpha", {}), "01-alpha");
+  assert.equal(applyFolderRename("01-alpha", null), "01-alpha");
 });

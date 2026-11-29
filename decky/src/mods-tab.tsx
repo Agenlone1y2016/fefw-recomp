@@ -17,8 +17,8 @@ import { useEffect, useState } from "react";
 import { FaArrowDown, FaArrowUp, FaExclamationTriangle, FaPuzzlePiece, FaTrash } from "react-icons/fa";
 import { JobProgress, TabContainer } from "./game-tabs";
 import {
+  applyFolderRename,
   conflictCount,
-  findModAfterMutation,
   formatBytes,
   modBadges,
   topLevelMoveOrder,
@@ -112,13 +112,7 @@ function ModDetailsModal({ initialFolder, closeModal }: { initialFolder: string;
   const [trackedFolder, setTrackedFolder] = useState(initialFolder);
 
   const mods = state?.mods?.mods ?? [];
-  const mod = findModAfterMutation(mods, trackedFolder);
-
-  useEffect(() => {
-    if (mod && mod.folder !== trackedFolder) {
-      setTrackedFolder(mod.folder);
-    }
-  }, [mod, trackedFolder]);
+  const mod = mods.find((m) => m.folder === trackedFolder);
 
   const disabled = saving || checking || !!state?.job || state?.status?.busy === "job";
 
@@ -245,7 +239,10 @@ function ModDetailsModal({ initialFolder, closeModal }: { initialFolder: string;
           description={mod.enabled ? "Loaded when the game starts." : "Skipped when the game starts (_ prefix)."}
           checked={mod.enabled}
           disabled={disabled}
-          onChange={(on: boolean) => void applyToggleMod(mod.folder, on)}
+          onChange={(on: boolean) => {
+            const folder = mod.folder;
+            void applyToggleMod(folder, on).then((renames) => setTrackedFolder(applyFolderRename(folder, renames)));
+          }}
           bottomSeparator="standard"
         />
 
@@ -259,7 +256,11 @@ function ModDetailsModal({ initialFolder, closeModal }: { initialFolder: string;
               <DialogButton
                 style={{ minWidth: "unset", padding: "8px 14px" }}
                 disabled={disabled || !moveUpOrder}
-                onClick={() => moveUpOrder && void applyReorderMods(moveUpOrder)}
+                onClick={() => {
+                  if (!moveUpOrder) return;
+                  const folder = mod.folder;
+                  void applyReorderMods(moveUpOrder).then((renames) => setTrackedFolder(applyFolderRename(folder, renames)));
+                }}
               >
                 <FaArrowUp style={{ marginRight: "6px" }} />
                 Up
@@ -267,7 +268,11 @@ function ModDetailsModal({ initialFolder, closeModal }: { initialFolder: string;
               <DialogButton
                 style={{ minWidth: "unset", padding: "8px 14px" }}
                 disabled={disabled || !moveDownOrder}
-                onClick={() => moveDownOrder && void applyReorderMods(moveDownOrder)}
+                onClick={() => {
+                  if (!moveDownOrder) return;
+                  const folder = mod.folder;
+                  void applyReorderMods(moveDownOrder).then((renames) => setTrackedFolder(applyFolderRename(folder, renames)));
+                }}
               >
                 <FaArrowDown style={{ marginRight: "6px" }} />
                 Down

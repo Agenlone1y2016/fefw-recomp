@@ -546,8 +546,13 @@ pub fn toggle_mod(mods_dir: &Path, folder: &str, enable: bool) -> Result<String,
 /// Reorders top-level mods by applying zero-padded numeric prefixes (`01-`, `02-`, ...) while preserving
 /// each mod's enabled/disabled `_` prefix. Uses a two-phase rename to avoid collisions.
 pub fn reorder_top_level(mods_dir: &Path, ordered_folders: &[String]) -> Result<(), String> {
+    reorder_top_level_mapped(mods_dir, ordered_folders).map(|_| ())
+}
+
+/// Same as `reorder_top_level`, returning the old-to-new folder name mapping for every entry in `ordered_folders`.
+pub fn reorder_top_level_mapped(mods_dir: &Path, ordered_folders: &[String]) -> Result<BTreeMap<String, String>, String> {
     if ordered_folders.is_empty() {
-        return Ok(());
+        return Ok(BTreeMap::new());
     }
     let mut seen = HashSet::new();
     for f in ordered_folders {
@@ -562,6 +567,7 @@ pub fn reorder_top_level(mods_dir: &Path, ordered_folders: &[String]) -> Result<
 
     let width = if ordered_folders.len() >= 100 { 3 } else { 2 };
     let mut plan: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(ordered_folders.len());
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
     let mut targets_lower = HashSet::new();
 
     for (i, folder) in ordered_folders.iter().enumerate() {
@@ -573,6 +579,7 @@ pub fn reorder_top_level(mods_dir: &Path, ordered_folders: &[String]) -> Result<
         if !targets_lower.insert(new_name.to_ascii_lowercase()) {
             return Err(format!("Name collision while reordering: {new_name}"));
         }
+        renames.insert(folder.clone(), new_name.clone());
         let from = mods_dir.join(folder);
         let to = mods_dir.join(&new_name);
         if from != to {
@@ -581,7 +588,7 @@ pub fn reorder_top_level(mods_dir: &Path, ordered_folders: &[String]) -> Result<
     }
 
     if plan.is_empty() {
-        return Ok(());
+        return Ok(renames);
     }
 
     // Check that no target collides with an unrelated directory outside the rename set.
@@ -626,7 +633,7 @@ pub fn reorder_top_level(mods_dir: &Path, ordered_folders: &[String]) -> Result<
         }
     }
 
-    Ok(())
+    Ok(renames)
 }
 
 /// Deletes a mod directory after verifying it is a valid mod inside `mods_dir`.
