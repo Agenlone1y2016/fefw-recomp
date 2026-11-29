@@ -112,6 +112,12 @@ uint64_t system_tick() {
     return (v / freq) * hz + (v % freq) * hz / freq;     // split so the multiplication cannot overflow
 }
 
+uint64_t unpaused_ms() {
+    const uint64_t v = guest_qpc();
+    const uint64_t freq = qpc_freq();
+    return (v / freq) * 1000ull + (v % freq) * 1000ull / freq;
+}
+
 // SleepThread takes nanoseconds and the console timer is good to a few microseconds. Sleep() counts whole milliseconds on a
 // 1 ms or 15.6 ms grid, so the wait runs on a high-resolution waitable timer (100 ns units); Sleep() is only the fallback.
 // A zero or negative span yields, as on the console.

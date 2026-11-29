@@ -33,6 +33,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/gauge.h"
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
 #include "nxrt/write_watch.h"
@@ -65,8 +66,11 @@ static std::set<struct TexGpu*> g_live_set;
 // with are seconds long: the render thread reads the clock once at the start of a submission (resid_tick) and every reader takes that.
 std::atomic<uint32_t> g_resid_now{0};
 uint32_t resid_clock() {
-    static const auto t0 = std::chrono::steady_clock::now();
-    return static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()) + 1;
+    // Excludes runtime pause time so unfocusing/F1 menu does not age active textures past residency_idle_s (#283).
+    static const uint64_t t0 = nxrt::kernel::unpaused_ms();
+    const uint64_t now = nxrt::kernel::unpaused_ms();
+    const uint64_t ms = now >= t0 ? now - t0 : 0;
+    return static_cast<uint32_t>(ms) + 1u;
 }
 uint32_t resid_ms() {
     const uint32_t v = g_resid_now.load(std::memory_order_relaxed);

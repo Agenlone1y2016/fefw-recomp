@@ -25,4 +25,35 @@ inline MirrorCap mirror_cap(uint64_t vram_bytes, int64_t explicit_mb, bool share
     return {std::min(kMirrorCapMax, vram_bytes / 4), vram_bytes / 4 < kMirrorCapMax ? "a quarter of the video memory" : "2048 MiB"};
 }
 
+struct MirrorPressure {
+    bool proactive = false;   // proactively evict idle chunks in mirror_begin_submit
+    bool refuse = false;      // require evict credit (or hard_stop) before allocating a new chunk
+    bool hard_stop = false;   // emergency OOM (>= 96%): do not allocate even with evict credit
+    bool fast_idle = false;   // use shorter (10 s) idle threshold for proactive eviction
+    int pct = 0;              // effective pressure percent (for target size & logging)
+};
+
+// All in percent; -1: not known. live_pct: video memory in use without free room inside VMA blocks; os_pct: raw OS usage
+// (VK_EXT_memory_budget) including free space inside VMA blocks; pressure_percent: [nvn] pool_mirror_pressure_percent (0 = off).
+// Fragmented VMA blocks can pin os_pct at 85-91% while live_pct is much lower (#283); only trigger pressure when live_pct reaches
+// pressure_percent or os_pct nears WDDM paging (>= max(pressure_percent + 7, 92)%).
+inline MirrorPressure mirror_pressure(int live_pct, int os_pct, int pressure_percent) {
+    MirrorPressure p;
+    if (pressure_percent <= 0) return p;
+    const int os_hard = std::min(96, std::max(pressure_percent + 7, 92));
+    int eff = live_pct;
+    if (eff < 0) {
+        eff = os_pct;
+    } else if (os_pct >= os_hard) {
+        eff = std::max(eff, os_pct);
+    }
+    if (eff < 0) return p;
+    p.pct = eff;
+    p.hard_stop = os_pct >= 96 || eff >= 96;
+    p.refuse = eff >= pressure_percent;
+    p.proactive = eff >= std::max(pressure_percent - 5, 1);
+    p.fast_idle = eff >= 90;
+    return p;
+}
+
 }  // namespace nxrt::nvn

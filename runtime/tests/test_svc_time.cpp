@@ -673,6 +673,7 @@ NXTEST(kernel_pause_freezes_system_tick_and_blocks_other_threads) {
     kernel::wait_if_paused();
 
     const uint64_t t_frozen_1 = kernel::system_tick();
+    const uint64_t ms_frozen_1 = kernel::unpaused_ms();
     std::atomic<bool> worker_entered{false};
     std::atomic<bool> worker_resumed{false};
     std::thread worker([&] {
@@ -683,7 +684,9 @@ NXTEST(kernel_pause_freezes_system_tick_and_blocks_other_threads) {
     while (!worker_entered.load(std::memory_order_acquire)) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
     const uint64_t t_frozen_2 = kernel::system_tick();
+    const uint64_t ms_frozen_2 = kernel::unpaused_ms();
     CHECK_EQ(t_frozen_1, t_frozen_2);
+    CHECK_EQ(ms_frozen_1, ms_frozen_2);
     CHECK(!worker_resumed.load(std::memory_order_acquire));
 
     kernel::set_paused(false);
@@ -691,10 +694,13 @@ NXTEST(kernel_pause_freezes_system_tick_and_blocks_other_threads) {
     worker.join();
     CHECK(worker_resumed.load(std::memory_order_acquire));
 
-    // After unpausing, system_tick() must not have jumped by the 60 ms pause duration.
+    // After unpausing, system_tick() and unpaused_ms() must not have jumped by the 60 ms pause duration.
     const uint64_t t_after = kernel::system_tick();
+    const uint64_t ms_after = kernel::unpaused_ms();
     const uint64_t delta_ms = (t_after - t_frozen_1) * 1000ull / kernel::tick_hz();
     CHECK(delta_ms < 40);
+    CHECK(ms_after >= ms_frozen_1);
+    CHECK(ms_after - ms_frozen_1 < 40);
 }
 
 NXTEST(kernel_sleep_preserves_remaining_time_across_pause) {
