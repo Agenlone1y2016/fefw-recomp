@@ -427,10 +427,104 @@ NXTEST(rate_tracker_separates_bc1_and_bc7) {
     {   // Integrated GPU starts in slow/cached class, stays slow through fast BC1 passes until BC7 itself proves fast
         AstcRateTracker tr;
         CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, true), static_cast<uint8_t>(1u << static_cast<unsigned>(AstcKind::Bc7)));
         for (int i = 0; i < 10; ++i) tr.record(AstcKind::Bc1, rate(0.5), 1.0, limit, sec + i * (sec / 10), hold, false);
         CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);      // BC7 still unmeasured
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, true), static_cast<uint8_t>(1u << static_cast<unsigned>(AstcKind::Bc7)));
         for (int i = 0; i < 6; ++i) tr.record(AstcKind::Bc7, rate(1.5), 1.0, limit, sec + (10 + i) * (sec / 10), hold, false);
         CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 1);      // BC7 itself measured fast
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, true), static_cast<uint8_t>(0));
+    }
+    {   // Fast GPU that entered cached class during a slow load recovers via periodic probes once loading ends
+        using nxrt::nvn::be::gpu::AstcCacheProbe;
+        AstcRateTracker tr;
+        AstcCacheProbe probe;
+        uint64_t t = sec;
+        probe.reset(t);
+        auto feed = [&](AstcKind k, double ms_per_mtexel, uint64_t now_ns, bool integrated) {
+            const double r = rate(ms_per_mtexel);
+            const bool needed = tr.holds_cached(k, 1.0, cache_rate, integrated);
+            tr.record(k, r, 1.0, limit, now_ns, hold, false);
+            const int sp = tr.cache_speed(1.0, cache_rate, integrated);
+            const uint8_t mask = tr.cached_kind_mask(1.0, cache_rate, integrated);
+            const bool needed_after = (mask & static_cast<uint8_t>(1u << static_cast<unsigned>(k))) != 0;
+            probe.note_sample(now_ns, sp == 2, needed || needed_after, r >= cache_rate);
+            return sp;
+        };
+        // 1 fast pass followed by 6 slow load-time passes selects the cached class
+        CHECK_EQ(feed(AstcKind::Bc7, 1.0, t, false), 0);
+        for (int i = 0; i < 6; ++i) {
+            t += sec / 10;
+            feed(AstcKind::Bc7, 10.0, t, false);
+        }
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 2);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate), static_cast<uint8_t>(1u << static_cast<unsigned>(AstcKind::Bc7)));
+        // Before kBaseNs elapses, warm cache hits do not probe
+        CHECK(!probe.claim(t + AstcCacheProbe::kBaseNs - 1));
+        // After kBaseNs, exactly one caller claims the probe
+        t += AstcCacheProbe::kBaseNs;
+        CHECK(probe.claim(t));
+        CHECK(!probe.claim(t));                                  // concurrent worker blocked until probe completes
+        // Loading has ended: fast probe arms immediate follow-up probes until median recovers to fast (speed 1)
+        int probes = 0;
+        while (tr.cache_speed(1.0, cache_rate) == 2 && probes < 32) {
+            t += sec / 60;
+            feed(AstcKind::Bc7, 0.8, t, false);
+            ++probes;
+            if (tr.cache_speed(1.0, cache_rate) == 2) {
+                CHECK(probe.claim(t));                           // immediate follow-up armed without waiting kBaseNs
+                CHECK(!probe.claim(t));
+            }
+        }
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate), 1);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate), static_cast<uint8_t>(0));
+        CHECK(probes <= 8);
+    }
+    {   // Slow GPU backs off probe interval up to kMaxNs, suppresses probes during slow cache misses, and resists a single fast outlier
+        using nxrt::nvn::be::gpu::AstcCacheProbe;
+        AstcRateTracker tr;
+        AstcCacheProbe probe;
+        uint64_t t = sec;
+        probe.reset(t);
+        auto feed = [&](AstcKind k, double ms_per_mtexel, uint64_t now_ns) {
+            const double r = rate(ms_per_mtexel);
+            const bool needed = tr.holds_cached(k, 1.0, cache_rate, true);
+            tr.record(k, r, 1.0, limit, now_ns, hold, false);
+            const int sp = tr.cache_speed(1.0, cache_rate, true);
+            const uint8_t mask = tr.cached_kind_mask(1.0, cache_rate, true);
+            const bool needed_after = (mask & static_cast<uint8_t>(1u << static_cast<unsigned>(k))) != 0;
+            probe.note_sample(now_ns, sp == 2, needed || needed_after, r >= cache_rate);
+            return sp;
+        };
+        // Natural slow misses every 2 s keep pushing the probe deadline forward without doubling the base interval
+        for (int i = 0; i < 6; ++i) {
+            t += 2 * sec;
+            CHECK(!probe.claim(t));
+            CHECK_EQ(feed(AstcKind::Bc7, 10.0, t), 2);
+        }
+        CHECK_EQ(probe.interval_ns.load(), AstcCacheProbe::kBaseNs);
+        // Fast BC1 passes do not arm follow-up probes while BC7 is the slow kind
+        for (int i = 0; i < 6; ++i) CHECK_EQ(feed(AstcKind::Bc1, 0.5, t + i), 2);
+        CHECK(!probe.claim(t + AstcCacheProbe::kBaseNs - 1));
+        // Consecutive slow probes double interval: 5 s -> 10 s -> 20 s -> 30 s (kMaxNs)
+        const uint64_t expected[] = { 10 * sec, 20 * sec, AstcCacheProbe::kMaxNs, AstcCacheProbe::kMaxNs };
+        uint64_t wait = AstcCacheProbe::kBaseNs;
+        for (uint64_t next_wait : expected) {
+            t += wait;
+            CHECK(probe.claim(t));
+            CHECK_EQ(feed(AstcKind::Bc7, 10.0, t), 2);
+            CHECK_EQ(probe.interval_ns.load(), next_wait);
+            CHECK(!probe.claim(t + next_wait - 1));
+            wait = next_wait;
+        }
+        // A single lucky fast outlier triggers one follow-up probe; when that times slow, speed stays 2 and backoff resumes
+        t += wait;
+        CHECK(probe.claim(t));
+        CHECK_EQ(feed(AstcKind::Bc7, 1.5, t), 2);
+        CHECK(probe.claim(t + 1));                               // one immediate follow-up
+        CHECK(!probe.claim(t + 1));                              // only one at a time
+        CHECK_EQ(feed(AstcKind::Bc7, 10.0, t + 2), 2);           // slow again: stays cached and backs off
+        CHECK(!probe.claim(t + 2 + AstcCacheProbe::kBaseNs));
     }
     {   // Slow BC7 banded into minimum-size bands (e.g. 1024x1024 ASTC 6x6, 2048x2048 ASTC 10x10) must still reach record() and hand off
         using nxrt::nvn::be::gpu::astc_band_rows;

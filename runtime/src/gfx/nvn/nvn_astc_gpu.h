@@ -24,6 +24,7 @@
 // Tests: tests/gfx/test_nvn_astc_gpu.cpp; [nvn] astc_gpu_probe, astc_gpu_fail_test and astc_gpu_slow (docs/CONFIG.md).
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -144,6 +145,81 @@ struct AstcRateTracker {
         if (integrated) return at(AstcKind::Bc7).samples >= 6 ? 1 : 2;
         return any ? 1 : 0;
     }
+
+    // True when `kind` is keeping cache_speed() in the slow/cached class (2): either its median is slower than cache_rate, or
+    // (integrated GPU) it is BC7 and does not have 6 samples yet.
+    bool holds_cached(AstcKind kind, double slow, double cache_rate, bool integrated = false) const {
+        if (kind == AstcKind::Rgba) return false;
+        const Entry& e = at(kind);
+        if (e.samples >= 6) return e.win.median() / slow < cache_rate;
+        return integrated && kind == AstcKind::Bc7;
+    }
+
+    // Bitmask of AstcKind values currently keeping cache_speed() in class 2 (used to target periodic cache probes).
+    uint8_t cached_kind_mask(double slow, double cache_rate, bool integrated = false) const {
+        uint8_t mask = 0;
+        for (size_t i = 0; i < kKinds; ++i)
+            if (holds_cached(static_cast<AstcKind>(i), slow, cache_rate, integrated)) mask |= static_cast<uint8_t>(1u << i);
+        return mask;
+    }
+};
+
+// Periodic re-probe scheduler while auto caching is active (speed == 2): if a fast GPU briefly times slow during an initial load and
+// enters the cached class, warm cache hits stop producing GPU timing samples and the median cannot recover on its own. While cached,
+// claim() occasionally lets one eligible ASTC texture bypass the cache and time on the GPU:
+//   * Starts with kBaseNs (5 s) between probes, doubling up to kMaxNs (30 s) on consecutive slow probe passes so a genuinely slow GPU
+//     hardly probes at all.
+//   * A fast pass on a kind holding speed at 2 immediately arms one follow-up probe (next_ns = 0) and resets the backoff, so a GPU that
+//     is fast again recovers its median in a handful of textures without a multi-thread burst (each claim advances next_ns atomically).
+//   * Any slow pass on a needed kind (including natural cache misses) pushes next_ns forward, avoiding extra probes while misses already
+//     supply fresh timings.
+struct AstcCacheProbe {
+    static constexpr uint64_t kBaseNs = 5ull * 1000000000ull;
+    static constexpr uint64_t kMaxNs = 30ull * 1000000000ull;
+
+    std::atomic<uint64_t> next_ns{kBaseNs};
+    std::atomic<uint64_t> interval_ns{kBaseNs};
+    std::atomic<bool> probed{false};
+
+    void reset(uint64_t now_ns = 0) {
+        probed.store(false, std::memory_order_relaxed);
+        interval_ns.store(kBaseNs, std::memory_order_relaxed);
+        next_ns.store(now_ns + kBaseNs, std::memory_order_release);
+    }
+
+    // Any thread. Called when auto caching is active (speed == 2) for a cached BC7/BC1 texture large enough to time.
+    // Returns true for at most one caller per probe window.
+    bool claim(uint64_t now_ns) {
+        uint64_t due = next_ns.load(std::memory_order_acquire);
+        if (now_ns < due) return false;
+        const uint64_t step = interval_ns.load(std::memory_order_relaxed);
+        const uint64_t next = now_ns + (step ? step : kBaseNs);
+        if (!next_ns.compare_exchange_strong(due, next, std::memory_order_acq_rel, std::memory_order_relaxed))
+            return false;
+        probed.store(true, std::memory_order_release);
+        return true;
+    }
+
+    // Render thread, after a timed pass is recorded.
+    void note_sample(uint64_t now_ns, bool still_cached, bool needed_kind, bool pass_fast) {
+        if (!still_cached) {
+            reset(now_ns);
+            return;
+        }
+        if (!needed_kind) return;
+        if (pass_fast) {
+            probed.store(false, std::memory_order_relaxed);
+            interval_ns.store(kBaseNs, std::memory_order_relaxed);
+            next_ns.store(0, std::memory_order_release);
+        } else {
+            uint64_t step = interval_ns.load(std::memory_order_relaxed);
+            if (probed.exchange(false, std::memory_order_acq_rel)) {
+                step = step < kMaxNs / 2 ? step * 2 : kMaxNs;
+                interval_ns.store(step, std::memory_order_relaxed);
+            }
+            next_ns.store(now_ns + (step ? step : kBaseNs), std::memory_order_release);
+        }
+    }
 };
 
 constexpr uint64_t kAstcMinTimedTexels = 65536;
@@ -187,6 +263,10 @@ bool astc_gpu_upgrade();
 // (TexCaps::skip_entries). auto: while the GPU is fast (as astc_gpu_cache = auto; also before its rate is measured), unless astc_gpu_cache = on
 // or astc_gpu_upgrade asks for entries. On an RTX 4070 Super the hub's load frame took 2.4 to 3.0 s transcoding and 4.0 to 13.3 s reading entries.
 bool astc_gpu_skip_entries();
+// Any thread. Called from prepare_texture (TexCaps::skip_entry_probe) only when caps.skip_entries is false and a BC7/BC1 cache entry is
+// about to be read: while auto caching is active (speed == 2), occasionally lets one timed-size texture bypass the cache so a fast GPU
+// whose initial load timed slowly can recover its median once loading ends.
+bool astc_gpu_probe_entry(bool is_bc1, uint64_t texels);
 
 enum class AstcGpu { Done, Deferred, Failed };
 // Render thread, no pass open on f.cb. prep: a gpu_astc result for t whose format is the image's. staged: the upload buffer a background

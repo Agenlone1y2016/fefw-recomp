@@ -2839,6 +2839,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
     if (caps.gpu_astc) {
         caps.upgrade = astc_gpu_upgrade();
         caps.skip_entries = astc_gpu_skip_entries();   // [gfx] astc_gpu_cache_read: a fast GPU transcodes again rather than read BC7 / BC1 entries
+        caps.skip_entry_probe = astc_gpu_probe_entry;
     }
     // Reused from upload to upload (render thread): prepare_texture writes into the data buffer it already has, so a first visit's hundreds
     // of megabytes of untiles and stand-ins stop paging in fresh memory per texture (page faults and zeroing on the render thread). A buffer
@@ -2956,6 +2957,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         from_job = false;
         caps.gpu_astc = false;
         caps.skip_entries = caps.skip_entries && gpu_queued;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
+        caps.skip_entry_probe = nullptr;
         caps.provisional = gpu_queued || texprep::wants_provisional(t);
         ok = prepare_texture(*t, caps, prep);
     }

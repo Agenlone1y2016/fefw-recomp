@@ -46,6 +46,8 @@ struct TexCaps {
                                  // its untiled ASTC blocks (PreparedTexture::gpu_astc) for the GPU layer to decode and encode. Wins over cache_only and provisional.
     bool skip_entries = false;   // [gfx] astc_gpu_cache_read (gpu::astc_gpu_skip_entries): BC7 and BC1 entries of the disk cache are not read (RGBA8 and BC5 entries
                                  // still are); with gpu_astc the texture goes to the GPU, without it (a queued GPU transcode's stand-in) the quick transcode is made
+    bool (*skip_entry_probe)(bool is_bc1, uint64_t texels) = nullptr;   // optional (gpu::astc_gpu_probe_entry): when !skip_entries && gpu_astc,
+                                                                        // occasionally bypass a BC7/BC1 cache hit to re-time the GPU
 };
 
 struct PreparedLevel {

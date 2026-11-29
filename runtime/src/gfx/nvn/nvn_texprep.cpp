@@ -337,6 +337,7 @@ void worker_main() {
             if (jc.gpu_astc) {
                 jc.upgrade = gpu::astc_gpu_upgrade();
                 jc.skip_entries = gpu::astc_gpu_skip_entries();
+                jc.skip_entry_probe = gpu::astc_gpu_probe_entry;
             }
             ok = prepare_guarded(*t, jc, *res, crashed);
             // no cache entry: the job transcodes it itself (one thread, below normal priority) and writes the entry; take does not wait for this
