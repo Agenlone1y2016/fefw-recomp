@@ -406,3 +406,32 @@ NXTEST(gamepad_calls_on_unknown_id) {
     CHECK(!platform::gamepad_rumble(bogus, 0, 0, 0));
     CHECK(!platform::gamepad_rumble(bogus, 65535, 65535, 100));
 }
+
+// ---- (10) window creation on a chosen display -----------------------------------------------------------------------
+
+NXTEST(create_window_on_monitor) {
+    Session s(false);
+    REQUIRE(s.ok);
+    const int n = platform::display_count();
+
+    if (n >= 1) {
+        platform::WindowDesc d;
+        d.width = 640;
+        d.height = 360;
+        d.monitor = 1;
+        d.hidden = true;
+        REQUIRE(platform::create_window(d));
+        CHECK_EQ(platform::window_display(), 1);
+        platform::destroy_window();
+    }
+
+    // An out-of-range monitor number falls back to the default display without failing creation.
+    platform::WindowDesc fallback;
+    fallback.width = 640;
+    fallback.height = 360;
+    fallback.monitor = n + 10;
+    fallback.hidden = true;
+    REQUIRE(platform::create_window(fallback));
+    if (n >= 1) CHECK(platform::window_display() >= 1);
+    platform::destroy_window();
+}

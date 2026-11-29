@@ -240,18 +240,36 @@ void hdr_set_state(const HdrState& s) {
     g_seq.store(a + 2, std::memory_order_release);
 }
 
+namespace {
+void resolve_hdr_levels(HdrState* hs) {
+    const Settings es = settings();
+    hdr_resolve_levels(es.hdr, hs->display_hdr, hs->display_peak_nits, hs->display_sdr_white_nits, &hs->paper_white_nits, &hs->peak_nits);
+    if (es.hdr.mode == HdrMode::Native && es.hdr.paper_white_nits <= 0 && hs->game_standard_nits >= 80.0f) {
+        // the game's SDR-graded range is what a Switch 2 shows at the TV's paper white; [hdr] paper_white_nits, when set, still wins
+        hs->paper_white_nits = std::clamp(hs->game_standard_nits, 80.0f, 500.0f);
+        hs->peak_nits = std::max(hs->peak_nits, hs->paper_white_nits);
+    }
+    hs->peak_ratio = hs->output == OutputKind::Sdr8 ? 1.0f : peak_ratio(hs->peak_nits, hs->paper_white_nits, static_cast<float>(es.hdr.highlight_boost));
+    hs->ui_nits = static_cast<float>(es.hdr.ui_nits);
+}
+}  // namespace
+
 void hdr_refresh_levels() {
     HdrState hs = hdr_state();
     if (!hs.scene_hdr) return;
-    const Settings es = settings();
-    hdr_resolve_levels(es.hdr, hs.display_hdr, hs.display_peak_nits, hs.display_sdr_white_nits, &hs.paper_white_nits, &hs.peak_nits);
-    if (es.hdr.mode == HdrMode::Native && es.hdr.paper_white_nits <= 0 && hs.game_standard_nits >= 80.0f) {
-        // the game's SDR-graded range is what a Switch 2 shows at the TV's paper white; [hdr] paper_white_nits, when set, still wins
-        hs.paper_white_nits = std::clamp(hs.game_standard_nits, 80.0f, 500.0f);
-        hs.peak_nits = std::max(hs.peak_nits, hs.paper_white_nits);
+    resolve_hdr_levels(&hs);
+    hdr_set_state(hs);
+}
+
+void hdr_update_display(bool display_hdr, float display_peak_nits, float display_sdr_white_nits) {
+    HdrState hs = hdr_state();
+    hs.display_hdr = display_hdr;
+    hs.display_peak_nits = display_peak_nits;
+    hs.display_sdr_white_nits = display_sdr_white_nits;
+    if (hs.scene_hdr) {
+        resolve_hdr_levels(&hs);
+        hs.metadata_serial++;
     }
-    hs.peak_ratio = hs.output == OutputKind::Sdr8 ? 1.0f : peak_ratio(hs.peak_nits, hs.paper_white_nits, static_cast<float>(es.hdr.highlight_boost));
-    hs.ui_nits = static_cast<float>(es.hdr.ui_nits);
     hdr_set_state(hs);
 }
 

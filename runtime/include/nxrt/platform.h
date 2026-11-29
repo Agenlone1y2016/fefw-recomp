@@ -18,6 +18,7 @@ bool initialised();
 struct WindowDesc {
     const char* title = "nxrt";
     int width = 1280, height = 720;     // client size in screen coordinates at creation
+    int monitor = 0;                    // 0 = OS default, 1.. = centre on that display (falls back to default if not connected)
     bool resizable = true;
     bool hidden = false;                // also forced by [gfx] hidden / NXRT_GFX_HIDDEN
 };

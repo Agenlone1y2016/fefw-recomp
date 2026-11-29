@@ -33,6 +33,7 @@ bool load();
 // What the launcher needs from the settings before the window exists.
 struct DisplayConfig {
     int width = 1280, height = 720;         // windowed client size
+    int monitor = 0;                        // 0 = automatic (OS default), 1.. = monitor number in system order
     std::string window_mode = "windowed";   // "windowed" "borderless" "exclusive"
     bool vsync = false;
     int fps_cap = 60;                       // 0 = unlimited

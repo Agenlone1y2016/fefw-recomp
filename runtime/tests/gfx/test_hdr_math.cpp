@@ -9,6 +9,7 @@
 #include "test_framework.h"
 
 #include "extras/hdr_math.h"
+#include "nxrt/extras.h"
 
 NXTEST_GROUP(hdr_math)
 
@@ -184,4 +185,63 @@ NXTEST(encode_hdr10_and_scrgb_clamps_and_scales) {
 
     hdr::encode_scrgb(hundred, o, out);                                  // capped at 1000 / 80
     for (int c = 0; c < 3; ++c) CHECK(std::fabs(out[c] - 12.5f) < 1e-4f);
+}
+
+// ---- display HDR refresh --------------------------------------------------------------------------------------------------------
+
+NXTEST(hdr_update_display_refreshes_levels_and_metadata) {
+    const hdr::Settings saved_set = hdr::settings();
+    const hdr::HdrState saved_hs = hdr::hdr_state();
+
+    hdr::Settings set = saved_set;
+    set.hdr.mode = hdr::HdrMode::Auto;
+    set.hdr.peak_nits = 0;
+    set.hdr.paper_white_nits = 0;
+    set.hdr.highlight_boost = 1.0;
+    hdr::set_settings(set);
+
+    // Active HDR scene: moving to a display with different peak / SDR white updates auto levels and bumps metadata_serial.
+    hdr::HdrState init;
+    init.scene_hdr = true;
+    init.output = hdr::OutputKind::Hdr10;
+    init.display_hdr = true;
+    init.display_peak_nits = 400.0f;
+    init.display_sdr_white_nits = 200.0f;
+    init.metadata_serial = 5;
+    hdr::hdr_set_state(init);
+
+    hdr::hdr_update_display(true, 1000.0f, 240.0f);
+    const hdr::HdrState after = hdr::hdr_state();
+    CHECK(after.scene_hdr);
+    CHECK(after.output == hdr::OutputKind::Hdr10);
+    CHECK(after.display_hdr);
+    CHECK_EQ(after.display_peak_nits, 1000.0f);
+    CHECK_EQ(after.display_sdr_white_nits, 240.0f);
+    CHECK_EQ(after.paper_white_nits, 240.0f);
+    CHECK_EQ(after.peak_nits, 1000.0f);
+    CHECK(std::fabs(after.peak_ratio - hdr::peak_ratio(1000.0f, 240.0f, 1.0f)) < 1e-4f);
+    CHECK_EQ(after.metadata_serial, 6u);
+
+    // SDR scene: display HDR fields still reflect the new monitor, while scene_hdr, output, levels and metadata_serial stay put.
+    hdr::HdrState sdr;
+    sdr.scene_hdr = false;
+    sdr.output = hdr::OutputKind::Sdr8;
+    sdr.paper_white_nits = 203.0f;
+    sdr.peak_nits = 1000.0f;
+    sdr.metadata_serial = 9;
+    hdr::hdr_set_state(sdr);
+
+    hdr::hdr_update_display(true, 1200.0f, 260.0f);
+    const hdr::HdrState after_sdr = hdr::hdr_state();
+    CHECK(!after_sdr.scene_hdr);
+    CHECK(after_sdr.output == hdr::OutputKind::Sdr8);
+    CHECK(after_sdr.display_hdr);
+    CHECK_EQ(after_sdr.display_peak_nits, 1200.0f);
+    CHECK_EQ(after_sdr.display_sdr_white_nits, 260.0f);
+    CHECK_EQ(after_sdr.paper_white_nits, 203.0f);
+    CHECK_EQ(after_sdr.peak_nits, 1000.0f);
+    CHECK_EQ(after_sdr.metadata_serial, 9u);
+
+    hdr::set_settings(saved_set);
+    hdr::hdr_set_state(saved_hs);
 }

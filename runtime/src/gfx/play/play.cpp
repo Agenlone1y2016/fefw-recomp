@@ -55,6 +55,7 @@
 #include "nxrt/timestep.h"
 #include "nxrt/tt.h"
 #include "nxrt/update_check.h"
+#include "extras/win_display.h"
 #include "menu_mouse.h"
 #include "play_engine.h"
 #include "play_game.h"
@@ -263,6 +264,7 @@ struct G {
     bool jc2_captured = false;           // play captured the mouse for the Joy-Con 2 mouse (not for a camera)
     uint64_t jc2_click_until[2] = {};    // a click shorter than a frame still reaches the game: left (R), right (ZR) held until then
     uint64_t last_status_ns = 0;
+    int last_display = 0;                // display number last seen on the main thread (avoids duplicate display-HDR queries)
     bool warned_thread = false;
 
     // button prompts: the device the player used last (Auto style) and a counter that changes with the bindings
@@ -523,6 +525,23 @@ void set_window_mode(const std::string& mode) {
     st.limiter.reset_schedule();
 }
 
+// Re-queries Windows' HDR state and luminance when the window moves to another display (F1 Monitor or dragging the window).
+// Updates auto peak / paper white levels and triggers an HDR metadata resend; scene_hdr and swapchain format stay as decided at start.
+void on_display_changed() {
+    G& st = g();
+    if (!st.window) return;
+    const int cur = platform::window_display();
+    if (cur == 0 || cur == st.last_display) return;
+    st.last_display = cur;
+    st.limiter.reset_schedule();
+    apply_frame_cap(st.settings);   // another display can mean another refresh rate
+    extras::DisplayHdrInfo di;
+    extras::query_display_hdr(platform::native_hwnd(), &di);
+    extras::hdr_update_display(di.hdr_enabled, di.valid ? di.max_nits : 0.0f, di.valid ? di.sdr_white_nits : 80.0f);
+    NXLOG_I(kTag, "display %d (%s): hdr %s, peak %.0f nits, SDR white %.0f nits (%s)", cur, di.monitor,
+            di.hdr_enabled ? "on" : "off", di.max_nits, di.sdr_white_nits, di.how);
+}
+
 void toggle_fullscreen() {
     G& st = g();
     if (!st.window) return;
@@ -681,6 +700,9 @@ void handle_event(const input::Event& e, uint64_t now) {
         case EventType::WindowRestored:
         case EventType::WindowMinimized:
             st.limiter.reset_schedule();
+            break;
+        case EventType::WindowDisplayChanged:
+            on_display_changed();
             break;
         case EventType::GamepadAdded:
             NXLOG_I(kTag, "controller %u connected", static_cast<unsigned>(e.u.gamepad.id));
@@ -844,7 +866,10 @@ int update_hook(::Ctx*, uint64_t, void*) {
             haptic::configure(static_cast<haptic::Mode>(s.pad.haptic), s.pad.haptic_strength, s.pad.rumble_scale, s.pad.rumble, s.pad.hd_haptics,
                               s.pad.dualsense_full_volume);
             if (st.window && s.display.monitor != old_monitor && s.display.monitor > 0) {
-                if (platform::move_to_display(s.display.monitor)) st.limiter.reset_schedule();
+                if (platform::move_to_display(s.display.monitor)) {
+                    st.limiter.reset_schedule();
+                    on_display_changed();
+                }
                 apply_frame_cap(s);                        // another display can mean another refresh rate
             }
             if (s.display.window_mode != old_mode) {
@@ -1473,6 +1498,7 @@ DisplayConfig display() {
     DisplayConfig d;
     d.width = st.settings.display.width;
     d.height = st.settings.display.height;
+    d.monitor = st.settings.display.monitor;
     d.window_mode = st.settings.display.window_mode;
     d.vsync = st.settings.display.vsync;
     d.fps_cap = st.settings.display.fps_cap;
@@ -1562,6 +1588,7 @@ bool start(const StartOptions& opt) {
     if (st.window || st.overlay) svc_set_busy_hook(&busy_pump);
     kernel::set_blocked_hook(GetCurrentThreadId(), &keyboard_service);
     if (st.window && st.settings.display.monitor > 0) platform::move_to_display(st.settings.display.monitor);
+    if (st.window) st.last_display = platform::window_display();
     // The window starts windowed: also call this for "windowed" where that is not allowed. The saved setting is left as it is.
     const bool no_windowed = platform::allowed_mode(platform::FullscreenMode::Windowed) != platform::FullscreenMode::Windowed;
     if (st.window && (st.settings.display.window_mode != "windowed" || no_windowed)) set_window_mode(st.settings.display.window_mode);
