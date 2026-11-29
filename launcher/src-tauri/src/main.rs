@@ -854,6 +854,7 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
         return Err("fefw.exe is not built yet. Run Set up first.".into());
     }
     if package_tools().is_some() {
+        let _lock = lock::acquire(&exe_dir())?;
         play::sync_runtime_files(&exe_dir(), &p.game_dir)?;
     }
     let vars = steam_vars(&cfg, &p.game_dir)?;

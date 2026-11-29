@@ -292,6 +292,7 @@ fn run_update(cfg: &Config) -> Result<Value, String> {
             "version": s.version,
             "rebuild": s.rebuild,
             "rebuild_reason": s.rebuild_reason,
+            "warning": s.warning,
             "message": format!("Version {} is installed.", release.version),
         })),
         Err(message) if message == update::CANCELLED => Ok(json!({ "state": "cancelled", "message": message })),

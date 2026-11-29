@@ -303,7 +303,9 @@ fn sync_file(src: &Path, dst: &Path) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", crate::dump::fwd(parent)))?;
     }
     let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("runtime");
-    let tmp = dst.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dst.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     std::fs::copy(src, &tmp).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("cannot copy {} to {}: {e}", crate::dump::fwd(src), crate::dump::fwd(dst))

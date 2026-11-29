@@ -50,7 +50,8 @@ function updateCard(cfg) {
         : s.rebuild === false
           ? `<div class="banner ok">${icon('circle-check')}<div>${esc(t('about.rebuildNotNeeded'))}</div></div>`
           : '';
-    body = `<div class="banner ok">${icon('circle-check')}<div>${esc(updMessage(s.message))}</div></div>${rebuild}
+    const warning = s.warning ? `<div class="banner warn">${icon('triangle-alert')}<div>${esc(s.warning)}</div></div>` : '';
+    body = `<div class="banner ok">${icon('circle-check')}<div>${esc(updMessage(s.message))}</div></div>${warning}${rebuild}
       <div class="row"><button class="btn primary" id="restart">${icon('rotate-cw')}${esc(t('about.restartLauncher'))}</button></div>`;
   } else if (running) {
     const pct = s.total ? Math.floor((100 * s.done) / s.total) : null;
