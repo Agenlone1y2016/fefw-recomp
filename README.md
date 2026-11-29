@@ -157,9 +157,10 @@ Any controller works, and so do the keyboard and mouse, with no setup. **F1** op
 ### DLC and mods
 
 Your own dumped DLC and RomFS, exefs and DLL mods are supported. On the launcher's **Mods** page you can enable, disable and
-reorder installed mods, install archives (`.zip`, `.7z`, `.rar`) or folders by dragging and dropping them onto the window, and
-browse or update featured and [GameBanana](https://gamebanana.com/games/26274) mods directly. A DLL mod runs with the same rights
-as the game: only install mods you trust. See [docs/MODS.md](docs/MODS.md).
+reorder installed mods, install archives (`.zip`, `.7z`, or `.rar` when a system extractor such as 7-Zip or Windows 11 `tar` is
+installed) or extracted folders by dragging and dropping them onto the window, and browse or update featured and
+[GameBanana](https://gamebanana.com/games/26274) mods directly. A DLL mod runs with the same rights as the game: only install mods
+you trust. See [docs/MODS.md](docs/MODS.md).
 
 ### Launcher and menu language
 

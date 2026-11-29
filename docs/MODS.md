@@ -11,8 +11,10 @@ page lists the DLC it found. RecompLauncher's Easy Setup can also take a folder 
 The launcher's **Mods** page manages mods in the `mods\` folder next to the launcher:
 
 - **Installed**: toggle mods on or off, reorder top-level mods, see file conflicts and rebuild warnings, and toggle DLL mods.
-- **Install**: click **Install** (or drag and drop a `.zip`, `.7z`, `.rar` archive or folder onto the **Mods** page) to preview and
-  install mods into the expected `romfs\` / `exefs\` layout.
+- **Install**: click **Install** (or drag and drop a `.zip`, `.7z`, or `.rar` archive, or an extracted folder, onto the **Mods**
+  page) to preview and install mods into the expected `romfs\` / `exefs\` layout. `.zip` and `.7z` are built in; `.rar` uses a
+  system extractor such as 7-Zip, `unrar`, or Windows 11 `tar` (if none is installed, extract the `.rar` yourself and install the
+  folder).
 - **Browse**: search and install curated featured mods and [GameBanana](https://gamebanana.com/games/26274) mods directly, with
   update badges when newer versions are posted.
 
