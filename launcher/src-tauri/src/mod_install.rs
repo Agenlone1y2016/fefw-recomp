@@ -524,17 +524,7 @@ fn dir_stats(dir: &Path) -> (u64, u64) {
     }
     let mut files = 0u64;
     let mut bytes = 0u64;
-    for sub in ["romfs", "exefs"] {
-        if let Some(p) = find_child_dir_ci(dir, sub) {
-            walk(&p, &mut files, &mut bytes);
-        }
-    }
-    if dir.join("mod.json").is_file() {
-        files += 1;
-        if let Ok(m) = fs::metadata(dir.join("mod.json")) {
-            bytes += m.len();
-        }
-    }
+    walk(dir, &mut files, &mut bytes);
     (files, bytes)
 }
 
@@ -558,21 +548,40 @@ fn inspect_exefs_flags(dir: &Path) -> (bool, bool, bool) {
     (dll, patch, sites)
 }
 
-/// Maps normalized lowercase mod stems in `mods_dir` -> existing top-level folder name.
+/// Maps normalized lowercase mod stems in `mods_dir` -> existing top-level mod folder name.
+/// Only actual top-level mods (containing `romfs/` or `exefs/`) are matched, sorted deterministically
+/// so multi-mod pack directories are never silently targeted for replacement.
 fn existing_top_level_stems(mods_dir: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Ok(rd) = fs::read_dir(mods_dir) else { return map };
-    for e in rd.flatten() {
-        if !e.path().is_dir() {
-            continue;
-        }
-        let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
-        if name.starts_with('.') {
-            continue;
-        }
+    let mut entries: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let name = e.file_name().to_str()?.to_string();
+            if name.starts_with('.') {
+                return None;
+            }
+            if find_child_dir_ci(&p, "romfs").is_none() && find_child_dir_ci(&p, "exefs").is_none() {
+                return None;
+            }
+            Some((name, p))
+        })
+        .collect();
+    // Sort by stripped name (matching mods::list_mods order) so duplicate stems pick the same first match as the UI.
+    entries.sort_by(|a, b| {
+        strip_disable_prefix(&a.0)
+            .to_lowercase()
+            .cmp(&strip_disable_prefix(&b.0).to_lowercase())
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    for (name, _) in entries {
         let stem = strip_order_prefix(strip_disable_prefix(&name)).to_ascii_lowercase();
         if !stem.is_empty() {
-            map.insert(stem, name);
+            map.entry(stem).or_insert(name);
         }
     }
     map
@@ -668,6 +677,32 @@ pub fn cancel_session(session_id: &str) {
     }
 }
 
+/// Cleans up all open staging sessions (called on launcher shutdown).
+pub fn cleanup_all_sessions() {
+    let drained: Vec<StagedSession> = sessions().lock().unwrap().drain().map(|(_, s)| s).collect();
+    for sess in drained {
+        if sess.is_temp {
+            let _ = fs::remove_dir_all(&sess.root);
+        }
+    }
+}
+
+/// Removes abandoned `fefw-mod-stage-*` / `fefw-mod-dl-*` temp folders older than 1 hour (called on startup).
+pub fn cleanup_abandoned_staging() {
+    let cutoff = std::time::Duration::from_secs(3600);
+    let Ok(rd) = fs::read_dir(std::env::temp_dir()) else { return };
+    for e in rd.flatten() {
+        let Some(name) = e.file_name().to_str().map(|s| s.to_string()) else { continue };
+        if !name.starts_with("fefw-mod-stage-") && !name.starts_with("fefw-mod-dl-") {
+            continue;
+        }
+        let stale = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= cutoff);
+        if stale {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// Returns the next numeric order prefix (`Some(n)`) if any existing top-level mod uses a numeric prefix,
 /// else `None` (so we don't needlessly prefix mods in an unnumbered folder).
 fn next_order_number(mods_dir: &Path) -> Option<usize> {
@@ -713,7 +748,36 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates that `name` is a single safe folder name with no path traversal.
+/// Copies a candidate mod directory into `dst`, normalizing top-level `RomFS`/`ExeFS` to lowercase
+/// and preserving companion files/directories (e.g. `settings.txt`, `mod.json`) while skipping symlinks.
+fn copy_mod_candidate(src_dir: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Could not create staging folder: {e}"))?;
+    let rd = fs::read_dir(src_dir).map_err(|e| format!("Could not read {}: {e}", src_dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let raw_name = entry.file_name();
+        let name_str = raw_name.to_string_lossy();
+        let target_name = if ft.is_dir() && name_str.eq_ignore_ascii_case("romfs") {
+            "romfs".to_string()
+        } else if ft.is_dir() && name_str.eq_ignore_ascii_case("exefs") {
+            "exefs".to_string()
+        } else {
+            name_str.into_owned()
+        };
+        let to = dst.join(target_name);
+        if ft.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if ft.is_file() {
+            fs::copy(&from, &to).map_err(|e| format!("Could not copy {}: {e}", from.display()))?;
+        }
+    }
+    Ok(())
+}
 fn validate_target_name(raw: &str) -> Result<String, String> {
     let name = sanitize_folder_name(raw);
     let mut comps = Path::new(&name).components();
@@ -813,24 +877,12 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
 
         // Phase 1: copy ALL selected sources into separate staging folders before widening prefixes or replacing anything.
         let pid = std::process::id();
+        let batch_id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
         let mut staged: Vec<(PathBuf, String, String)> = Vec::with_capacity(validated.len());
         for (idx, (src_dir, clean_name, key, _)) in validated.into_iter().enumerate() {
-            let tmp_new = mods_dir.join(format!(".fefw-install-{pid}-{idx}"));
+            let tmp_new = mods_dir.join(format!(".fefw-install-{pid}-{batch_id}-{idx}"));
             let _ = fs::remove_dir_all(&tmp_new);
-            let copy_res = (|| -> Result<(), String> {
-                fs::create_dir_all(&tmp_new).map_err(|e| format!("Could not create staging folder: {e}"))?;
-                if let Some(romfs) = find_child_dir_ci(&src_dir, "romfs") {
-                    copy_dir_recursive(&romfs, &tmp_new.join("romfs"))?;
-                }
-                if let Some(exefs) = find_child_dir_ci(&src_dir, "exefs") {
-                    copy_dir_recursive(&exefs, &tmp_new.join("exefs"))?;
-                }
-                if src_dir.join("mod.json").is_file() {
-                    fs::copy(src_dir.join("mod.json"), tmp_new.join("mod.json")).map_err(|e| format!("Could not copy mod.json: {e}"))?;
-                }
-                Ok(())
-            })();
-            if let Err(e) = copy_res {
+            if let Err(e) = copy_mod_candidate(&src_dir, &tmp_new) {
                 let _ = fs::remove_dir_all(&tmp_new);
                 for (t, _, _) in staged {
                     let _ = fs::remove_dir_all(&t);
@@ -874,7 +926,7 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
             };
 
             let swap_res = if let Some(old) = replace_dir {
-                let backup = mods_dir.join(format!(".fefw-backup-{pid}-{idx}"));
+                let backup = mods_dir.join(format!(".fefw-backup-{pid}-{batch_id}-{idx}"));
                 let _ = fs::remove_dir_all(&backup);
                 fs::rename(&old, &backup).map_err(|e| format!("Could not prepare replacement for {}: {e}", old.display())).and_then(|()| {
                     if let Err(e) = fs::rename(tmp_new, &dest_dir) {
@@ -884,6 +936,8 @@ pub fn install_session(mods_dir: &Path, session_id: &str, selections: &[InstallS
                     let _ = fs::remove_dir_all(&backup);
                     Ok(())
                 })
+            } else if dest_dir.exists() {
+                Err(format!("Cannot install: \"{}\" already exists in mods/.", dest_dir.file_name().unwrap_or_default().to_string_lossy()))
             } else {
                 fs::rename(tmp_new, &dest_dir).map_err(|e| format!("Could not install {}: {e}", dest_dir.display()))
             };

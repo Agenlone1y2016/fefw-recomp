@@ -935,6 +935,7 @@ async fn toggle_mod(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder
     let game_dir = game_dir_of(&cfg, &repo);
     let setup_paths = paths(&cfg).ok();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
         mods::toggle_mod(&game_dir.join("mods"), &folder, enable)?;
         Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
     })
@@ -951,6 +952,7 @@ async fn reorder_mods(app: AppHandle, state: State<'_, Arc<setup::Shared>>, fold
     let game_dir = game_dir_of(&cfg, &repo);
     let setup_paths = paths(&cfg).ok();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
         mods::reorder_top_level(&game_dir.join("mods"), &folders)?;
         Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
     })
@@ -967,6 +969,7 @@ async fn delete_mod(app: AppHandle, state: State<'_, Arc<setup::Shared>>, folder
     let game_dir = game_dir_of(&cfg, &repo);
     let setup_paths = paths(&cfg).ok();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
         mods::delete_mod(&game_dir.join("mods"), &folder)?;
         Ok(mods::list_mods(&game_dir, setup_paths.as_ref()))
     })
@@ -1030,6 +1033,7 @@ async fn install_staged_mods(
     let game_dir = game_dir_of(&cfg, &need_repo(&cfg)?);
     let setup_paths = paths(&cfg).ok();
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = mods::write_lock();
         let installed = mod_install::install_session(&game_dir.join("mods"), &session_id, &selections)?;
         let snapshot = mods::list_mods(&game_dir, setup_paths.as_ref());
         Ok(InstallModsResult { installed, snapshot })
@@ -1321,6 +1325,7 @@ fn main() {
     }
     // probed now, off the main thread, so the Settings page finds the answer ready (PowerShell takes a moment on Windows)
     std::thread::spawn(gpu::get);
+    std::thread::spawn(mod_install::cleanup_abandoned_staging);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(play::PlayState::default())
@@ -1351,6 +1356,7 @@ fn main() {
                 let st = window.state::<Arc<setup::Shared>>();
                 st.cancel.store(true, Ordering::SeqCst);
                 setup::kill_tree(st.pid.load(Ordering::SeqCst));
+                mod_install::cleanup_all_sessions();
             }
         })
         .invoke_handler(tauri::generate_handler![
