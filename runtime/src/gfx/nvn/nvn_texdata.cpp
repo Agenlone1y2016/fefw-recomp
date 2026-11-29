@@ -867,7 +867,21 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const bool bc7 = mode == Mode::Bc7;
     const bool bc1 = mode == Mode::Bc1;
     const int quality = bc7 ? bc7_quality() : 0;
-    if (entry_applies && !edit_make) {
+    // ---- [gfx] astc_gpu (nvn_astc_gpu.h) ------------------------------------------------------------------------------------
+    // An entry the GPU encoders stored (their own key) serves like any other, also with the GPU path off. Without one, and with caps.gpu_astc,
+    // the texture leaves here as its untiled ASTC blocks: the GPU layer decodes and encodes them and may store the result under that key.
+    // Not for sparse or 3D textures or textures a host pixel edit matches (as [gfx] astc_bc), nor BC5 images (the setup tool's entries).
+    const bool gpu_kind = fmt.astc && !caps.astc && !edit_make && !t.vpool && geo[0].d == 1 && t.b.target != NVN_TEXTURE_TARGET_3D &&
+                          (bc7 || bc1 || mode == Mode::Rgba8);
+    const uint64_t top_texels = static_cast<uint64_t>(geo[0].w) * geo[0].h * L.layers;
+    bool probe_skip = false;
+    auto maybe_probe = [&]() -> bool {
+        if (probe_skip) return true;
+        if (!caps.skip_entry_probe || !caps.gpu_astc || !gpu_kind || !(bc7 || bc1)) return false;
+        probe_skip = caps.skip_entry_probe(bc1, top_texels);
+        return probe_skip;
+    };
+    if (entry_applies && !edit_make && (!(bc7 || bc1) || !maybe_probe())) {
         const bool rt = nxrt::hitch_on_render_thread();
         const auto tr0 = std::chrono::steady_clock::now();
         const bool hit = cache_read(cache_file, key, out);
@@ -886,19 +900,13 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
             return fail("the BC5 cache entry could not be read");
         }
     }
-    // ---- [gfx] astc_gpu (nvn_astc_gpu.h) ------------------------------------------------------------------------------------
-    // An entry the GPU encoders stored (their own key) serves like any other, also with the GPU path off. Without one, and with caps.gpu_astc,
-    // the texture leaves here as its untiled ASTC blocks: the GPU layer decodes and encodes them and may store the result under that key.
-    // Not for sparse or 3D textures or textures a host pixel edit matches (as [gfx] astc_bc), nor BC5 images (the setup tool's entries).
-    const bool gpu_kind = fmt.astc && !caps.astc && !edit_make && !t.vpool && geo[0].d == 1 && t.b.target != NVN_TEXTURE_TARGET_3D &&
-                          (bc7 || bc1 || mode == Mode::Rgba8);
     uint64_t gpu_key = 0;
     std::string gpu_file;
     if (gpu_kind && (bc7 || bc1) && !cache_dir().empty() && (entry_format == VK_FORMAT_UNDEFINED || entry_format == out.format)) {
         gpu_key = cache_key_of(t.storage_size, src_mem, L, geo, fmt, (bc1 ? 0x300 : 0x200) + kGpuEncoderVersion);
         gpu_file = bc7_cache_path(t, gpu_key);
         // (standin_now: no file is opened on the render thread; the GPU transcodes, or the background job reads the entry behind a stand-in)
-        if (!caps.skip_entries && !standin_now && cache_peek_format(gpu_file, gpu_key) == out.format && cache_read(gpu_file, gpu_key, out)) {
+        if (!caps.skip_entries && !probe_skip && !standin_now && cache_peek_format(gpu_file, gpu_key) == out.format && !maybe_probe() && cache_read(gpu_file, gpu_key, out)) {
             out.from_cache = true;
             NXLOG_I(kTag, "texture %u: %s data (GPU encoded) from cache %s", t.id, bc1 ? "BC1" : "BC7", gpu_file.c_str());
             if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());

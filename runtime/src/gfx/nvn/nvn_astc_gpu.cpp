@@ -141,7 +141,10 @@ struct State {
     double ts_period_ns = 1.0;
     int cache = 2;                    // [gfx] astc_gpu_cache: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
     int read = 2;                     // [gfx] astc_gpu_cache_read: 0 off, 1 on, 2 auto (only while the GPU is slower than kCacheRate)
-    std::atomic<int> speed{0};        // 0 not measured yet, 1 faster than kCacheRate, 2 slower (rate_now after 6 samples; read by any thread)
+    bool integrated = false;          // integrated GPUs start in the slow/cached class (speed = 2) until BC7 itself proves fast
+    std::atomic<int> speed{0};        // 0 not measured yet, 1 faster than kCacheRate, 2 slower (median after 6 samples; read by any thread)
+    std::atomic<uint8_t> probe_kinds{0};   // bitmask of AstcKind holding speed at 2 (AstcRateTracker::cached_kind_mask; read by any thread)
+    AstcCacheProbe probe;             // periodic re-probe schedule while speed == 2 and auto cache-read is active
     // [gfx] astc_gpu_handoff_ms (auto only): a GPU whose last passes stay slower than this many ms per M texel (AstcRateWindow) hands ASTC
     // back to the CPU path for the rest of the session. Desktop GPUs of the last years run at 1 to 2.5.
     bool is_auto = false;
@@ -882,6 +885,8 @@ void init_locked() {
             s.read = 2;
         }
     }
+    s.integrated = device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    s.speed.store(s.integrated ? 2 : 0, std::memory_order_relaxed);
     s.upgrade = nxrt::config_get_bool("gfx", "astc_gpu_upgrade", false);
     s.budget_ms = std::clamp(nxrt::config_get_double("gfx", "astc_gpu_ms", 8.0), 0.5, 1000.0);
     s.slow = std::clamp(nxrt::config_get_double("nvn", "astc_gpu_slow", 1.0), 1.0, 1000.0);
@@ -902,10 +907,12 @@ void init_locked() {
     NXLOG_I(kTag, "ASTC textures are decoded and encoded on the GPU ([gfx] astc_gpu = %s): pipelines built in %.0f ms, self-test passed after %.0f ms; up to %.1f ms of GPU time per present, "
                   "results %s, CPU re-encode %s",
             m.c_str(), build_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), s.budget_ms,
-            s.cache == 1 ? "stored in [nvn] bc7_cache" : s.cache == 2 ? "stored in [nvn] bc7_cache only if this GPU turns out slow" : "not cached",
+            s.cache == 1 ? "stored in [nvn] bc7_cache"
+                         : s.cache == 2 ? (s.integrated ? "stored in [nvn] bc7_cache (integrated GPU, unless fast)" : "stored in [nvn] bc7_cache only if this GPU turns out slow")
+                                        : "not cached",
             s.upgrade ? "on ([gfx] astc_gpu_upgrade)" : "off");
     NXLOG_I(kTag, "BC7/BC1 entries of [nvn] bc7_cache are %s ([gfx] astc_gpu_cache_read = %s)",
-            s.read == 1 ? "read" : s.read == 0 ? "not read: the GPU transcodes again" : (s.cache == 1 || s.upgrade) ? "read" : "not read while this GPU is fast",
+            s.read == 1 ? "read" : s.read == 0 ? "not read: the GPU transcodes again" : (s.cache == 1 || s.upgrade || s.integrated) ? "read" : "not read while this GPU is fast",
             s.read == 1 ? "on" : s.read == 0 ? "off" : "auto");
     if (s.is_auto && s.handoff_ms > 0.0)
         NXLOG_I(kTag, "slow GPUs: ASTC goes back to the CPU when the fastest quarter of the last %u passes stays slower than %.1f ms per M texel "
@@ -916,6 +923,8 @@ void init_locked() {
                 s.is_auto ? "[gfx] astc_gpu_handoff_ms = 0" : "[gfx] astc_gpu = on", s.cap_ms);
     const std::string probe = nxrt::config_get_str("nvn", "astc_gpu_probe", "");
     if (!probe.empty()) run_probe(probe);
+    s.probe_kinds.store(s.rates.cached_kind_mask(s.slow, kCacheRate, s.integrated), std::memory_order_relaxed);
+    s.probe.reset(ft::now_ns());
     s.st.store(1);
 }
 
@@ -1300,9 +1309,17 @@ Pass run_work(Work& w, Frame& f, bool budgeted) {
                             if (ms > 4.0) NXLOG_I(kTag, "texture %u (%s): a pass of %.2f M texels took %.2f ms of GPU time (the longest so far)", tid, kind_name(kind), static_cast<double>(texels) / 1e6, ms);
                         }
                         if (texels >= kAstcMinTimedTexels && ms > 0.0) {   // small ones time the fixed cost, not the rate
+                            const uint64_t now_ns = ft::now_ns();
+                            const double pass_rate = static_cast<double>(texels) / ms;
                             const bool check = s2.is_auto && !s2.handoff.load();
-                            const bool handoff = s2.rates.record(kind, static_cast<double>(texels) / ms, s2.slow, s2.handoff_ms, ft::now_ns(), kHandoffHoldNs, check);
-                            s2.speed.store(s2.rates.cache_speed(s2.slow, kCacheRate), std::memory_order_relaxed);
+                            const bool needed = s2.rates.holds_cached(kind, s2.slow, kCacheRate, s2.integrated);
+                            const bool handoff = s2.rates.record(kind, pass_rate, s2.slow, s2.handoff_ms, now_ns, kHandoffHoldNs, check);
+                            const int new_speed = s2.rates.cache_speed(s2.slow, kCacheRate, s2.integrated);
+                            const uint8_t new_mask = s2.rates.cached_kind_mask(s2.slow, kCacheRate, s2.integrated);
+                            s2.probe_kinds.store(new_mask, std::memory_order_relaxed);
+                            s2.speed.store(new_speed, std::memory_order_relaxed);
+                            const bool needed_after = (new_mask & static_cast<uint8_t>(1u << static_cast<unsigned>(kind))) != 0;
+                            s2.probe.note_sample(now_ns, new_speed == 2, needed || needed_after, pass_rate / s2.slow >= kCacheRate);
                             if (handoff) {
                                 s2.handoff.store(true, std::memory_order_release);
                                 const AstcRateWindow& w = s2.rates.at(kind).win;
@@ -1364,6 +1381,18 @@ bool astc_gpu_skip_entries() {
     // auto: a fast GPU transcodes again (also before its rate is measured: the first area's load is where reading entries costs most); a slow
     // one, one that stores its results, or one with the CPU re-encode on reads them
     return s.cache != 1 && !s.upgrade && s.speed.load(std::memory_order_relaxed) != 2;
+}
+
+bool astc_gpu_probe_entry(bool is_bc1, uint64_t texels) {
+    if (texels < kAstcMinTimedTexels) return false;
+    State& s = S();
+    if (s.st.load(std::memory_order_acquire) != 1 || s.handoff.load(std::memory_order_acquire)) return false;
+    if (s.read != 2 || s.cache == 1 || s.upgrade) return false;
+    if (s.speed.load(std::memory_order_relaxed) != 2) return false;
+    const uint8_t mask = s.probe_kinds.load(std::memory_order_relaxed);
+    const uint8_t bit = static_cast<uint8_t>(1u << static_cast<unsigned>(is_bc1 ? Kind::Bc1 : Kind::Bc7));
+    if ((mask & bit) == 0) return false;
+    return s.probe.claim(ft::now_ns());
 }
 
 bool astc_gpu_work() { return S().work.load(std::memory_order_relaxed) != 0; }
@@ -1483,6 +1512,11 @@ void astc_gpu_shutdown() {
     for (bool& b : s.slot_busy) b = false;
     if (s.st.load() == 1) destroy_objects();
     s.st.store(0);
+    s.speed.store(0);
+    s.probe_kinds.store(0);
+    s.probe.reset(0);
+    s.rates = AstcRateTracker{};
+    s.integrated = false;
     s.work.store(0);
     s.pump_at = s.budget_at = ~0u;
     s.present_ns = 0;
