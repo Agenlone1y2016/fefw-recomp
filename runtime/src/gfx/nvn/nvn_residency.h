@@ -66,6 +66,8 @@ void tex_residency_tick(Frame& f);   // nvn_gpu_texture.cpp
 // nvn_gpu_texture.cpp, once per present: the demoted textures seen again are made whole, most recently sampled first, within [gfx]
 // residency_restore_max / residency_restore_mb a present
 void tex_residency_restore(Frame& f);
+// nvn_gpu_texture.cpp, once per present: evacuates sparse draining Demotable VMA blocks via GPU-side copies ([gfx] residency_compact)
+void tex_residency_compact(Frame& f);
 // nvn_gpu_texture.cpp, once per present while loading: [nvn] load_uploads_ms of first uploads whose background preparation is done
 void tex_load_uploads(Frame& f);
 void tex_mark_seen(Texture* t);      // nvn_gpu_texture.cpp: a shader indexed t through a pool array

@@ -1397,6 +1397,14 @@ bool astc_gpu_probe_entry(bool is_bc1, uint64_t texels) {
 
 bool astc_gpu_work() { return S().work.load(std::memory_order_relaxed) != 0; }
 
+bool astc_gpu_pending(const Texture* t) {
+    if (!t) return false;
+    const State& s = S();
+    for (const Work& w : s.q)
+        if (w.t.get() == t) return true;
+    return false;
+}
+
 AstcGpu astc_gpu_upload(Texture* t, Frame& f, PreparedTexture& prep, gfx::Buffer& staged) {
     State& s = S();
     if (!t || !prep.gpu_astc || s.st.load(std::memory_order_acquire) != 1 || s.handoff.load(std::memory_order_acquire)) return AstcGpu::Failed;

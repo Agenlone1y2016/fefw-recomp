@@ -1560,7 +1560,7 @@ gfx::Buffer spare_take(uint64_t budget_left) {
     gfx::Buffer got;
     if (!on) return got;
     const int64_t press = mirror_pressure_percent();
-    const bool near_press = press > 0 && gfx::video_usage_percent() >= std::max<int64_t>(press - 5, 1);
+    const bool near_press = press > 0 && mirror_pressure(gfx::video_live_percent(), gfx::video_usage_percent(), static_cast<int>(press)).proactive;
     std::lock_guard<std::mutex> lk(g_spare.mu);
     if (g_spare.failed || g_spare.stop) return got;
     if (g_spare.buf.buffer) {

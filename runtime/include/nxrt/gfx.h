@@ -71,6 +71,15 @@ struct ValidationStats {
 // Staging: the same, always in system memory (short-lived copies of data on its way into an image or a device-local buffer).
 enum class MemoryUse { GpuOnly, Upload, Readback, Staging };   // host-visible memory is mapped persistently
 
+// Which VMA pool an image uses (vk_device.cpp). Keeping residency-demotable textures, small/non-demotable sampled textures,
+// and demoted stand-ins out of the default pool prevents long-lived allocations from pinning freed VMA blocks.
+enum class ImagePool : uint8_t {
+    Default = 0,    // render targets, depth/shadow maps, 3D/sparse/scaled images, buffers
+    Demotable,      // large sampled multi-mip 2D textures eligible for residency demotion (16/32 MiB blocks)
+    Small,          // small or non-demotable sampled textures (8/16 MiB blocks)
+    Demoted,        // [gfx] residency's demoted stand-ins (4 MiB blocks)
+};
+
 struct ImageDesc {
     VkImageType type = VK_IMAGE_TYPE_2D;
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -82,9 +91,8 @@ struct ImageDesc {
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
     bool create_view = true;              // a view of the whole image (2D / 2D array / 3D / cube by flags and layer count)
     const char* name = nullptr;           // debug name
-    // [gfx] residency's demoted textures: placed in a pool of small blocks of their own, so they do not fill the room their whole images
-    // left in the shared blocks (which then empty and go back to the OS)
-    bool small_pool = false;
+    ImagePool pool = ImagePool::Default;
+    uint64_t approx_bytes = 0;            // optional size hint for routing oversized pool images to dedicated allocations
 };
 
 struct Image {
@@ -94,7 +102,26 @@ struct Image {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkExtent3D extent = {};
     uint32_t mip_levels = 1, array_layers = 1;
+    ImagePool pool = ImagePool::Default;  // actual pool the allocation was placed in
+    uint32_t pool_gen = 0;                // Demotable pool generation (0: not in a generation pool)
     explicit operator bool() const { return image != VK_NULL_HANDLE; }
+};
+
+struct ImageBlockInfo {
+    uint64_t block_id = 0;                // VkDeviceMemory handle (0: unknown)
+    uint64_t alloc_bytes = 0;             // VMA allocation size of this image
+    uint64_t block_bytes = 0;             // size of the VkDeviceMemory block holding it
+    uint32_t block_allocs = 0;            // live Device::create_image allocations in this block
+    uint32_t pool_gen = 0;                // Demotable pool generation (0: not in a generation pool)
+    bool dedicated = false;               // true when this image owns its VkDeviceMemory exclusively
+    bool isolated = false;                // true when no buffers or non-demotable images can share this block (dedicated or Demotable pool)
+};
+
+struct DemotablePoolStats {
+    uint64_t active_blocks = 0, active_block_bytes = 0, active_alloc_bytes = 0;
+    uint64_t total_blocks = 0, total_block_bytes = 0, total_alloc_bytes = 0;
+    uint32_t draining_pools = 0;
+    uint32_t current_gen = 1;
 };
 
 struct Buffer {
@@ -229,6 +256,10 @@ public:
     bool image_supported(const ImageDesc& d, std::string* why = nullptr);
     VkResult create_image(const ImageDesc& d, Image* out, std::string* why = nullptr);   // VK_ERROR_FORMAT_NOT_SUPPORTED when refused
     void destroy_image(Image& img);
+    ImageBlockInfo image_block_info(const Image& img) const;
+    DemotablePoolStats demotable_pool_stats() const;
+    uint32_t reap_demotable_pools();        // destroys empty draining Demotable VmaPools (frees VMA's last cached block)
+    uint32_t advance_demotable_pool_gen();  // rotates active Demotable pools to draining so compaction never lands back in them
     FormatCheckStats format_check_stats() const;
 
     VkResult create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, MemoryUse use, Buffer* out, const char* name = nullptr);

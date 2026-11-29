@@ -11,6 +11,7 @@
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "test_framework.h"
+#include "video_alloc_stats.h"
 NXTEST_GROUP(gfx_device)
 
 using namespace nxrt::gfx;
@@ -344,6 +345,139 @@ NXTEST(image_creation_times_bc7_area_load) {
         if (ms[i] > 1.0) std::printf(" #%zu %.1f", i, ms[i]);
     std::printf("\n");
     for (Image& img : imgs) dev->destroy_image(img);
+}
+
+NXTEST(image_pools_isolate_blocks_and_free_to_os) {
+    auto dev = make_device("", 0);
+    REQUIRE(dev != nullptr);
+    const Device::MemoryStats before = dev->memory_stats();
+
+    auto make_tex = [&](ImagePool pool, uint32_t dim, uint32_t mips, VkFormat fmt, uint64_t approx, Image* out) {
+        ImageDesc d;
+        d.format = fmt;
+        d.width = dim;
+        d.height = dim;
+        d.mip_levels = mips;
+        d.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (pool == ImagePool::Default) d.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        d.pool = pool;
+        d.approx_bytes = approx;
+        d.name = "pool isolation probe";
+        std::string why;
+        CHECK(dev->create_image(d, out, &why) == VK_SUCCESS);
+    };
+
+    // Permanent default target, small texture, and demoted stand-in stay alive throughout.
+    Image def, sml, dmd, huge;
+    make_tex(ImagePool::Default, 1024, 1, VK_FORMAT_R8G8B8A8_UNORM, 4ull << 20, &def);
+    make_tex(ImagePool::Small, 256, 9, VK_FORMAT_BC7_SRGB_BLOCK, 90ull << 10, &sml);
+    make_tex(ImagePool::Demoted, 256, 9, VK_FORMAT_BC7_SRGB_BLOCK, 90ull << 10, &dmd);
+    REQUIRE(def && sml && dmd);
+
+    // Twelve demotable 2048x2048 BC7 textures (~5.5 MiB each, ~66 MiB total) span multiple Demotable VMA blocks,
+    // isolated from Default, Small, and Demoted.
+    std::vector<Image> dems(12);
+    for (int i = 0; i < 12; ++i) {
+        make_tex(ImagePool::Demotable, 2048, 12, VK_FORMAT_BC7_SRGB_BLOCK, 5600ull << 10, &dems[i]);
+        REQUIRE(dems[i]);
+    }
+
+    // An oversized Demotable texture (> half of 32 MiB block) takes a dedicated allocation.
+    make_tex(ImagePool::Demotable, 4096, 13, VK_FORMAT_BC7_SRGB_BLOCK, 22ull << 20, &huge);
+    REQUIRE(huge);
+
+    const ImageBlockInfo b_def = dev->image_block_info(def);
+    const ImageBlockInfo b_sml = dev->image_block_info(sml);
+    const ImageBlockInfo b_dmd = dev->image_block_info(dmd);
+    const ImageBlockInfo b_dem0 = dev->image_block_info(dems[0]);
+    const ImageBlockInfo b_huge = dev->image_block_info(huge);
+
+    uint32_t same_block_as_0 = 0;
+    for (const Image& img : dems)
+        if (dev->image_block_info(img).block_id == b_dem0.block_id) ++same_block_as_0;
+
+    CHECK(dems[0].pool == ImagePool::Demotable);
+    CHECK(sml.pool == ImagePool::Small);
+    CHECK(dmd.pool == ImagePool::Demoted);
+    CHECK(b_dem0.isolated);
+    CHECK(!b_dem0.dedicated);
+    CHECK(b_dem0.block_id != 0);
+    CHECK_EQ(b_dem0.block_allocs, same_block_as_0);
+    CHECK(b_dem0.block_id != b_def.block_id);
+    CHECK(b_dem0.block_id != b_sml.block_id);
+    CHECK(b_dem0.block_id != b_dmd.block_id);
+    CHECK(b_sml.block_id != b_dmd.block_id);
+    CHECK(b_huge.dedicated);
+    CHECK(b_huge.isolated);
+    CHECK_EQ(b_huge.block_allocs, 1u);
+
+    VideoAllocStats st{};
+    dev->alloc_stats(&st);
+    CHECK(st.valid);
+    const uint32_t dem_blocks_before = st.demotable.blocks;
+    CHECK(dem_blocks_before >= 2u);
+    CHECK(st.small.blocks >= 2u);
+
+    // Destroying only the Demotable images returns all extra VMA blocks to the OS immediately (VMA keeps at most 1
+    // empty block cached under budget) even while Default, Small, and Demoted images stay alive.
+    for (Image& img : dems) dev->destroy_image(img);
+    dev->destroy_image(huge);
+    dev->alloc_stats(&st);
+    CHECK(st.demotable.blocks <= 1u);
+    CHECK(st.demotable.blocks < dem_blocks_before);
+    CHECK_EQ(st.demotable.allocs, 0u);
+    CHECK(st.small.blocks >= 2u);
+
+    // Generation compaction + reap: allocate 18 Demotable images (~99 MiB -> 4 blocks in gen 1), destroy most so
+    // only 4 survive (1 per block), advance to gen 2, pack 4 replacements into 1 block, destroy old gen 1 images,
+    // and verify reap_demotable_pools() destroys the empty gen 1 VmaPool (freeing even VMA's cached empty block).
+    std::vector<Image> wave1(18);
+    for (int i = 0; i < 18; ++i) {
+        make_tex(ImagePool::Demotable, 2048, 12, VK_FORMAT_BC7_SRGB_BLOCK, 5600ull << 10, &wave1[i]);
+        REQUIRE(wave1[i]);
+    }
+    const uint32_t gen1 = wave1[0].pool_gen;
+    CHECK(gen1 >= 1u);
+    // Keep one texture from each distinct block in wave1, destroy the rest to create max fragmentation.
+    std::vector<Image> survivors;
+    std::vector<uint64_t> seen_blocks;
+    for (Image& img : wave1) {
+        const uint64_t bid = dev->image_block_info(img).block_id;
+        if (std::find(seen_blocks.begin(), seen_blocks.end(), bid) == seen_blocks.end()) {
+            seen_blocks.push_back(bid);
+            survivors.push_back(img);
+            img = Image{};
+        } else {
+            dev->destroy_image(img);
+        }
+    }
+    REQUIRE(survivors.size() >= 3u);
+    DemotablePoolStats ds = dev->demotable_pool_stats();
+    CHECK_EQ(ds.active_blocks, static_cast<uint64_t>(survivors.size()));
+    const uint32_t gen2 = dev->advance_demotable_pool_gen();
+    CHECK(gen2 > gen1);
+    ds = dev->demotable_pool_stats();
+    CHECK_EQ(ds.draining_pools, 1u);
+
+    std::vector<Image> packed(survivors.size());
+    for (size_t i = 0; i < survivors.size(); ++i) {
+        make_tex(ImagePool::Demotable, 2048, 12, VK_FORMAT_BC7_SRGB_BLOCK, 5600ull << 10, &packed[i]);
+        REQUIRE(packed[i]);
+        CHECK_EQ(packed[i].pool_gen, gen2);
+        dev->destroy_image(survivors[i]);
+    }
+    CHECK_EQ(dev->reap_demotable_pools(), 1u);
+    ds = dev->demotable_pool_stats();
+    CHECK_EQ(ds.draining_pools, 0u);
+    CHECK(ds.total_blocks < static_cast<uint64_t>(seen_blocks.size()));
+    for (Image& img : packed) dev->destroy_image(img);
+
+    dev->destroy_image(dmd);
+    dev->destroy_image(sml);
+    dev->destroy_image(def);
+    const Device::MemoryStats after = dev->memory_stats();
+    CHECK_EQ(after.allocations, before.allocations);
+    CHECK_EQ(after.bytes, before.bytes);
 }
 
 NXTEST(repeated_device_create_and_destroy) {

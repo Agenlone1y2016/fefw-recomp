@@ -227,7 +227,10 @@ void residency_begin_submit(Frame& f) {
     // textures while a loading screen is showing
     if (now != last_restore) {
         last_restore = now;
-        if (residency_on()) tex_residency_restore(f);
+        if (residency_on()) {
+            tex_residency_restore(f);
+            tex_residency_compact(f);
+        }
         tex_load_uploads(f);   // [nvn] load_uploads_ms: textures uploaded during loading screens
     }
 }
