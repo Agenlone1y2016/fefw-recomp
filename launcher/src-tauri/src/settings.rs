@@ -18,6 +18,7 @@ pub struct SettingsDump {
     pub game_dir: String,
     pub game_exists: bool,
     pub controls_exists: bool,
+    pub is_package: bool,
     pub game: HashMap<String, String>,
     pub controls: HashMap<String, String>,
 }
@@ -55,6 +56,7 @@ pub fn read(dir: &Path) -> SettingsDump {
         game_dir: crate::dump::fwd(dir),
         game_exists: game.is_some(),
         controls_exists: controls.is_some(),
+        is_package: false,
         game: map_of(&game),
         controls: map_of(&controls),
     }
@@ -72,7 +74,8 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-/// Applies edits grouped per file. controls.ini is never created here: the game writes it with its factory bindings on first run.
+/// Applies edits grouped per file. A missing controls.ini is created with only the edited keys: the runtime merges a file without
+/// `[bindings.*]` sections onto its factory defaults and bindings on first start (`play_config.cpp`).
 pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
     for which in ["game", "controls"] {
         let mine: Vec<&Edit> = edits.iter().filter(|e| e.file == which).collect();
@@ -80,10 +83,10 @@ pub fn apply(dir: &Path, edits: &[Edit]) -> Result<(), String> {
             continue;
         }
         let path = file_for(dir, which)?;
-        let mut ini = match load(&path) {
-            Some(i) => i,
-            None if which == "game" => Ini::empty(),
-            None => return Err(format!("{CONTROLS_INI} does not exist yet. Start the game once so it creates it.")),
+        let mut ini = match fs::read_to_string(&path) {
+            Ok(text) => Ini::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ini::empty(),
+            Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
         };
         for e in mine {
             ini.set(&e.section, &e.key, &e.value);
@@ -464,5 +467,24 @@ mod tests {
 
         ensure_play_paths_on(&game, &p, || None).unwrap();
         assert_eq!(fs::read(game.join("fefw_rt.dll")).unwrap(), b"0.5.2-dll");
+    }
+
+    #[test]
+    fn controls_ini_can_be_created_before_first_start() {
+        let game = tmp("controls-create");
+        assert!(!game.join(CONTROLS_INI).exists());
+        apply(&game, &[Edit { file: "controls".into(), section: "tweaks".into(), key: "language".into(), value: "Japanese".into() }]).unwrap();
+        assert_eq!(load(&game.join(CONTROLS_INI)).unwrap().get("tweaks", "language").as_deref(), Some("Japanese"));
+    }
+
+    #[test]
+    fn apply_errors_instead_of_replacing_unreadable_ini() {
+        let game = tmp("controls-unreadable");
+        // A directory at the file path produces a non-NotFound read error on every platform
+        fs::create_dir_all(game.join(CONTROLS_INI)).unwrap();
+        let err = apply(&game, &[Edit { file: "controls".into(), section: "tweaks".into(), key: "language".into(), value: "Japanese".into() }])
+            .unwrap_err();
+        assert!(err.contains("cannot read"), "unexpected error: {err}");
+        assert!(game.join(CONTROLS_INI).is_dir());
     }
 }

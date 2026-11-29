@@ -169,7 +169,7 @@ struct TimingSettings {
     int pulse_ms = 80;             // how long a tap / set A or B select (mpr: beam, visor) / wheel notch stays pressed on the Switch side
 };
 struct DisplaySettings {
-    std::string window_mode = "windowed";   // "windowed" "borderless" "exclusive"
+    std::string window_mode = "borderless"; // "windowed" "borderless" "exclusive"
     bool vsync = false;            // false: no forced vsync (immediate / mailbox, VRR friendly) with the frame cap below
     // [display] fps_limit (older name fps_cap): 0 = unlimited (with vsync on: mailbox presents), -1 = auto (the display's refresh rate),
     // else the cap; with vsync on, a cap only applies when it is below the refresh rate

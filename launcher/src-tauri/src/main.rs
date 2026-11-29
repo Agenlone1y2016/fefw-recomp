@@ -450,7 +450,9 @@ fn save_dump(app: AppHandle, path: String) -> Result<dump::DumpReport, String> {
 #[tauri::command]
 fn read_settings(app: AppHandle) -> Result<settings::SettingsDump, String> {
     let cfg = load_config(&app);
-    Ok(settings::read(&game_dir_of(&cfg, &need_repo(&cfg)?)))
+    let mut dump = settings::read(&game_dir_of(&cfg, &need_repo(&cfg)?));
+    dump.is_package = package_tools().is_some();
+    Ok(dump)
 }
 
 #[tauri::command]

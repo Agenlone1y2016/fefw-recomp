@@ -256,6 +256,22 @@ progress::-webkit-progress-value { background: var(--color-accent); }
 .tab .dot { width: 6px; height: 6px; border-radius: var(--radius-pill); background: var(--color-warn); display: none; }
 .tab.dirty .dot { display: inline-block; }
 .card > .group-note { margin: calc(var(--space-2) * -1) 0 var(--space-2); }
+.card-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.card-details > summary::-webkit-details-marker { display: none; }
+.card-details > summary h2 { margin: 0; }
+.card-details > summary .chev { width: 18px; height: 18px; color: var(--color-text-dim); transition: transform var(--transition); flex: none; }
+.card-details[open] > summary .chev { transform: rotate(90deg); }
+.card-details[open] > summary { margin-bottom: var(--space-3); }
+.field-banner .banner-body { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); flex: 1; }
+.field .hint.warn { color: var(--color-warn); }
 
 .modal-backdrop { position: fixed; inset: 0; z-index: 9; display: grid; place-items: center; padding: var(--space-4); background: rgba(0, 0, 0, 0.6); }
 .modal { max-width: 640px; width: 100%; max-height: 90vh; overflow: auto; display: grid; gap: var(--space-3); }

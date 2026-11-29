@@ -11,9 +11,9 @@ import {
   showModal,
   ToggleField,
 } from "@decky/ui";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ProgressTrack, progressText } from "./progress-bar";
-import { groupedSettings } from "./settings";
+import { partitionedSettings, type SettingGroup } from "./settings";
 import type { SleepStatus } from "./sleep";
 import {
   applySetting,
@@ -256,6 +256,7 @@ export function SetupTab({ sleep }: { sleep: () => SleepStatus }) {
 
 export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
   const { state, checking, saving } = useStore();
+  const [showAdvanced, setShowAdvanced] = useState(false);
 
   if (!state) {
     return (
@@ -268,7 +269,34 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
   }
 
   const { status, job, error } = state;
-  const groups = state.settings ? groupedSettings(state.settings) : [];
+  const { basic, advanced } = state.settings ? partitionedSettings(state.settings) : { basic: [], advanced: [] };
+  const hasAny = basic.length > 0 || advanced.length > 0;
+  const busyLocked = saving || checking || !!job || status?.busy === "job";
+
+  const renderGroup = (group: SettingGroup, keyPrefix: string, isFirst: boolean) => (
+    <DialogControlsSection key={`${keyPrefix}-${group.title}`}>
+      <SectionHeading first={isFirst}>{group.title}</SectionHeading>
+      {group.settings.map((setting, idx) => (
+        <DropdownItem
+          key={setting.id}
+          label={setting.label}
+          description={setting.disabledReason ?? (setting.help || undefined)}
+          strDefaultLabel="Custom"
+          rgOptions={setting.options.map((o) => ({ data: o.choice, label: o.label }))}
+          selectedOption={setting.current}
+          disabled={busyLocked || !!setting.disabledReason}
+          bottomSeparator={idx === group.settings.length - 1 ? "none" : "standard"}
+          onChange={(option) => {
+            const chosen = setting.options.find((o) => o.choice === option.data);
+            // picking the one in force again still offers its files when they are missing
+            if (chosen && (chosen.choice !== setting.current || chosen.download)) {
+              pickSettingChoice(state, setting.id, chosen.choice, chosen.download);
+            }
+          }}
+        />
+      ))}
+    </DialogControlsSection>
+  );
 
   const unavailableDescription = !state.install_dir
     ? "Choose the game's folder in Setup first."
@@ -288,32 +316,23 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
         </DialogControlsSection>
       )}
 
-      {groups.length > 0 ? (
+      {hasAny ? (
         <>
-          {groups.map((group, groupIdx) => (
-            <DialogControlsSection key={group.title}>
-              <SectionHeading first={groupIdx === 0 && job?.step !== "download" && !error}>{group.title}</SectionHeading>
-              {group.settings.map((setting, idx) => (
-                <DropdownItem
-                  key={setting.id}
-                  label={setting.label}
-                  description={setting.help || undefined}
-                  strDefaultLabel="Custom"
-                  rgOptions={setting.options.map((o) => ({ data: o.choice, label: o.label }))}
-                  selectedOption={setting.current}
-                  disabled={saving || checking || !!job || status?.busy === "job"}
-                  bottomSeparator={idx === group.settings.length - 1 ? "none" : "standard"}
-                  onChange={(option) => {
-                    const chosen = setting.options.find((o) => o.choice === option.data);
-                    // picking the one in force again still offers its files when they are missing
-                    if (chosen && (chosen.choice !== setting.current || chosen.download)) {
-                      pickSettingChoice(state, setting.id, chosen.choice, chosen.download);
-                    }
-                  }}
-                />
-              ))}
+          {basic.map((group, groupIdx) =>
+            renderGroup(group, "basic", groupIdx === 0 && job?.step !== "download" && !error),
+          )}
+          {advanced.length > 0 && (
+            <DialogControlsSection>
+              <ToggleField
+                label="Advanced settings"
+                description="Detail overrides, shadow map size, video memory, frame generation, ultrawide, and mouse controls."
+                checked={showAdvanced}
+                onChange={setShowAdvanced}
+                bottomSeparator="none"
+              />
             </DialogControlsSection>
-          ))}
+          )}
+          {showAdvanced && advanced.map((group, groupIdx) => renderGroup(group, "adv", basic.length === 0 && groupIdx === 0))}
           <DialogControlsSection>
             <Field label="Changes apply the next time the game starts." bottomSeparator="none" />
           </DialogControlsSection>

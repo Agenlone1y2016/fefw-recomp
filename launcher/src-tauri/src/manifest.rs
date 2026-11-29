@@ -14,8 +14,10 @@ pub struct Setting {
     pub id: String,
     pub label: String,
     pub help: String,
-    /// the launcher's Settings heading it comes under ("Picture", "Frame rate", ...)
+    /// the launcher's Settings heading it comes under ("Graphics", "Display", "Frame rate", ...)
     pub group: String,
+    /// hidden behind an "Advanced" toggle in callers that separate basic and advanced settings
+    pub advanced: bool,
     pub choices: Vec<Choice>,
     /// "section/key" -> the value in force when fefw.ini does not name it
     defaults: BTreeMap<String, String>,
@@ -33,7 +35,7 @@ fn pairs(v: &Value) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// The manifest's settings that are a pick from a list (sliders are left to the launcher).
+/// The manifest's settings that are a pick from a list.
 pub fn parse(text: &str) -> Result<Vec<Setting>, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("recomplauncher.json cannot be read: {e}"))?;
     let name = |v: &Value, key: &str| v[key].as_str().unwrap_or_default().to_string();
@@ -53,6 +55,7 @@ pub fn parse(text: &str) -> Result<Vec<Setting>, String> {
                 label: name(s, "label"),
                 help: name(s, "help"),
                 group: name(s, "group"),
+                advanced: s["advanced"].as_bool().unwrap_or(false),
                 choices,
                 defaults: pairs(&s["defaults"]),
             })
@@ -70,6 +73,29 @@ fn meaning(v: &str) -> String {
     }
 }
 
+/// Whether fefw.ini explicitly requests handheld operation mode.
+fn handheld_mode(ini: &Ini) -> bool {
+    ini.get("am", "operation_mode").is_some_and(|v| v.trim().eq_ignore_ascii_case("handheld"))
+}
+
+/// Normalises equivalent legacy/console values so existing fefw.ini files match the deduplicated choices and presets.
+/// When [am] operation_mode = handheld, console-owned output, shadow_size and quality use the handheld config rather than docked,
+/// so they are kept distinct from docked values.
+fn canonical(key: &str, v: &str, handheld: bool) -> String {
+    let m = meaning(v);
+    match (key, m.as_str()) {
+        ("fefw/output", "console") if !handheld => "1440p".into(),
+        ("fefw/output", "4k") => "2160p".into(),
+        ("fefw/render_ratio", "0") => "0.5".into(),
+        ("fefw/shadow_size", "0") if !handheld => "2048".into(),
+        ("fefw/quality", "console") if !handheld => "docked".into(),
+        ("dlss/upscaler", "fsr") => "fsr3".into(),
+        ("dlss/frame_gen", "1" | "dlssg") => "dlss".into(),
+        ("dlss/frame_gen", "3" | "fsr") => "fsr3".into(),
+        _ => m,
+    }
+}
+
 fn split(key: &str) -> (&str, &str) {
     key.split_once('/').unwrap_or(("", key))
 }
@@ -83,14 +109,15 @@ pub fn current<'a>(s: &'a Setting, ini: &Ini) -> Option<&'a Choice> {
     if fixed_render(s, ini) {
         return None;
     }
+    let handheld = handheld_mode(ini);
     let held = |key: &str| {
         let (section, name) = split(key);
-        meaning(&ini.get(section, name).or_else(|| s.defaults.get(key).cloned()).unwrap_or_default())
+        canonical(key, &ini.get(section, name).or_else(|| s.defaults.get(key).cloned()).unwrap_or_default(), handheld)
     };
     s.choices.iter().find(|c| {
         c.set.iter().all(|(key, value)| {
             let now = if key == "fefw/fps60" && c.set.contains_key("fefw/fps120") && held("fefw/fps120") == "1" { "0".into() } else { held(key) };
-            now == meaning(value)
+            now == canonical(key, value, handheld)
         })
     })
 }
@@ -138,13 +165,21 @@ mod tests {
         let ini = Ini::parse("");
         for (id, label) in [
             ("preset", "Medium (console)"),
-            ("output", "Console (docked 1440p)"),
+            ("output", "1440p (console)"),
             ("fps_target", "30 fps (console)"),
             ("upscaler", "Built-in temporal (TAAU)"),
+            ("render_ratio", "50% (Performance / console)"),
+            ("shadow_size", "2048 (console)"),
+            ("quality", "Docked (console)"),
+            ("npc_distance", "Console (1x)"),
         ] {
             assert_eq!(held(setting(&all, id), &ini), Some(label), "{id}");
         }
-        assert!(all.iter().all(|s| s.id != "npc_distance"), "a slider is not a pick from a list");
+        assert!(!setting(&all, "preset").advanced);
+        assert!(!setting(&all, "output").advanced);
+        assert!(setting(&all, "ultrawide").advanced);
+        assert!(setting(&all, "quality").advanced);
+        assert!(setting(&all, "npc_distance").advanced);
     }
 
     #[test]
@@ -163,9 +198,19 @@ mod tests {
         let all = shipped();
         let preset = setting(&all, "preset");
         assert_eq!(held(preset, &Ini::parse("[fefw]\nrender_ratio = 0.50\nshadow_size=1024\nquality = Handheld\nreflections=reduced\nambient_occlusion = false\ncrowd_detail=reduced\nscenery_detail=reduced\n")), Some("Low"));
-        assert_eq!(held(preset, &Ini::parse("[fefw]\nshadow_size = 2048\n")), None);
+        // legacy console defaults match the deduplicated choices and Medium preset
+        let legacy = Ini::parse("[fefw]\noutput = console\nrender_ratio = 0\nshadow_size = 0\nquality = console\n");
+        assert_eq!(held(preset, &legacy), Some("Medium (console)"));
+        assert_eq!(held(setting(&all, "output"), &legacy), Some("1440p (console)"));
+        assert_eq!(held(setting(&all, "render_ratio"), &legacy), Some("50% (Performance / console)"));
+        assert_eq!(held(setting(&all, "shadow_size"), &legacy), Some("2048 (console)"));
+        assert_eq!(held(setting(&all, "quality"), &legacy), Some("Docked (console)"));
+        assert_eq!(held(preset, &Ini::parse("[fefw]\nshadow_size = 4096\n")), None);
         // the F1 menu may leave fps60 on under 120
         assert_eq!(held(setting(&all, "fps_target"), &Ini::parse("[fefw]\nfps60 = 1\nfps120 = 1\n")), Some("120 fps"));
+        // frame_gen = 2 loads DLSS-G without generating frames, so it must stay distinct from enabled DLSS
+        assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 2\n")), None);
+        assert_eq!(held(setting(&all, "frame_gen"), &Ini::parse("[dlss]\nframe_gen = 1\n")), Some("NVIDIA DLSS (RTX 40 or newer)"));
         assert!(edits(preset, "No such", &Ini::parse("")).is_err());
     }
 
@@ -179,6 +224,27 @@ mod tests {
         pick(preset, "High", &mut ini);
         assert_eq!((held(preset, &ini), ini.get("fefw", "render").as_deref()), (Some("High"), Some("")));
         assert_eq!(ini.get("fefw", "output").as_deref(), Some("1080p"));
+    }
+
+    #[test]
+    fn handheld_operation_mode_keeps_console_values_distinct_from_docked() {
+        let all = shipped();
+        let mut ini = Ini::parse("[am]\noperation_mode = handheld\n");
+        // In handheld mode, unset/console output, shadow_size and quality use handheld configs, not docked overrides
+        assert_eq!(held(setting(&all, "output"), &ini), None);
+        assert_eq!(held(setting(&all, "shadow_size"), &ini), None);
+        assert_eq!(held(setting(&all, "quality"), &ini), None);
+        assert_eq!(held(setting(&all, "preset"), &ini), None);
+        // Selecting Docked (console) / 1440p / 2048 writes the explicit docked values and reads them back
+        pick(setting(&all, "quality"), "Docked (console)", &mut ini);
+        assert_eq!(ini.get("fefw", "quality").as_deref(), Some("docked"));
+        assert_eq!(held(setting(&all, "quality"), &ini), Some("Docked (console)"));
+        pick(setting(&all, "output"), "1440p (console)", &mut ini);
+        assert_eq!(ini.get("fefw", "output").as_deref(), Some("1440p"));
+        assert_eq!(held(setting(&all, "output"), &ini), Some("1440p (console)"));
+        pick(setting(&all, "shadow_size"), "2048 (console)", &mut ini);
+        assert_eq!(ini.get("fefw", "shadow_size").as_deref(), Some("2048"));
+        assert_eq!(held(setting(&all, "shadow_size"), &ini), Some("2048 (console)"));
     }
 
     #[test]

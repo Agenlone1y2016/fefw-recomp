@@ -11,13 +11,14 @@ const BUTTON_OF = ASK_OF;
  * and the setting that selects it (`upscaler` or `frame_gen`). The Play page asks before launching, so a missing DLL is no longer discovered as a slow game.
  */
 async function missingFiles(isLinux) {
-  const data = await api('read_settings');
+  const [data, cfg] = await Promise.all([api('read_settings'), isLinux ? api('get_config').catch(() => ({})) : Promise.resolve({})]);
   const g = data.game || {};
   // the runtime's own reading of the values (framegen.cpp fg_setting, temporal_dlss.cpp, api_dlss_replay.cpp): 1/2 are DLSS frame generation, 3 is FSR 3
   const up = String(g['dlss.upscaler'] ?? 'taau').trim().toLowerCase();
   const upscaler = up === 'fsr' ? 'fsr3' : up;
-  const fg = String(g['dlss.frame_gen'] ?? '0').trim().toLowerCase();
-  const frameGen = ['1', '2', 'dlss', 'dlssg', 'on'].includes(fg) ? 'dlss' : ['3', 'fsr3', 'fsr'].includes(fg) ? 'fsr3' : '0';
+  const fgRaw = String(g['dlss.frame_gen'] ?? '0').trim().toLowerCase();
+  // on Linux, LSFG-VK forces NXRT_DLSS_FRAME_GEN=0, so built-in frame generation files are not needed while it is on
+  const frameGen = isLinux && cfg.lsfg ? '0' : ['1', '2', 'dlss', 'dlssg', 'on'].includes(fgRaw) ? 'dlss' : ['3', 'fsr3', 'fsr'].includes(fgRaw) ? 'fsr3' : '0';
   const r = await api('upscaler_files', {
     fsrDir: fwd(g['upscale.fsr_dll']), dlssDir: fwd(g['upscale.dlss_dll']), xessDir: fwd(g['upscale.xess_dll']), frameGenDir: fwd(g['dlss.frame_gen_dll']),
   });

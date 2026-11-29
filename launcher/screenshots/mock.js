@@ -182,6 +182,7 @@ const defaults = {
     game_dir: INSTALL,
     game_exists: true,
     controls_exists: true,
+    is_package: true,
     game: {
       'fefw.output': '1440p', 'fefw.fps60': '1', 'fefw.render_ratio': '0.67', 'fefw.shadow_size': '4096',
       'fefw.quality': 'docked', 'dlss.upscaler': 'dlss',

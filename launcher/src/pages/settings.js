@@ -4,44 +4,109 @@ import { fileDetail } from '../rusttext.js';
 
 /*
  * Settings schema. Every key is described in runtime/docs/CONFIG.md.
- *   file: "game" (fefw.ini), "controls" (controls.ini, written by the game on its first start) or "config" (the launcher's own options)
- * Types: select, toggle, size, autonum, range (0 to `max`, default 1, shown as a percentage), path, text, number. A toggle with `on` / `off` writes those words
- * instead of 1 / 0 (`off`, 0, false or no read as off, anything else as on).
+ *   file: "game" (fefw.ini), "controls" (controls.ini) or "config" (the launcher's own options)
+ * Types: select, rate, toggle, size, range (0 to `max`, default 1, shown as a percentage), path, text, number, preset.
+ * A toggle with `on` / `off` writes those words instead of 1 / 0 (`off`, 0, false or no read as off, anything else as on).
  * Text is a key into src/locales: `label` and `hint` are always translated, and an option name that contains a dot is a key
- * too (a plain name such as "720p" or "DLAA" is shown as it is).
+ * too (a plain name such as "720p" is shown as it is).
  */
 // The WebKitGTK launcher on Linux (the Windows one is WebView2). Asked of the launcher: WebKitGTK's user agent says macOS.
 const IS_LINUX = (await api('platform').catch(() => '')) === 'linux';
 
+const lowerOf = (x) => String(x ?? '').trim().toLowerCase();
+const truthy = (v) => ['1', 'true', 'yes', 'on'].includes(lowerOf(v));
+const switchOn = (x) => !['0', 'false', 'off', 'no'].includes(lowerOf(x));
+const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+const fwd = (s) => String(s ?? '').trim().replace(/\\/g, '/');
+
+const wideAspect = (w, h) => w > 0 && h > 0 && w * 9 > h * 16 * 1.01;
+
+/** Whether an [fefw] output value differs from 16:9 (wider or narrower, or dynamic window), so [fefw] ultrawide affects it. */
+function outputAllowsUltrawide(raw) {
+  const s = lowerOf(raw);
+  if (!s || ['console', '720p', '1080p', '1440p', '2160p', '4k'].includes(s)) return false;
+  if (s === 'window') return true;
+  const m = s.match(/^(\d+)x(\d+)$/);
+  if (!m) return false;
+  const w = Number(m[1]), h = Number(m[2]);
+  return wideAspect(w, h) || (w > 0 && h > 0 && w * 9 * 1.01 < h * 16);
+}
+
+/** Output pixel dimensions as the runtime fits them (fefw_res.cpp: window_output + res_fit_output), or null when dynamic/unknown. */
+function outputPixels(output, windowMode, windowSize, ultrawide, { handheld = false, wideMaxW = 5120 } = {}) {
+  const s = lowerOf(output);
+  const wide = ultrawide !== false;
+  let w = 0, h = 0;
+  if (s === '720p') { w = 1280; h = 720; }
+  else if (s === '1080p') { w = 1920; h = 1080; }
+  else if (s === '1440p' || (!handheld && (s === 'console' || !s))) { w = 2560; h = 1440; }
+  else if (s === '2160p' || s === '4k') { w = 3840; h = 2160; }
+  else if (s === 'window') {
+    if (windowMode !== 'windowed') return null;
+    const m = lowerOf(windowSize).match(/^(\d+)x(\d+)$/);
+    if (!m) return null;
+    const pw = Number(m[1]), ph = Number(m[2]);
+    if (pw <= 0 || ph <= 0) return null;
+    if (wide && wideAspect(pw, ph)) {
+      w = pw & ~1;
+      h = ph & ~1;
+    } else {
+      const fw = Math.min(pw, Math.floor((ph * 16) / 9));
+      const fh = Math.floor((fw * 9) / 16);
+      w = fw & ~1;
+      h = fh & ~1;
+    }
+  } else {
+    const m = s.match(/^(\d+)x(\d+)$/);
+    if (!m) return null;
+    w = Number(m[1]);
+    h = Number(m[2]);
+    if (w < 64 || h < 64) return null;
+    if (wide && w * 9 * 1.01 < h * 16) h = Math.floor((w * 9) / 16) & ~1;
+  }
+  // res_fit_output()
+  if (!wide || !wideAspect(w, h)) {
+    w = Math.min(w, 3840);
+    h = Math.min(h, 2160);
+  } else {
+    const scale = Math.min(1.0, wideMaxW / w, 2160 / h);
+    if (scale < 1.0) {
+      w = 2 * Math.round((w * scale) / 2);
+      h = 2 * Math.round((h * scale) / 2);
+    }
+  }
+  return w > 0 && h > 0 ? [w, h] : null;
+}
+
+function normalizeNumChoice(raw, zeroTo) {
+  const s = lowerOf(raw);
+  const n = Number(s);
+  if (Number.isFinite(n) && s !== '') {
+    if (n === 0 && zeroTo !== undefined) return zeroTo;
+    if (Math.abs(n - 1 / 3) < 0.006) return '0.33';
+    if (Math.abs(n - 2 / 3) < 0.006) return '0.67';
+    if (n === 1 && zeroTo === '0.5') return '1.0';
+    return String(n);
+  }
+  return s;
+}
+
 /*
  * Layout: tabs, each holding groups (one card each), each holding fields. A group's `file` is the default for its fields; a field
  * can name its own. `nv: true` on a field, or as the third element of an option, marks an NVIDIA-only choice (DLSS): it is shown
- * only when gpu_info found an NVIDIA GPU, when the probe found nothing at all, or when it is the value already set.
+ * only when gpu_info found an NVIDIA GPU (or nothing at all) and Integrated GPU is not forced, or when it is already set.
  * Descriptions: a `hint` with a `.short` sibling key (settings.x.short next to settings.x.hint) shows the short line, and an info
- * button opens the full hint under the row; a hint with no short form is short enough to show as it is. `restart: true` puts a
- * "Next start" chip by the name (the game reads the setting only when it starts).
+ * button opens the full hint under the row; a hint with no short form is short enough to show as it is.
  */
 const TABS = [
   {
     id: 'display', title: 'settings.tab.display', icon: 'monitor',
     groups: [
       {
-        title: 'settings.sec.resolution', icon: 'monitor', file: 'game',
-        fields: [
-          { id: 'output', type: 'select', label: 'settings.output.label', sec: 'fefw', key: 'output', def: 'console',
-            options: [['console', 'settings.output.console'], ['720p', '720p'], ['1080p', '1080p'], ['1440p', '1440p'], ['2160p', '2160p (4K)'],
-              ['2560x1080', 'settings.output.uw2560'], ['3440x1440', 'settings.output.uw3440'], ['5120x1440', 'settings.output.uw5120'],
-              ['window', 'settings.output.window']],
-            hint: 'settings.output.hint', restart: true },
-          { id: 'ultrawide', type: 'toggle', label: 'settings.ultrawide.label', sec: 'fefw', key: 'ultrawide', def: 'auto', on: 'auto', off: 'off',
-            onLabel: 'settings.ultrawide.auto', offLabel: 'settings.ultrawide.off', hint: 'settings.ultrawide.hint' },
-        ],
-      },
-      {
         title: 'settings.sec.window', icon: 'app-window', file: 'controls',
         fields: [
-          { id: 'window_mode', type: 'select', label: 'settings.windowMode.label', sec: 'display', key: 'window_mode', def: 'windowed',
-            options: [['windowed', 'settings.windowMode.windowed'], ['borderless', 'settings.windowMode.borderless'], ['exclusive', 'settings.windowMode.exclusive']],
+          { id: 'window_mode', type: 'select', label: 'settings.windowMode.label', sec: 'display', key: 'window_mode', def: 'borderless',
+            options: [['borderless', 'settings.windowMode.borderless'], ['windowed', 'settings.windowMode.windowed'], ['exclusive', 'settings.windowMode.exclusive']],
             hint: 'settings.windowMode.hint' },
           { id: 'size', type: 'size', label: 'settings.windowSize.label', sec: 'display', keys: ['width', 'height'], def: ['1280', '720'],
             options: [
@@ -54,48 +119,39 @@ const TABS = [
         ],
       },
       {
+        title: 'settings.sec.resolution', icon: 'monitor', file: 'game',
+        fields: [
+          { id: 'output', type: 'select', label: 'settings.output.label', sec: 'fefw', key: 'output', def: '1440p', handheldDef: 'console',
+            normalize: (v, hh) => { const l = lowerOf(v); return l === 'console' && !hh ? '1440p' : l === '4k' ? '2160p' : l; },
+            options: [['720p', '720p'], ['1080p', '1080p'], ['1440p', 'settings.output.1440p'], ['2160p', '2160p (4K)'],
+              ['2560x1080', 'settings.output.uw2560'], ['3440x1440', 'settings.output.uw3440'], ['5120x1440', 'settings.output.uw5120'],
+              ['window', 'settings.output.window']],
+            hint: 'settings.output.hint' },
+          { id: 'ultrawide', type: 'toggle', label: 'settings.ultrawide.label', sec: 'fefw', key: 'ultrawide', def: 'auto', on: 'auto', off: 'off',
+            onLabel: 'settings.ultrawide.auto', offLabel: 'settings.ultrawide.off', hint: 'settings.ultrawide.hint',
+            lockedIf: (m) => !outputAllowsUltrawide(m.output) },
+        ],
+      },
+      {
         title: 'settings.sec.frameRate', icon: 'gauge', file: 'game',
         fields: [
           // one choice over the game's two switches ([fefw] fps60 and fps120; 120 wins when both are on)
           { id: 'fps_target', type: 'rate', label: 'settings.fpsTarget.label', sec: 'fefw', keys: ['fps60', 'fps120'],
             options: [['30', 'settings.fpsTarget.30'], ['60', 'settings.fpsTarget.60'], ['120', 'settings.fpsTarget.120']], hint: 'settings.fpsTarget.hint' },
-          { id: 'vsync', type: 'toggle', label: 'settings.vsync.label', file: 'controls', sec: 'display', key: 'vsync', def: '1' },
-        ],
-      },
-    ],
-  },
-  {
-    id: 'graphics', title: 'settings.tab.graphics', icon: 'sparkles',
-    groups: [
-      {
-        // Low / Medium / High / Ultra: render scale, shadow map size, quality and the four detail keys together (PRESETS below). Not a key of
-        // its own: it shows the preset those seven hold, Custom when they hold anything else, as the F1 menu does (games/fefw/fefw_presets.h).
-        title: 'settings.sec.preset', icon: 'sliders-horizontal', file: 'game',
-        fields: [
-          { id: 'preset', type: 'preset', label: 'settings.preset.label', hint: 'settings.preset.hint' },
-        ],
-      },
-      {
-        title: 'settings.sec.upscaling', icon: 'image-upscale', file: 'game', gpuNote: true,
-        fields: [
-          { id: 'upscaler', type: 'select', label: 'settings.upscaler.label', sec: 'dlss', key: 'upscaler', def: 'taau',
-            options: [['taau', 'settings.upscaler.taau'], ['dlss', 'settings.upscaler.dlss', { nv: true }], ['fsr3', 'settings.upscaler.fsr3'],
-              ['xess', 'settings.upscaler.xess'], ['bilinear', 'settings.upscaler.bilinear'], ['auto', 'settings.upscaler.auto']],
-            hint: 'settings.upscaler.hint', restart: true },
-          // One list for [fefw] render_ratio: the percentages with the usual upscaler tier names (the F1 menu's Render scale steps).
-          { id: 'render_ratio', type: 'select', label: 'settings.renderRatio.label', sec: 'fefw', key: 'render_ratio', def: '0',
-            options: [['0', 'settings.renderRatio.game'], ['0.33', ['33%', 'settings.srTier.ultraPerformance']], ['0.5', ['50%', 'settings.srTier.performance']],
-              ['0.59', ['59%', 'settings.srTier.balanced']], ['0.67', ['67%', 'settings.srTier.quality']], ['0.75', ['75%', 'settings.srTier.ultraQuality']],
-              ['0.85', ['85%', 'settings.srTier.highQuality']], ['1.0', 'settings.renderRatio.full']],
-            hint: 'settings.renderRatio.hint' },
+          { id: 'vsync', type: 'toggle', label: 'settings.vsync.label', file: 'controls', sec: 'display', key: 'vsync', def: '0', hint: 'settings.vsync.hint' },
           { id: 'frame_gen', type: 'select', label: 'settings.frameGen.label', sec: 'dlss', key: 'frame_gen', def: '0',
+            normalize: (v) => {
+              const l = lowerOf(v);
+              return ['1', 'dlss', 'dlssg', 'on'].includes(l) ? 'dlss' : ['3', 'fsr3', 'fsr'].includes(l) ? 'fsr3' : ['0', 'false', 'off', 'no', ''].includes(l) ? '0' : l;
+            },
             // FSR 3 frame generation runs under Proton too (RADV's single graphics queue: framegen_ffx_queues.h); on Linux LSFG-VK below is the other choice
             options: [['0', 'settings.frameGen.off'], ['dlss', 'settings.frameGen.dlss', { nv: true }], ['fsr3', 'settings.frameGen.fsr3']],
-            hint: IS_LINUX ? 'settings.frameGen.hintLinux' : 'settings.frameGen.hint', restart: true },
+            hint: IS_LINUX ? 'settings.frameGen.hintLinux' : 'settings.frameGen.hint',
+            lockedIf: (m) => IS_LINUX && !!m.lsfg },
           // Linux only: LSFG-VK frame generation on the finished picture (launcher/src-tauri/src/lsfg.rs); stored in launcher.json
           ...(IS_LINUX ? [
             // can be turned on only when the layer and lsfg-vk.dll are found; always off
-            { id: 'lsfg', file: 'config', type: 'toggle', label: 'settings.lsfg.label', sec: '', key: 'lsfg', def: '0', hint: 'settings.lsfg.hint', restart: true, lsfgNote: true,
+            { id: 'lsfg', file: 'config', type: 'toggle', label: 'settings.lsfg.label', sec: '', key: 'lsfg', def: '0', hint: 'settings.lsfg.hint', lsfgNote: true,
               lockedIf: (m, ctx) => !m.lsfg && !ctx.lsfgReady },
             { id: 'lsfg_multiplier', file: 'config', showIf: (m) => m.lsfg, type: 'select', label: 'settings.lsfg.multiplier', sec: '', key: 'lsfg_multiplier', def: '2',
               options: [['2', '2x'], ['3', '3x'], ['4', '4x']] },
@@ -105,44 +161,82 @@ const TABS = [
           ] : []),
         ],
       },
+    ],
+  },
+  {
+    id: 'graphics', title: 'settings.tab.graphics', icon: 'sparkles',
+    groups: [
       {
-        title: 'settings.sec.detail', icon: 'layers', file: 'game',
+        // Low / Medium / High / Ultra: render scale, shadow map size, effect profile and the four detail keys together (PRESETS below).
+        title: 'settings.sec.preset', icon: 'sliders-horizontal', file: 'game',
         fields: [
-          { id: 'quality', type: 'select', label: 'settings.quality.label', sec: 'fefw', key: 'quality', def: 'console',
-            options: [['console', 'settings.quality.console'], ['docked', 'settings.quality.docked'], ['handheld', 'settings.quality.handheld']] },
-          { id: 'shadow_size', type: 'select', label: 'settings.shadowSize.label', sec: 'fefw', key: 'shadow_size', def: '0',
-            options: [['0', 'settings.shadowSize.game'], ['1024', '1024'], ['2048', '2048'], ['4096', '4096'], ['8192', '8192']] },
-          // the game's own graphics data, edited as it loads (games/fefw/fefw_detail.cpp): applies at the next start
-          { id: 'reflections', type: 'select', label: 'settings.reflections.label', sec: 'fefw', key: 'reflections', def: 'full',
-            options: [['full', 'settings.detail.full'], ['reduced', 'settings.reflections.reduced'], ['off', 'settings.detail.off']],
-            hint: 'settings.reflections.hint', restart: true },
-          { id: 'ambient_occlusion', type: 'select', label: 'settings.ao.label', sec: 'fefw', key: 'ambient_occlusion', def: '1',
-            options: [['1', 'settings.detail.on'], ['0', 'settings.detail.off']], hint: 'settings.ao.hint', restart: true },
-          { id: 'crowd_detail', type: 'select', label: 'settings.crowdDetail.label', sec: 'fefw', key: 'crowd_detail', def: 'full',
-            options: [['full', 'settings.detail.full'], ['reduced', 'settings.detail.reduced']], hint: 'settings.crowdDetail.hint', restart: true },
-          { id: 'scenery_detail', type: 'select', label: 'settings.sceneryDetail.label', sec: 'fefw', key: 'scenery_detail', def: 'full',
-            options: [['full', 'settings.detail.full'], ['reduced', 'settings.detail.reduced']], hint: 'settings.sceneryDetail.hint', restart: true },
-          { id: 'texture_detail', type: 'select', label: 'settings.textureDetail.label', sec: 'gfx', key: 'texture_detail', def: 'auto',
-            options: [['auto', 'settings.textureDetail.auto'], ['full', 'settings.textureDetail.full'], ['half', 'settings.textureDetail.half']],
-            hint: 'settings.textureDetail.hint', restart: true },
-          // [gfx] astc_bc (runtime/src/gfx/nvn/nvn_texdata.h): opaque ASTC textures as BC1, half the video memory of BC7
-          { id: 'astc_bc', type: 'select', label: 'settings.astcBc.label', sec: 'gfx', key: 'astc_bc', def: 'auto',
-            options: [['auto', 'settings.astcBc.auto'], ['off', 'settings.astcBc.off'], ['bc1', 'settings.astcBc.bc1']],
-            hint: 'settings.astcBc.hint', restart: true },
-          { id: 'gpu', type: 'select', file: 'controls', label: 'settings.gpu.label', sec: 'display', key: 'gpu', def: 'auto',
-            options: [['auto', 'settings.gpu.auto'], ['discrete', 'settings.gpu.discrete'], ['integrated', 'settings.gpu.integrated']],
-            hint: 'settings.gpu.hint', restart: true },
+          { id: 'preset', type: 'preset', label: 'settings.preset.label', hint: 'settings.preset.hint' },
         ],
       },
       {
-        title: 'settings.sec.upscalerFiles', icon: 'download', file: 'game',
+        title: 'settings.sec.upscaling', icon: 'image-upscale', file: 'game', gpuNote: true,
         fields: [
+          { id: 'upscaler', type: 'select', label: 'settings.upscaler.label', sec: 'dlss', key: 'upscaler', def: 'taau',
+            normalize: (v) => { const l = lowerOf(v); return l === 'fsr' ? 'fsr3' : l; },
+            options: [['taau', 'settings.upscaler.taau'], ['dlss', 'settings.upscaler.dlss', { nv: true }], ['fsr3', 'settings.upscaler.fsr3'],
+              ['xess', 'settings.upscaler.xess'], ['auto', 'settings.upscaler.auto']],
+            hint: IS_LINUX ? 'settings.upscaler.hintLinux' : 'settings.upscaler.hint' },
+          // One deduplicated list for [fefw] render_ratio (0 aliases to 0.5).
+          { id: 'render_ratio', type: 'select', label: 'settings.renderRatio.label', sec: 'fefw', key: 'render_ratio', def: '0.5',
+            normalize: (v) => normalizeNumChoice(v, '0.5'),
+            options: [['0.33', ['33%', 'settings.srTier.ultraPerformance']], ['0.5', ['50%', 'settings.srTier.performanceConsole']],
+              ['0.59', ['59%', 'settings.srTier.balanced']], ['0.67', ['67%', 'settings.srTier.quality']], ['0.75', ['75%', 'settings.srTier.ultraQuality']],
+              ['0.85', ['85%', 'settings.srTier.highQuality']], ['1.0', 'settings.renderRatio.full']],
+            hint: 'settings.renderRatio.hint' },
+        ],
+      },
+      {
+        title: 'settings.sec.detail', icon: 'layers', file: 'game',
+        fields: [
+          { id: 'shadow_size', type: 'select', label: 'settings.shadowSize.label', sec: 'fefw', key: 'shadow_size', def: '2048', handheldDef: '0',
+            normalize: (v, hh) => normalizeNumChoice(v, hh ? undefined : '2048'),
+            options: [['1024', '1024'], ['2048', 'settings.shadowSize.console'], ['4096', '4096'], ['8192', '8192']],
+            hint: 'settings.shadowSize.hint' },
+          // the game's own graphics data, edited as it loads (games/fefw/fefw_detail.cpp)
+          { id: 'reflections', type: 'select', label: 'settings.reflections.label', sec: 'fefw', key: 'reflections', def: 'full',
+            options: [['full', 'settings.detail.full'], ['reduced', 'settings.reflections.reduced'], ['off', 'settings.detail.off']],
+            hint: 'settings.reflections.hint' },
+          { id: 'ambient_occlusion', type: 'select', label: 'settings.ao.label', sec: 'fefw', key: 'ambient_occlusion', def: '1',
+            normalize: (v) => (switchOn(v) ? '1' : '0'),
+            options: [['1', 'settings.detail.on'], ['0', 'settings.detail.off']], hint: 'settings.ao.hint' },
+          { id: 'crowd_detail', type: 'select', label: 'settings.crowdDetail.label', sec: 'fefw', key: 'crowd_detail', def: 'full',
+            options: [['full', 'settings.detail.full'], ['reduced', 'settings.detail.reduced']], hint: 'settings.crowdDetail.hint' },
+          { id: 'scenery_detail', type: 'select', label: 'settings.sceneryDetail.label', sec: 'fefw', key: 'scenery_detail', def: 'full',
+            options: [['full', 'settings.detail.full'], ['reduced', 'settings.detail.reduced']], hint: 'settings.sceneryDetail.hint' },
+        ],
+      },
+      {
+        id: 'gfx_advanced', collapsible: true, title: 'settings.sec.advanced', icon: 'sliders-horizontal', file: 'game',
+        fields: [
+          { id: 'quality', type: 'select', label: 'settings.quality.label', sec: 'fefw', key: 'quality', def: 'docked', handheldDef: 'console',
+            normalize: (v, hh) => { const l = lowerOf(v); return l === 'console' && !hh ? 'docked' : l; },
+            options: [['docked', 'settings.quality.docked'], ['handheld', 'settings.quality.handheld']],
+            hint: 'settings.quality.hint' },
+          { id: 'npc_distance', type: 'select', label: 'settings.npcDistance.label', sec: 'fefw', key: 'npc_distance', def: '1',
+            normalize: (v) => normalizeNumChoice(v),
+            options: [['1', 'settings.npcDistance.console'], ['1.5', '1.5x'], ['2', '2x'], ['3', '3x'], ['4', '4x']],
+            hint: 'settings.npcDistance.hint' },
+          { id: 'texture_detail', type: 'select', label: 'settings.textureDetail.label', sec: 'gfx', key: 'texture_detail', def: 'auto',
+            options: [['auto', 'settings.textureDetail.auto'], ['full', 'settings.textureDetail.full'], ['half', 'settings.textureDetail.half']],
+            hint: 'settings.textureDetail.hint' },
+          // [gfx] astc_bc (runtime/src/gfx/nvn/nvn_texdata.h): opaque ASTC textures as BC1, half the video memory of BC7
+          { id: 'astc_bc', type: 'select', label: 'settings.astcBc.label', sec: 'gfx', key: 'astc_bc', def: 'auto',
+            options: [['auto', 'settings.astcBc.auto'], ['off', 'settings.astcBc.off'], ['bc1', 'settings.astcBc.bc1']],
+            hint: 'settings.astcBc.hint' },
+          { id: 'gpu', type: 'select', file: 'controls', label: 'settings.gpu.label', sec: 'display', key: 'gpu', def: 'auto',
+            options: [['auto', 'settings.gpu.auto'], ['discrete', 'settings.gpu.discrete'], ['integrated', 'settings.gpu.integrated']],
+            hint: 'settings.gpu.hint' },
           { id: 'fsr_dll', type: 'path', label: 'settings.fsrDll.label', sec: 'upscale', key: 'fsr_dll', def: '', placeholder: 'settings.fsrDll.placeholder', status: 'fsr',
             hint: 'settings.fsrDll.hint' },
           { id: 'dlss_dll', type: 'path', label: 'settings.dlssDll.label', sec: 'upscale', key: 'dlss_dll', def: '', placeholder: 'settings.dlssDll.placeholder', status: 'dlss',
             hint: 'settings.dlssDll.hint', nv: true },
           { id: 'xess_dll', type: 'path', label: 'settings.xessDll.label', sec: 'upscale', key: 'xess_dll', def: '', placeholder: 'settings.xessDll.placeholder', status: 'xess',
-            hint: 'settings.xessDll.hint' },
+            hint: IS_LINUX ? 'settings.xessDll.hintLinux' : 'settings.xessDll.hint' },
         ],
       },
     ],
@@ -157,12 +251,11 @@ const TABS = [
           { id: 'mute_unfocused', type: 'toggle', label: 'settings.muteUnfocused.label', sec: 'audio', key: 'mute_unfocused', def: '0' },
           // [audio] channels of controls.ini: the game's mix, stereo or 5.1 (runtime/src/gfx/play/play.cpp hands it to the audio services at start)
           { id: 'audio_channels', type: 'select', label: 'settings.audioChannels.label', sec: 'audio', key: 'channels', def: '2',
-            options: [['2', 'settings.audioChannels.stereo'], ['6', 'settings.audioChannels.surround']], hint: 'settings.audioChannels.hint', restart: true },
+            options: [['2', 'settings.audioChannels.stereo'], ['6', 'settings.audioChannels.surround']], hint: 'settings.audioChannels.hint' },
         ],
       },
       {
-        // [tweaks] language of controls.ini (runtime/docs/CONFIG.md). The names are the ones the runtime reads (services/common.cpp); the list is
-        // the languages the game ships (games/fefw/fefw_data.cpp). A [system] language in fefw.ini wins over this.
+        // [tweaks] language of controls.ini (runtime/docs/CONFIG.md). A [system] language in fefw.ini wins over this.
         title: 'settings.sec.language', icon: 'languages', file: 'controls',
         fields: [
           { id: 'language', type: 'select', label: 'settings.gameLang.label', sec: 'tweaks', key: 'language', def: 'auto',
@@ -175,7 +268,7 @@ const TABS = [
               ['LatinAmericanSpanish', 'settings.gameLang.latinSpanish'], ['Korean', 'settings.gameLang.korean'],
               ['SimplifiedChinese', 'settings.gameLang.simplifiedChinese'], ['TraditionalChinese', 'settings.gameLang.traditionalChinese'],
             ],
-            hint: 'settings.gameLang.hint', restart: true },
+            hint: 'settings.gameLang.hint' },
         ],
       },
     ],
@@ -199,22 +292,19 @@ const TABS = [
       {
         title: 'settings.sec.vibration', icon: 'vibrate', file: 'controls',
         fields: [
-          // [pad] haptic: how the game's HD Rumble value reaches the pad (runtime/gfx/haptic.cpp). The launcher only writes the
-          // setting; the game reads it when it starts, so a change lands on the next run.
+          // [pad] haptic: how the game's HD Rumble value reaches the pad (runtime/gfx/haptic.cpp).
           { id: 'haptic', type: 'select', label: 'settings.haptic.label', sec: 'pad', key: 'haptic', def: 'auto',
-            options: [['auto', 'settings.haptic.auto'], ['off', 'settings.haptic.off'], ['rumble', 'settings.haptic.rumble']],
+            options: [['auto', 'settings.haptic.auto'], ['rumble', 'settings.haptic.rumble'], ['off', 'settings.haptic.off']],
             // "dualsense" was a choice of its own that did what automatic does: an older file shows, and saves, as automatic
-            unsupported: ['dualsense', 'haptics'], hint: 'settings.haptic.hint', restart: true },
-          // [pad] haptic_strength: 0..100 percent for the haptic backends, or -1 to keep using the rumble strength above.
-          { id: 'haptic_strength', type: 'number', label: 'settings.hapticStrength.label', sec: 'pad', key: 'haptic_strength',
-            def: '-1', min: -1, max: 100, hint: 'settings.hapticStrength.hint' },
-          // [pad] hd_haptics: a DualSense also gets taps on its speaker.
+            unsupported: ['dualsense', 'haptics'], hint: 'settings.haptic.hint' },
+          // [pad] rumble_scale: 0..200% strength for both standard rumble and haptic backends (while haptic_strength is -1).
+          { id: 'rumble_scale', type: 'range', label: 'settings.hapticStrength.label', sec: 'pad', key: 'rumble_scale',
+            def: '1.0', max: 2, unit: 'settings.volume.unit', hint: 'settings.hapticStrength.hint',
+            lockedIf: (m) => m.haptic === 'off' },
+          // [pad] hd_haptics: a DualSense also gets taps on its speaker (only in Automatic haptic mode).
           { id: 'hd_haptics', type: 'toggle', label: 'settings.hdHaptics.label', sec: 'pad', key: 'hd_haptics', def: '1',
-            hint: 'settings.hdHaptics.hint', restart: true },
-          // [pad] dualsense_full_volume: a wired DualSense's volume goes to full while playing (Windows: the game; Linux: the
-          // launcher, pad_volume.rs).
-          { id: 'dualsense_full_volume', type: 'toggle', label: 'settings.padVolume.label', sec: 'pad', key: 'dualsense_full_volume',
-            def: '1', hint: 'settings.padVolume.hint', restart: true },
+            hint: 'settings.hdHaptics.hint',
+            lockedIf: (m) => m.haptic !== 'auto' },
         ],
       },
       {
@@ -233,15 +323,20 @@ const TABS = [
         title: 'settings.sec.general', icon: 'sliders-horizontal', file: 'config',
         fields: [
           { id: 'minimize_on_play', type: 'toggle', label: 'settings.minimizeOnPlay.label', sec: '', key: 'minimize_on_play', def: '0' },
+          { id: 'check_updates', type: 'toggle', label: 'settings.checkUpdates.label', sec: '', key: 'check_updates', def: '1', hint: 'settings.checkUpdates.hint' },
           { id: 'send_reports', type: 'toggle', label: 'settings.sendReports.label', sec: '', key: 'send_reports', def: '0', hint: 'settings.sendReports.hint' },
         ],
       },
       {
         title: 'settings.sec.folders', icon: 'folder', file: 'config',
         fields: [
-          { id: 'game_dir', type: 'path', label: 'settings.gameDir.label', sec: '', key: 'game_dir', def: '', placeholder: 'settings.gameDir.placeholder', hint: 'settings.gameDir.hint' },
-          { id: 'save_dir', type: 'path', label: 'settings.saveDir.label', file: 'game', sec: 'fs', key: 'save_dir', def: '', placeholder: 'settings.saveDir.placeholder' },
-          { id: 'repo_dir', type: 'path', label: 'settings.repoDir.label', sec: '', key: 'repo_dir', def: '', placeholder: 'settings.repoDir.placeholder', hint: 'settings.repoDir.hint' },
+          { id: 'game_dir', type: 'path', label: 'settings.gameDir.label', sec: '', key: 'game_dir', def: '',
+            placeholder: (_m, ctx) => (ctx.isPackage ? 'settings.gameDir.placeholderPkg' : 'settings.gameDir.placeholder'),
+            hint: 'settings.gameDir.hint' },
+          { id: 'save_dir', type: 'path', label: 'settings.saveDir.label', file: 'game', sec: 'fs', key: 'save_dir', def: 'save',
+            placeholder: 'settings.saveDir.placeholder', hint: 'settings.saveDir.hint' },
+          { id: 'repo_dir', type: 'path', label: 'settings.repoDir.label', sec: '', key: 'repo_dir', def: '', placeholder: 'settings.repoDir.placeholder',
+            hint: 'settings.repoDir.hint', showIf: (_m, ctx) => !ctx.isPackage },
         ],
       },
       {
@@ -263,30 +358,29 @@ const DETAIL_FULL = { reflections: 'full', ambient_occlusion: '1', crowd_detail:
 const PRESETS = [
   ['low', 'settings.preset.low', { render_ratio: '0.5', shadow_size: '1024', quality: 'handheld',
     reflections: 'reduced', ambient_occlusion: '0', crowd_detail: 'reduced', scenery_detail: 'reduced' }],
-  ['medium', 'settings.preset.medium', { render_ratio: '0', shadow_size: '0', quality: 'console', ...DETAIL_FULL }],
+  ['medium', 'settings.preset.medium', { render_ratio: '0.5', shadow_size: '2048', quality: 'docked', ...DETAIL_FULL }],
   ['high', 'settings.preset.high', { render_ratio: '0.67', shadow_size: '4096', quality: 'docked', ...DETAIL_FULL }],
   ['ultra', 'settings.preset.ultra', { render_ratio: '1.0', shadow_size: '8192', quality: 'docked', ...DETAIL_FULL }],
 ];
-const lowerOf = (x) => String(x).trim().toLowerCase();
-const switchOn = (x) => !['0', 'false', 'off', 'no'].includes(lowerOf(x));
+
 /** The preset the fields hold now ('' = Custom), compared by meaning as the runtime reads them. A fixed [fefw] render size (fixed) wins over
- *  render_ratio, so with one in the file no preset is in force until a picked preset clears it on Save. */
-const presetOf = (m, fixed) => {
+ *  render_ratio, so with one in the file no preset is in force until a picked preset or render scale clears it on Save. */
+const presetOf = (m, fixed, handheld = false) => {
   if (fixed && !m.preset) return '';
-  const hit = PRESETS.find(([, , v]) => Number(m.render_ratio) === Number(v.render_ratio) && Number(m.shadow_size) === Number(v.shadow_size)
-    && ['quality', 'reflections', 'crowd_detail', 'scenery_detail'].every((k) => lowerOf(m[k]) === v[k])
+  const ratio = Number(m.render_ratio) === 0 ? 0.5 : Number(m.render_ratio);
+  const shadow = !handheld && Number(m.shadow_size) === 0 ? 2048 : Number(m.shadow_size);
+  const qual = !handheld && lowerOf(m.quality) === 'console' ? 'docked' : lowerOf(m.quality);
+  const hit = PRESETS.find(([, , v]) => ratio === Number(v.render_ratio) && shadow === Number(v.shadow_size)
+    && qual === v.quality
+    && ['reflections', 'crowd_detail', 'scenery_detail'].every((k) => lowerOf(m[k]) === v[k])
     && switchOn(m.ambient_occlusion) === switchOn(v.ambient_occlusion));
   return hit ? hit[0] : '';
 };
 
-// The open tab, kept while the launcher runs (saving re-renders the page; it should come back on the same tab)
+// Kept across redraws while the launcher runs
 let activeTab = TABS[0].id;
-// The fields whose full description is open, kept across redraws like the tab
 const openHints = new Set();
-
-const truthy = (v) => ['1', 'true', 'yes', 'on'].includes(String(v).trim().toLowerCase());
-const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
-const fwd = (s) => String(s).trim().replace(/\\/g, '/');
+const openGroups = new Set();
 
 /** An option label: a dotted name is a key, anything else ("720p") is shown as written; [a, b] reads "a (b)". */
 const optName = (label) => (Array.isArray(label) ? `${optName(label[0])} (${optName(label[1])})` : String(label).includes('.') ? t(label) : label);
@@ -295,22 +389,42 @@ export async function render(el, ctx) {
   const visit = el.dataset.visit; // this render is still the page on show (main.js go); read before the first await
   const live = () => el.dataset.visit === visit;
   const [cfg, status, gpu] = await Promise.all([api('get_config'), api('game_status'), api('gpu_info').catch(() => ({ known: false }))]);
-  // NVIDIA-only choices: shown with an NVIDIA GPU, and also when the probe found no GPU at all (better shown than wrongly hidden)
-  const nvOk = !gpu.known || gpu.nvidia;
+  // NVIDIA-only choices: shown with an NVIDIA GPU (or when the probe found no GPU at all), unless Integrated GPU is picked
+  const nvHw = !gpu.known || gpu.nvidia;
   // LSFG-VK's layer and lsfg-vk.dll (lsfg.rs): its switch turns on only when both are there
   let lsfgSt = IS_LINUX ? await api('lsfg_status').catch(() => null) : null;
   let lsfgHere = false; // installLsfg's install has not returned yet
   let lsfgTimer = 0;
-  const fieldCtx = { get lsfgReady() { return !!(lsfgSt && lsfgSt.layer && lsfgSt.dll); } };
-  const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false }));
-  const files = { game: data.game, controls: data.controls, config: { repo_dir: cfg.repo_dir, game_dir: cfg.game_dir, jobs: String(cfg.jobs || 0), minimize_on_play: cfg.minimize_on_play ? '1' : '0', send_reports: cfg.send_reports ? '1' : '0', runner: cfg.runner || '',
-    lsfg: cfg.lsfg ? '1' : '0', lsfg_multiplier: String(cfg.lsfg_multiplier || 2), lsfg_flow_scale: cfg.lsfg_flow_scale || '1', lsfg_performance: cfg.lsfg_performance ? '1' : '0' } };
-  const exists = { game: true, controls: data.controls_exists, config: true };
+  const data = await api('read_settings').catch(() => ({ game_dir: '', game: {}, controls: {}, controls_exists: false, is_package: false }));
+  const isPackage = !!data.is_package;
+  const fieldCtx = {
+    isPackage,
+    get lsfgReady() { return !!(lsfgSt && lsfgSt.layer && lsfgSt.dll); },
+  };
+  const files = {
+    game: data.game,
+    controls: data.controls,
+    config: {
+      repo_dir: cfg.repo_dir,
+      game_dir: cfg.game_dir,
+      jobs: String(cfg.jobs || 0),
+      minimize_on_play: cfg.minimize_on_play ? '1' : '0',
+      check_updates: cfg.skip_update_check ? '0' : '1',
+      send_reports: cfg.send_reports ? '1' : '0',
+      runner: cfg.runner || '',
+      lsfg: cfg.lsfg ? '1' : '0',
+      lsfg_multiplier: String(cfg.lsfg_multiplier || 2),
+      lsfg_flow_scale: cfg.lsfg_flow_scale || '1',
+      lsfg_performance: cfg.lsfg_performance ? '1' : '0',
+    },
+  };
   const keyOf = (f, k) => (f.file === 'config' ? k : `${f.sec}.${k}`);
   const get = (f, k, def) => files[f.file][keyOf(f, k)] ?? def;
-  const fixedRender = String(files.game['fefw.render'] ?? '').trim() !== '';
+  const handheldMode = lowerOf(files.game['am.operation_mode']) === 'handheld';
+  const rtOverflowRaw = Number(files.game['fefw.rt_pool_overflow_mb']);
+  const rtOverflowMb = files.game['fefw.rt_pool_overflow_mb'] !== undefined && Number.isFinite(rtOverflowRaw) ? rtOverflowRaw : 3072;
+  let fixedRender = String(files.game['fefw.render'] ?? '').trim();
   const readCustomFpsLimit = () => {
-    if (!data.controls_exists) return '';
     for (const k of ['display.fps_limit', 'display.fps_cap']) {
       const raw = String(files.controls[k] ?? '').trim();
       if (raw && raw.toLowerCase() !== 'auto') return raw;
@@ -318,25 +432,45 @@ export async function render(el, ctx) {
     return '';
   };
   let customFpsLimit = readCustomFpsLimit();
+  const readRumbleDisabled = () => {
+    const raw = files.controls['pad.rumble'];
+    return raw !== undefined && !switchOn(raw);
+  };
+  let rumbleDisabled = readRumbleDisabled();
+  const readCustomHapticStrength = () => {
+    const raw = String(files.controls['pad.haptic_strength'] ?? '').trim();
+    if (!raw) return null;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 0 ? clamp(n, 0, 100) : null;
+  };
+  let customHapticStrength = readCustomHapticStrength();
 
   // ----- model: one UI value per field -----
   const READ = {
-    select: (f) => { const v = get(f, f.key, f.def); return f.unsupported?.includes(v) ? f.def : v; },
-    toggle: (f) => (f.off !== undefined ? ![f.off, '0', 'false', 'no'].includes(String(get(f, f.key, f.def)).trim().toLowerCase()) : truthy(get(f, f.key, f.def))),
+    select: (f) => {
+      const def = handheldMode && f.handheldDef !== undefined ? f.handheldDef : f.def;
+      const raw = get(f, f.key, def);
+      const v = f.normalize ? f.normalize(raw, handheldMode) : raw;
+      return f.unsupported?.includes(lowerOf(v)) ? f.def : v;
+    },
+    toggle: (f) => (f.off !== undefined ? ![f.off, '0', 'false', 'no'].includes(lowerOf(get(f, f.key, f.def))) : truthy(get(f, f.key, f.def))),
     size: (f) => `${parseInt(get(f, f.keys[0], f.def[0]), 10) || f.def[0]}x${parseInt(get(f, f.keys[1], f.def[1]), 10) || f.def[1]}`,
     rate: (f) => (truthy(get(f, f.keys[1], '0')) ? '120' : truthy(get(f, f.keys[0], '0')) ? '60' : '30'),
-    autonum: (f) => {
-      const v = String(get(f, f.key, f.def));
-      return v.toLowerCase() === 'auto' ? { auto: true, num: String(f.numDefault) } : { auto: false, num: v };
-    },
     range: (f) => Math.round(clamp(parseFloat(get(f, f.key, f.def)) || 0, 0, f.max ?? 1) * 100),
-    path: (f) => get(f, f.key, f.def),
+    path: (f) => {
+      const raw = get(f, f.key, f.def);
+      return f.id === 'save_dir' && !String(raw).trim() ? 'save' : raw;
+    },
     text: (f) => get(f, f.key, f.def),
     number: (f) => String(get(f, f.key, f.def)),
     preset: () => '', // shown from the fields it sets (presetOf), never stored
   };
   const WRITE = {
-    select: (f, x) => [[f.sec, f.key, x]],
+    select: (f, x) => {
+      const out = [[f.sec, f.key, x]];
+      if (f.id === 'render_ratio' && fixedRender) out.push(['fefw', 'render', '']);
+      return out;
+    },
     rate: (f, x) => [[f.sec, f.keys[0], x === '60' ? '1' : '0'], [f.sec, f.keys[1], x === '120' ? '1' : '0']],
     toggle: (f, x) => [[f.sec, f.key, x ? (f.on ?? '1') : (f.off ?? '0')]],
     size: (f, x) => {
@@ -346,35 +480,48 @@ export async function render(el, ctx) {
         [f.sec, f.keys[1], String(clamp(parseInt(h, 10) || 720, 320, 16384))],
       ];
     },
-    autonum: (f, x) => [[f.sec, f.key, x.auto ? 'auto' : String(clamp(Math.round(parseFloat(x.num)) || f.numDefault, f.min, f.max))]],
     range: (f, x) => [[f.sec, f.key, (x / 100).toFixed(2)]],
-    path: (f, x) => [[f.sec, f.key, fwd(x)]],
+    path: (f, x) => [[f.sec, f.key, f.id === 'save_dir' && !fwd(x) ? 'save' : fwd(x)]],
     text: (f, x) => [[f.sec, f.key, String(x).trim()]],
     number: (f, x) => [[f.sec, f.key, String(clamp(parseInt(x, 10) || 0, f.min, f.max))]],
     preset: () => (fixedRender ? [['fefw', 'render', '']] : []), // a preset was picked: the fixed render size would win over it
   };
 
-  // Every field, with its file filled in from the group. A hidden NVIDIA-only field stays in the model: it is never dirty, so never written.
+  // Every field, with its file filled in from the group. A hidden field stays in the model: it is never dirty, so never written.
   const tabs = TABS.map((tab) => ({ ...tab, groups: tab.groups.map((g) => ({ ...g, fields: g.fields.map((f) => ({ ...f, file: f.file ?? g.file, tab: tab.id })) })) }));
   const all = tabs.flatMap((tab) => tab.groups.flatMap((g) => g.fields));
-  // `showIf`: a field that only makes sense with another one set (the LSFG-VK options, with LSFG-VK on)
-  const shown = (f) => (!f.nv || nvOk) && (!f.showIf || f.showIf(model));
   const model = {};
   const orig = {};
   for (const f of all) {
     model[f.id] = READ[f.type](f);
     // a stored value this platform cannot use shows as the default and counts as changed, so the next Save replaces it
-    orig[f.id] = f.unsupported?.includes(get(f, f.key, f.def)) ? JSON.stringify(get(f, f.key, f.def)) : JSON.stringify(model[f.id]);
+    const raw = f.key ? get(f, f.key, f.def) : '';
+    orig[f.id] = f.unsupported?.includes(lowerOf(raw)) ? JSON.stringify(raw) : JSON.stringify(model[f.id]);
+  }
+  const nvOk = () => nvHw && model.gpu !== 'integrated';
+  const shown = (f) => (!f.nv || nvOk() || (f.type === 'path' && String(model[f.id] || '').trim() !== '')) && (!f.showIf || f.showIf(model, fieldCtx));
+  // Auto-open collapsible Advanced card on load if any setting inside is customized from its default
+  for (const tab of tabs) {
+    for (const g of tab.groups) {
+      if (g.collapsible && g.id && !openGroups.has(g.id)) {
+        const hasCustom = g.fields.some((f) => shown(f) && String(model[f.id]) !== String(f.def));
+        if (hasCustom) openGroups.add(g.id);
+      }
+    }
   }
   // the preset row counts only when picking it has to clear a fixed render size; otherwise the fields it set are the changes
-  const dirtyFields = () => all.filter((f) => (f.type !== 'preset' || fixedRender) && JSON.stringify(model[f.id]) !== orig[f.id]);
+  const dirtyFields = () => all.filter((f) => (f.type !== 'preset' || !!fixedRender) && JSON.stringify(model[f.id]) !== orig[f.id]);
 
   // ----- markup -----
-  const dis = (f) => (exists[f.file] && !f.lockedIf?.(model, fieldCtx) ? '' : 'disabled');
+  const dis = (f) => (!f.lockedIf?.(model, fieldCtx) ? '' : 'disabled');
+  const placeholderOf = (f) => {
+    const p = typeof f.placeholder === 'function' ? f.placeholder(model, fieldCtx) : f.placeholder;
+    return p ? optName(p) : '';
+  };
   const CONTROL = {
     select: (f, x) => {
       // an NVIDIA-only option is kept when it is the value already set, so the file is shown as it is rather than as a raw word
-      const avail = f.options.filter(([v, , o]) => !o?.nv || nvOk || String(v) === String(x));
+      const avail = f.options.filter(([v, , o]) => !o?.nv || nvOk() || String(v) === String(x));
       const opts = avail.some(([v]) => String(v) === String(x)) ? avail : [...avail, [x, x]];
       return `<select id="f-${f.id}" data-f="${f.id}" ${dis(f)}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(x) ? 'selected' : ''}>${esc(optName(l))}</option>`).join('')}</select>`;
     },
@@ -384,13 +531,12 @@ export async function render(el, ctx) {
       const opts = f.options.some(([v]) => v === x) ? f.options : [...f.options, [x, String(x).replace('x', ' x ')]];
       return `<select id="f-${f.id}" data-f="${f.id}" ${dis(f)}>${opts.map(([v, l]) => `<option value="${esc(v)}" ${v === x ? 'selected' : ''}>${esc(optName(l))}</option>`).join('')}</select>`;
     },
-    autonum: (f, x) => `<label class="switch"><input type="checkbox" id="f-${f.id}" data-f="${f.id}" data-part="auto" ${x.auto ? 'checked' : ''} ${dis(f)}>${esc(optName(f.autoLabel))}</label><input type="number" data-f="${f.id}" data-part="num" min="${f.min}" max="${f.max}" value="${esc(x.num)}" ${x.auto || !exists[f.file] ? 'disabled' : ''}><span class="unit">${esc(optName(f.unit))}</span>`,
     range: (f, x) => `<input type="range" id="f-${f.id}" data-f="${f.id}" min="0" max="${Math.round((f.max ?? 1) * 100)}" step="1" value="${x}" ${dis(f)}><span class="unit" data-readout="${f.id}" style="min-width: 4.5ch; text-align: right">${x}${esc(optName(f.unit || '%'))}</span>`,
-    text: (f, x) => `<input type="text" id="f-${f.id}" data-f="${f.id}" spellcheck="false" placeholder="${esc(f.placeholder ? optName(f.placeholder) : '')}" value="${esc(x)}" ${dis(f)}>`,
+    text: (f, x) => `<input type="text" id="f-${f.id}" data-f="${f.id}" spellcheck="false" placeholder="${esc(placeholderOf(f))}" value="${esc(x)}" ${dis(f)}>`,
     number: (f, x) => `<input type="number" id="f-${f.id}" data-f="${f.id}" min="${f.min}" max="${f.max}" value="${esc(x)}" ${dis(f)}>`,
-    path: (f, x) => `<input type="text" id="f-${f.id}" data-f="${f.id}" spellcheck="false" placeholder="${esc(f.placeholder ? optName(f.placeholder) : '')}" value="${esc(x)}" ${dis(f)}><button class="btn" data-browse="${f.id}" ${dis(f)}>${icon('folder-open')}${esc(t('common.browse'))}</button>`,
+    path: (f, x) => `<input type="text" id="f-${f.id}" data-f="${f.id}" spellcheck="false" placeholder="${esc(placeholderOf(f))}" value="${esc(x)}" ${dis(f)}><button class="btn" data-browse="${f.id}" ${dis(f)}>${icon('folder-open')}${esc(t('common.browse'))}</button>`,
     preset: (f) => {
-      const cur = presetOf(model, fixedRender);
+      const cur = presetOf(model, !!fixedRender, handheldMode);
       const custom = cur ? '' : `<option value="" selected disabled>${esc(t('settings.preset.custom'))}</option>`;
       return `<select id="f-${f.id}" data-f="${f.id}" ${dis(f)}>${custom}${PRESETS.map(([v, l]) => `<option value="${v}" ${v === cur ? 'selected' : ''}>${esc(t(l))}</option>`).join('')}</select>`;
     },
@@ -399,26 +545,111 @@ export async function render(el, ctx) {
   /** The short form of a hint, or '' when it has none (or it would say the same as the full one). */
   const shortOf = (f) => {
     if (!f.hint) return '';
-    const k = f.hint.replace(/\.hint\w*$/, '.short') // settings.x.hint and settings.x.hintLinux share settings.x.short;
+    const k = f.hint.replace(/\.hint\w*$/, '.short'); // settings.x.hint and settings.x.hintLinux share settings.x.short
     const s = t(k);
     return s === k || s === t(f.hint) ? '' : s;
   };
-  const fpsLimitPromptHtml = () => {
-    if (!customFpsLimit) return '';
-    const value = customFpsLimit === '0'
-      ? t('settings.fpsLimitPrompt.unlimited')
-      : /^\d+$/.test(customFpsLimit) ? `${customFpsLimit} fps` : customFpsLimit;
-    return `
-      <div class="field-banner">
-        <div class="banner info">
-          ${icon('info')}
-          <div class="banner-body">
-            <span>${esc(t('settings.fpsLimitPrompt.text', { value }))}</span>
-            <button class="btn" data-fps-limit-auto>${esc(t('settings.fpsLimitPrompt.button'))}</button>
-          </div>
-        </div>
-      </div>`;
+
+  /** Live internal → output resolution readout for Render scale. */
+  const renderReadoutHtml = () => {
+    const wideMaxW = !handheldMode && rtOverflowMb >= 2048 ? 5120 : 3840;
+    const px = outputPixels(model.output, model.window_mode, model.size, model.ultrawide, { handheld: handheldMode, wideMaxW });
+    if (!px) return '';
+    const [ow, oh] = px;
+    const raw = Number(model.render_ratio);
+    const ratio = !Number.isFinite(raw) || raw <= 0 ? 0.5 : Math.abs(raw - 0.33) < 0.006 ? 1 / 3 : Math.abs(raw - 0.67) < 0.006 ? 2 / 3 : clamp(raw, 0.25, 1.0);
+    let rw = clamp(2 * Math.round((ow * ratio) / 2), 64, ow);
+    let rh = clamp(2 * Math.round((oh * ratio) / 2), 64, oh);
+    if (rtOverflowMb <= 0 && ow * oh > 2560 * 1440 && (rw > Math.floor((ow + 1) / 2) || rh > Math.floor((oh + 1) / 2))) {
+      rw = Math.floor((ow + 1) / 2);
+      rh = Math.floor((oh + 1) / 2);
+    }
+    return `<span class="hint">${esc(t('settings.renderRatio.readout', { rw, rh, ow, oh }))}</span>`;
   };
+
+  /** Contextual banners and inline status notes shown directly under related fields. */
+  const extraNotesHtml = (f) => {
+    const out = [];
+    if (f.id === 'size' && model.window_mode === 'windowed' && model.output === 'window') {
+      out.push(`<span class="hint">${esc(t('settings.windowSize.setsOutput'))}</span>`);
+    }
+    if (f.id === 'ultrawide' && !outputAllowsUltrawide(model.output)) {
+      out.push(`<span class="hint">${esc(t('settings.ultrawide.locked'))}</span>`);
+    }
+    if (f.id === 'frame_gen' && IS_LINUX && model.lsfg) {
+      out.push(`<span class="hint">${esc(t('settings.frameGen.lsfgOverride'))}</span>`);
+    }
+    if (f.id === 'render_ratio' && !fixedRender) {
+      const r = renderReadoutHtml();
+      if (r) out.push(r);
+    }
+    if (f.id === 'gpu' && String(files.game['gfx.gpu'] ?? '').trim()) {
+      out.push(`<span class="hint warn">${esc(t('settings.iniOverride', { key: '[gfx] gpu', value: files.game['gfx.gpu'].trim() }))}</span>`);
+    }
+    if (f.id === 'volume' && String(files.game['audio.volume'] ?? '').trim()) {
+      out.push(`<span class="hint warn">${esc(t('settings.iniOverride', { key: '[audio] volume', value: files.game['audio.volume'].trim() }))}</span>`);
+    }
+    if (f.id === 'audio_channels' && String(files.game['audio.channels'] ?? '').trim()) {
+      out.push(`<span class="hint warn">${esc(t('settings.iniOverride', { key: '[audio] channels', value: files.game['audio.channels'].trim() }))}</span>`);
+    }
+    if (f.id === 'language' && String(files.game['system.language'] ?? '').trim() && lowerOf(files.game['system.language']) !== 'auto') {
+      out.push(`<span class="hint warn">${esc(t('settings.iniOverride', { key: '[system] language', value: files.game['system.language'].trim() }))}</span>`);
+    }
+    if (f.id === 'upscaler' && ['dlss', 'fsr3', 'xess', 'auto'].includes(model.upscaler)) {
+      out.push(`<span class="hint" data-inline-status="upscaler">${esc(t('settings.files.checking'))}</span>`);
+    }
+    if (f.id === 'frame_gen' && !(IS_LINUX && model.lsfg) && ['dlss', 'fsr3'].includes(model.frame_gen)) {
+      out.push(`<span class="hint" data-inline-status="frame_gen">${esc(t('settings.files.checking'))}</span>`);
+    }
+    return out.join('');
+  };
+
+  const bannerHtml = (kind, iconName, text, btnAttr, btnLabel) => `
+    <div class="field-banner">
+      <div class="banner ${kind}">
+        ${icon(iconName)}
+        <div class="banner-body">
+          <span>${esc(text)}</span>
+          ${btnAttr ? `<button class="btn" ${btnAttr}>${esc(btnLabel)}</button>` : ''}
+        </div>
+      </div>
+    </div>`;
+
+  const fieldBannersHtml = (f) => {
+    const out = [];
+    if (f.id === 'fps_target' && customFpsLimit) {
+      const value = customFpsLimit === '0'
+        ? t('settings.fpsLimitPrompt.unlimited')
+        : /^\d+$/.test(customFpsLimit) ? `${customFpsLimit} fps` : customFpsLimit;
+      out.push(bannerHtml('info', 'info', t('settings.fpsLimitPrompt.text', { value }), 'data-fps-limit-auto', t('settings.fpsLimitPrompt.button')));
+    }
+    if (f.id === 'frame_gen' && !(IS_LINUX && model.lsfg) && model.frame_gen !== '0' && model.vsync) {
+      out.push(bannerHtml('warn', 'triangle-alert', t('settings.frameGen.vsyncWarn')));
+    }
+    if (f.id === 'render_ratio' && fixedRender) {
+      out.push(bannerHtml('warn', 'triangle-alert', t('settings.renderRatio.fixedWarn', { value: fixedRender }), 'data-clear-fixed-render', t('settings.renderRatio.clearFixed')));
+    }
+    if (f.id === 'haptic' && rumbleDisabled && model.haptic !== 'off') {
+      out.push(bannerHtml('warn', 'triangle-alert', t('settings.haptic.rumbleOffWarn'), 'data-enable-rumble', t('settings.haptic.enableRumble')));
+    }
+    if (f.id === 'rumble_scale' && customHapticStrength !== null && model.haptic !== 'off') {
+      out.push(bannerHtml('info', 'info', t('settings.hapticStrength.customWarn', { value: customHapticStrength }), 'data-reset-haptic-strength', t('settings.hapticStrength.resetCustom')));
+    }
+    return out.join('');
+  };
+
+  const inlineFetchBoxHtml = (f) => {
+    if (f.id === 'upscaler' && ['dlss', 'fsr3', 'xess'].includes(model.upscaler)) {
+      const which = model.upscaler === 'fsr3' ? 'inline-fsr-up' : model.upscaler === 'xess' ? 'inline-xess' : 'inline-dlss-up';
+      return `<div class="fetch" data-fetch="${which}"></div>`;
+    }
+    if (f.id === 'frame_gen' && !(IS_LINUX && model.lsfg) && ['dlss', 'fsr3'].includes(model.frame_gen)) {
+      const which = model.frame_gen === 'fsr3' ? 'inline-fsr-fg' : 'inline-dlss-fg';
+      return `<div class="fetch" data-fetch="${which}"></div>`;
+    }
+    return '';
+  };
+
   const fieldHtml = (f) => {
     const short = shortOf(f);
     const open = openHints.has(f.id);
@@ -428,14 +659,16 @@ export async function render(el, ctx) {
     return `
     <div class="field ${open ? 'open' : ''}">
       <div class="name">
-        <div class="name-row"><label for="f-${f.id}">${esc(t(f.label))}</label>${f.restart ? `<span class="chip restart" title="${esc(t('settings.nextStartTip'))}">${icon('rotate-cw')}${esc(t('settings.nextStart'))}</span>` : ''}</div>
+        <div class="name-row"><label for="f-${f.id}">${esc(t(f.label))}</label></div>
         ${f.hint ? `<span class="hint">${esc(short || t(f.hint))}${more ? `&nbsp;${more}` : ''}</span>` : ''}
+        ${extraNotesHtml(f)}
         ${f.status ? `<span class="hint" data-status="${f.status}">${esc(t('settings.files.checking'))}</span>` : ''}
         ${f.lsfgNote ? `<span class="hint" data-lsfg-note>${esc(t('settings.files.checking'))}</span>` : ''}
       </div>
       <div class="control">${CONTROL[f.type](f, model[f.id])}</div>
       ${short ? `<div class="hint-full" id="hint-${f.id}" ${open ? '' : 'hidden'}>${esc(t(f.hint))}</div>` : ''}
-      ${f.id === 'fps_target' ? fpsLimitPromptHtml() : ''}
+      ${fieldBannersHtml(f)}
+      ${inlineFetchBoxHtml(f)}
       ${f.status ? `<div class="fetch" data-fetch="${f.status}"></div>` : ''}
     </div>`;
   };
@@ -443,14 +676,17 @@ export async function render(el, ctx) {
   const groupHtml = (g) => {
     const fields = g.fields.filter(shown);
     if (!fields.length) return '';
-    const note = g.gpuNote && !nvOk ? `<p class="faint group-note">${esc(t('settings.gpu.noNvidia'))}</p>` : '';
-    return `<div class="card"><h2>${icon(g.icon)}${esc(t(g.title))}</h2>${note}${fields.map(fieldHtml).join('')}</div>`;
+    const note = g.gpuNote && !nvOk() ? `<p class="faint group-note">${esc(t(nvHw ? 'settings.gpu.integratedNoDlss' : 'settings.gpu.noNvidia'))}</p>` : '';
+    const body = `${note}${fields.map(fieldHtml).join('')}`;
+    if (g.collapsible) {
+      const open = openGroups.has(g.id);
+      return `<details class="card card-details" data-group="${g.id}" ${open ? 'open' : ''}><summary><h2>${icon(g.icon)}${esc(t(g.title))}</h2>${icon('chevron-right', 'chev')}</summary>${body}</details>`;
+    }
+    return `<div class="card"><h2>${icon(g.icon)}${esc(t(g.title))}</h2>${body}</div>`;
   };
-  // controls.ini is written by the game on its first start: the tabs with its options say so where the disabled options are
-  const needsControls = (tab) => !data.controls_exists && tab.groups.some((g) => g.fields.some((f) => f.file === 'controls'));
+
   const panelHtml = (tab) => `
     <div class="tabpanel" role="tabpanel" id="panel-${tab.id}" aria-labelledby="tab-${tab.id}" ${tab.id === activeTab ? '' : 'hidden'}>
-      ${needsControls(tab) ? `<div class="banner info">${icon('info')}<div>${esc(t('settings.noControlsBefore'))}<code>${esc(data.game_dir)}</code>${esc(t('settings.noControlsAfter'))}</div></div>` : ''}
       ${tab.groups.map(groupHtml).join('')}
     </div>`;
   const dirtyTabs = () => new Set(dirtyFields().map((f) => f.tab));
@@ -494,15 +730,7 @@ export async function render(el, ctx) {
   function applyModel() {
     for (const f of all) {
       const x = model[f.id];
-      if (f.type === 'autonum') {
-        const a = el.querySelector(`[data-f="${f.id}"][data-part="auto"]`);
-        const num = el.querySelector(`[data-f="${f.id}"][data-part="num"]`);
-        if (a) a.checked = x.auto;
-        if (num) {
-          num.value = x.num;
-          num.disabled = x.auto || !exists[f.file];
-        }
-      } else if (f.type === 'range') {
+      if (f.type === 'range') {
         const r = el.querySelector(`[data-f="${f.id}"]`);
         if (r) r.value = x;
         const out = el.querySelector(`[data-readout="${f.id}"]`);
@@ -520,15 +748,21 @@ export async function render(el, ctx) {
 
   // The upscaler files the game will find with the folders as typed (found only when every file a feature needs is in one folder).
   let checkSeq = 0;
+  let lastFiles = null;
   async function checkFiles() {
     const seq = ++checkSeq;
-    const r = await api('upscaler_files', { fsrDir: fwd(model.fsr_dll || ''), dlssDir: fwd(model.dlss_dll || ''), xessDir: fwd(model.xess_dll || '') })
-      .catch(() => null);
+    const r = await api('upscaler_files', {
+      fsrDir: fwd(model.fsr_dll || ''),
+      dlssDir: fwd(model.dlss_dll || ''),
+      xessDir: fwd(model.xess_dll || ''),
+      frameGenDir: fwd(files.game['dlss.frame_gen_dll'] || ''),
+    }).catch(() => null);
     if (seq !== checkSeq || !r) return;
+    lastFiles = r;
     const line = (name, x) => `${t(name)}: ${x.found ? t('settings.files.found', { detail: x.detail }) : t('settings.files.notFound', { detail: fileDetail(x.detail) })}`;
     // `note`: a sentence appended in its own span (the Streamline SDK files the game does not use)
-    const put = (which, text, note) =>
-      el.querySelectorAll(`[data-status="${which}"]`).forEach((n) => {
+    const put = (sel, text, note) =>
+      el.querySelectorAll(sel).forEach((n) => {
         n.textContent = text;
         if (note) {
           const w = document.createElement('span');
@@ -537,14 +771,30 @@ export async function render(el, ctx) {
           n.appendChild(w);
         }
       });
-    put('fsr', `${line('settings.files.upscaling', r.fsr_upscaling)}. ${line('settings.files.frameGen', r.fsr_framegen)}.`);
-    // With DLSS chosen (upscaling or frame generation), a folder that holds the rest of the Streamline SDK gets a note about the files this game does not use.
+    put('[data-status="fsr"]', `${line('settings.files.upscaling', r.fsr_upscaling)}. ${line('settings.files.frameGen', r.fsr_framegen)}.`);
     const dlssOn = model.upscaler === 'dlss' || model.frame_gen === 'dlss';
     const unused = dlssOn && r.dlss.found && Array.isArray(r.dlss_unused) ? r.dlss_unused : [];
-    put('dlss', `${line('settings.files.dlss', r.dlss)}. ${line('settings.files.dlssFrameGen', r.dlss_framegen)}.`,
-      unused.length ? t('settings.files.dlssUnused', { files: unused.join(', ') }) : '');
-    if (r.xess) put('xess', `${line('settings.files.xess', r.xess)}.`);
+    const unusedNote = unused.length ? t('settings.files.dlssUnused', { files: unused.join(', ') }) : '';
+    put('[data-status="dlss"]', `${line('settings.files.dlss', r.dlss)}. ${line('settings.files.dlssFrameGen', r.dlss_framegen)}.`, unusedNote);
+    if (r.xess) put('[data-status="xess"]', `${line('settings.files.xess', r.xess)}.`);
+
+    // Inline status under Upscaler / Frame generation
+    if (model.upscaler === 'fsr3') put('[data-inline-status="upscaler"]', `${line('settings.files.upscaling', r.fsr_upscaling)}.`);
+    else if (model.upscaler === 'xess' && r.xess) put('[data-inline-status="upscaler"]', `${line('settings.files.xess', r.xess)}.`);
+    else if (model.upscaler === 'dlss') put('[data-inline-status="upscaler"]', `${line('settings.files.dlss', r.dlss)}.`, unusedNote);
+    else if (model.upscaler === 'auto') {
+      const ready = [];
+      if (nvOk() && r.dlss.found) ready.push('DLSS');
+      if (r.xess?.found) ready.push('XeSS');
+      if (r.fsr_upscaling.found) ready.push('FSR 3');
+      ready.push('TAAU');
+      put('[data-inline-status="upscaler"]', t('settings.upscaler.autoAvailable', { list: ready.join(' → ') }));
+    }
+    if (model.frame_gen === 'fsr3') put('[data-inline-status="frame_gen"]', `${line('settings.files.frameGen', r.fsr_framegen)}.`);
+    else if (model.frame_gen === 'dlss') put('[data-inline-status="frame_gen"]', `${line('settings.files.dlssFrameGen', r.dlss_framegen)}.`);
+    drawFetch();
   }
+
   // LSFG-VK: is the layer installed, and is Lossless Scaling on its lsfg-vk branch (lsfg.rs)?
   async function checkLsfg() {
     const note = el.querySelector('[data-lsfg-note]');
@@ -604,42 +854,60 @@ export async function render(el, ctx) {
     fsr: [['fsr', 'fsr']],
     xess: [['xess', 'xess']],
     dlss: [['dlss', 'dlss'], ['dlss_framegen', 'dlssFg']],
+    'inline-fsr-up': [['fsr', 'fsr']],
+    'inline-fsr-fg': [['fsr', 'fsr']],
+    'inline-xess': [['xess', 'xess']],
+    'inline-dlss-up': [['dlss', 'dlss']],
+    'inline-dlss-fg': [['dlss_framegen', 'dlssFg']],
   };
-  let fetchAsk = null; // the kind waiting for the player's accept
+  const inlineMissing = (which) => {
+    if (!lastFiles) return false;
+    if (which === 'inline-fsr-up') return !lastFiles.fsr_upscaling.found;
+    if (which === 'inline-fsr-fg') return !lastFiles.fsr_framegen.found;
+    if (which === 'inline-xess') return !lastFiles.xess?.found;
+    if (which === 'inline-dlss-up') return !lastFiles.dlss.found;
+    if (which === 'inline-dlss-fg') return !lastFiles.dlss_framegen.found;
+    return true;
+  };
+  let fetchAsk = null; // { box, kind } waiting for the player's accept
   let fetchSt = { state: 'idle', kind: '' };
   let fetchTimer = 0;
 
   function fetchHtml(which) {
     const kinds = FETCH[which];
+    if (!kinds) return '';
     const busy = fetchSt.state === 'running';
     if (busy && kinds.some(([k]) => k === fetchSt.kind)) {
       const pct = fetchSt.total ? Math.min(100, Math.round((fetchSt.done / fetchSt.total) * 100)) : 0;
       return `<div class="banner info">${icon('download')}<div style="flex:1"><div>${esc(fetchSt.message)}</div>${fetchSt.total ? `<progress max="100" value="${pct}" style="width:100%"></progress>` : ''}</div><button class="btn quiet" data-fetch-stop>${esc(t('settings.fetch.stop'))}</button></div>`;
     }
-    const ask = kinds.find(([k]) => k === fetchAsk);
+    const ask = fetchAsk && fetchAsk.box === which ? kinds.find(([k]) => k === fetchAsk.kind) : null;
     if (ask) {
       return `<div class="banner warn">${icon('triangle-alert')}<div style="flex:1">${esc(t(`settings.fetch.ask.${ask[1]}`))}
         <div class="row" style="margin-top: var(--space-3)"><button class="btn primary" data-fetch-go="${ask[0]}">${icon('download')}${esc(t('settings.fetch.accept'))}</button><button class="btn quiet" data-fetch-no>${esc(t('settings.fetch.no'))}</button></div></div></div>`;
     }
+    if (which.startsWith('inline-') && !inlineMissing(which)) return '';
     return `<div class="row">${kinds.map(([k, id]) => `<button class="btn" data-fetch-ask="${k}" ${busy ? 'disabled' : ''}>${icon('download')}${esc(t(`settings.fetch.button.${id}`))}</button>`).join('')}</div>`;
   }
 
   function drawFetch() {
     el.querySelectorAll('[data-fetch]').forEach((box) => {
-      box.innerHTML = fetchHtml(box.dataset.fetch);
-      box.querySelectorAll('[data-fetch-ask]').forEach((b) => b.addEventListener('click', () => { fetchAsk = b.dataset.fetchAsk; drawFetch(); }));
+      const which = box.dataset.fetch;
+      box.innerHTML = fetchHtml(which);
+      box.querySelectorAll('[data-fetch-ask]').forEach((b) => b.addEventListener('click', () => { fetchAsk = { box: which, kind: b.dataset.fetchAsk }; drawFetch(); }));
       box.querySelector('[data-fetch-no]')?.addEventListener('click', () => { fetchAsk = null; drawFetch(); });
-      box.querySelector('[data-fetch-go]')?.addEventListener('click', (ev) => startFetch(ev.currentTarget.dataset.fetchGo));
+      box.querySelector('[data-fetch-go]')?.addEventListener('click', (ev) => startFetch(ev.currentTarget.dataset.fetchGo, which));
       box.querySelector('[data-fetch-stop]')?.addEventListener('click', () => api('cancel_fetch'));
     });
     refreshIcons();
   }
 
-  async function startFetch(kind) {
+  async function startFetch(kind, which = '') {
     fetchAsk = null;
     try {
       // into the folder set for this upscaler, as the file check above looks there first
-      const dir = kind === 'fsr' ? model.fsr_dll : kind === 'xess' ? model.xess_dll : model.dlss_dll;
+      const fgOverride = which === 'inline-fsr-fg' ? files.game['dlss.frame_gen_dll'] : '';
+      const dir = kind === 'fsr' ? (fgOverride || model.fsr_dll) : kind === 'xess' ? model.xess_dll : model.dlss_dll;
       await api('fetch_upscaler', { kind, dir: fwd(dir || '') });
     } catch (e) {
       toast(errText(e), 'error');
@@ -684,6 +952,12 @@ export async function render(el, ctx) {
   }
 
   function bind() {
+    el.querySelectorAll('details[data-group]').forEach((d) =>
+      d.addEventListener('toggle', () => {
+        if (d.open) openGroups.add(d.dataset.group);
+        else openGroups.delete(d.dataset.group);
+      }),
+    );
     el.querySelectorAll('[data-more]').forEach((b) =>
       b.addEventListener('click', () => {
         const id = b.dataset.more;
@@ -708,7 +982,6 @@ export async function render(el, ctx) {
     const byId = Object.fromEntries(all.map((f) => [f.id, f]));
     el.querySelectorAll('[data-f]').forEach((input) => {
       const f = byId[input.dataset.f];
-      const part = input.dataset.part;
       const onChange = () => {
         const v = input.type === 'checkbox' ? input.checked : input.value;
         if (f.type === 'preset') {
@@ -717,8 +990,7 @@ export async function render(el, ctx) {
           draw();
           return;
         }
-        if (part) model[f.id] = { ...model[f.id], [part]: v };
-        else model[f.id] = f.type === 'range' ? parseInt(v, 10) : v;
+        model[f.id] = f.type === 'range' ? parseInt(v, 10) : v;
         if (f.type === 'range') {
           el.querySelector(`[data-readout="${f.id}"]`).textContent = `${model[f.id]}${optName(f.unit || '%')}`;
           updateBar();
@@ -729,7 +1001,7 @@ export async function render(el, ctx) {
             checkTimer = setTimeout(checkFiles, 300);
           }
         } else {
-          draw(); // toggles and selects change dependent markup (labels, disabled inputs)
+          draw(); // toggles and selects change dependent markup (labels, disabled inputs, readouts, banners)
         }
       };
       input.addEventListener(input.type === 'range' || input.type === 'text' || input.type === 'number' ? 'input' : 'change', onChange);
@@ -744,6 +1016,7 @@ export async function render(el, ctx) {
         }
       }),
     );
+    // Contextual one-click reset banners
     el.querySelector('[data-fps-limit-auto]')?.addEventListener('click', async (ev) => {
       const btn = ev.currentTarget;
       btn.disabled = true;
@@ -757,6 +1030,48 @@ export async function render(el, ctx) {
         if ('display.fps_cap' in files.controls) files.controls['display.fps_cap'] = 'auto';
         customFpsLimit = '';
         toast(t('settings.fpsLimitPrompt.done'), 'ok');
+        if (live()) draw();
+      } catch (e) {
+        btn.disabled = false;
+        toast(errText(e), 'error');
+      }
+    });
+    el.querySelector('[data-clear-fixed-render]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await api('write_settings', { edits: [{ file: 'game', section: 'fefw', key: 'render', value: '' }] });
+        files.game['fefw.render'] = '';
+        fixedRender = '';
+        toast(t('settings.renderRatio.fixedCleared'), 'ok');
+        if (live()) draw();
+      } catch (e) {
+        btn.disabled = false;
+        toast(errText(e), 'error');
+      }
+    });
+    el.querySelector('[data-enable-rumble]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await api('write_settings', { edits: [{ file: 'controls', section: 'pad', key: 'rumble', value: '1' }] });
+        files.controls['pad.rumble'] = '1';
+        rumbleDisabled = false;
+        toast(t('settings.haptic.rumbleEnabled'), 'ok');
+        if (live()) draw();
+      } catch (e) {
+        btn.disabled = false;
+        toast(errText(e), 'error');
+      }
+    });
+    el.querySelector('[data-reset-haptic-strength]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget;
+      btn.disabled = true;
+      try {
+        await api('write_settings', { edits: [{ file: 'controls', section: 'pad', key: 'haptic_strength', value: '-1' }] });
+        files.controls['pad.haptic_strength'] = '-1';
+        customHapticStrength = null;
+        toast(t('settings.hapticStrength.resetDone'), 'ok');
         if (live()) draw();
       } catch (e) {
         btn.disabled = false;
@@ -787,7 +1102,13 @@ export async function render(el, ctx) {
     for (const f of dirtyFields()) {
       for (const [sec, key, value] of WRITE[f.type](f, model[f.id])) {
         if (f.file === 'config') {
-          cfgNew[key] = ['minimize_on_play', 'send_reports', 'lsfg', 'lsfg_performance'].includes(key) ? value === '1' : key === 'jobs' ? parseInt(value, 10) || 0 : key === 'lsfg_multiplier' ? clamp(parseInt(value, 10) || 2, 2, 4) : key === 'lsfg_flow_scale' ? String(value) : key === 'runner' ? String(value).trim() : fwd(value);
+          if (key === 'check_updates') cfgNew.skip_update_check = value !== '1';
+          else if (['minimize_on_play', 'send_reports', 'lsfg', 'lsfg_performance'].includes(key)) cfgNew[key] = value === '1';
+          else if (key === 'jobs') cfgNew.jobs = parseInt(value, 10) || 0;
+          else if (key === 'lsfg_multiplier') cfgNew.lsfg_multiplier = clamp(parseInt(value, 10) || 2, 2, 4);
+          else if (key === 'lsfg_flow_scale') cfgNew.lsfg_flow_scale = String(value);
+          else if (key === 'runner') cfgNew.runner = String(value).trim();
+          else cfgNew[key] = fwd(value);
         } else {
           edits.push({ file: f.file, section: sec, key, value });
         }

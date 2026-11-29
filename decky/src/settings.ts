@@ -13,6 +13,8 @@ export interface SettingItem {
   label: string;
   help?: string;
   group?: string; // the launcher's Settings heading; not told by a launcher from before it
+  advanced?: boolean; // hidden behind the Advanced toggle on the game page
+  disabled_reason?: string | null;
   current: string | null;
   choices: Choice[];
 }
@@ -32,6 +34,8 @@ export interface FormattedSetting {
   id: string;
   label: string;
   help: string;
+  advanced: boolean;
+  disabledReason: string | null;
   current: string | null;
   options: FormattedOption[];
 }
@@ -39,6 +43,11 @@ export interface FormattedSetting {
 export interface SettingGroup {
   title: string;
   settings: FormattedSetting[];
+}
+
+export interface PartitionedSettings {
+  basic: SettingGroup[];
+  advanced: SettingGroup[];
 }
 
 export const SHOWN = ["preset", "fps_target", "output", "upscaler"];
@@ -50,6 +59,8 @@ const formatSetting = (s: SettingItem): FormattedSetting => ({
   id: s.id,
   label: s.label,
   help: s.help ?? "",
+  advanced: !!s.advanced,
+  disabledReason: s.disabled_reason ?? null,
   current: s.current,
   // what cannot be picked here stays listed only while it is what is picked
   options: s.choices
@@ -60,14 +71,13 @@ const formatSetting = (s: SettingItem): FormattedSetting => ({
 export const shownSettings = (list: SettingsList): FormattedSetting[] =>
   SHOWN.flatMap((id) => list.settings.filter((s) => s.id === id)).map(formatSetting);
 
-// A setting left with one choice here (frame generation on a Steam Deck, where only Off is supported) has nothing to pick.
+// A setting left with fewer than two choices has nothing to pick.
 export const allSettings = (list: SettingsList): FormattedSetting[] =>
   list.settings.map(formatSetting).filter((s) => s.options.length > 1);
 
-// Under the launcher's Settings headings, in the manifest's order; a launcher from before `group` puts them all under Settings.
-export const groupedSettings = (list: SettingsList): SettingGroup[] => {
+const groupItems = (items: SettingItem[]): SettingGroup[] => {
   const groups = new Map<string, FormattedSetting[]>();
-  for (const item of list.settings) {
+  for (const item of items) {
     const s = formatSetting(item);
     if (s.options.length < 2) continue;
     const title = item.group || "Settings";
@@ -75,3 +85,12 @@ export const groupedSettings = (list: SettingsList): SettingGroup[] => {
   }
   return [...groups].map(([title, settings]) => ({ title, settings }));
 };
+
+// Under the launcher's Settings headings, in the manifest's order; a launcher from before `group` puts them all under Settings.
+export const groupedSettings = (list: SettingsList): SettingGroup[] => groupItems(list.settings);
+
+// Splits the game page into always-shown Basic groups and collapsible Advanced groups (older launchers without `advanced` land in basic).
+export const partitionedSettings = (list: SettingsList): PartitionedSettings => ({
+  basic: groupItems(list.settings.filter((s) => !s.advanced)),
+  advanced: groupItems(list.settings.filter((s) => !!s.advanced)),
+});
