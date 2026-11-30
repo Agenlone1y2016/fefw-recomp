@@ -218,10 +218,28 @@ progress::-webkit-progress-value { background: var(--color-accent); }
 .tools .ok { color: var(--color-ok); }
 .brand img.mark { width: 28px; height: 28px; border-radius: 7px; }
 .notes { background: var(--color-surface-sunken); border: 1px solid var(--color-border); border-radius: var(--radius-sm);
-  padding: var(--space-3); max-height: 220px; overflow: auto; font-size: var(--font-size-sm); color: var(--color-text-dim); }
+  padding: var(--space-3); max-height: 300px; overflow: auto; font-size: var(--font-size-sm); color: var(--color-text-dim); }
 .nav-item.update-pill { color: var(--color-accent); border: 1px solid var(--color-accent); margin-top: var(--space-2); }
+.notes h1, .notes h2, .notes h3, .notes h4, .notes h5, .notes h6 {
+  margin: var(--space-3) 0 var(--space-2); color: var(--color-text); font-weight: 600; line-height: 1.3; }
+.notes h1, .notes h2 { font-size: var(--font-size-base); }
+.notes h3, .notes h4, .notes h5, .notes h6 { font-size: var(--font-size-sm); }
+.notes > :first-child { margin-top: 0; }
 .notes p { margin: 0 0 var(--space-2); }
-.notes ul { margin: 0 0 var(--space-2); padding-inline-start: var(--space-5); }
+.notes ul, .notes ol { margin: 0 0 var(--space-2); padding-inline-start: var(--space-5); }
+.notes li + li { margin-top: var(--space-1); }
+.notes blockquote { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3);
+  border-inline-start: 3px solid var(--color-accent); background: var(--color-surface); border-radius: var(--radius-sm); }
+.notes blockquote > :last-child { margin-bottom: 0; }
+.notes hr { border: 0; border-top: 1px solid var(--color-border); margin: var(--space-3) 0; }
+.notes table { width: 100%; border-collapse: collapse; margin: 0 0 var(--space-2); font-size: var(--font-size-xs); }
+.notes th, .notes td { padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--color-border); text-align: left; vertical-align: top; }
+.notes th { color: var(--color-text); font-weight: 600; background: var(--color-surface); }
+.notes th[align="right"], .notes td[align="right"] { text-align: right; }
+.notes th[align="center"], .notes td[align="center"] { text-align: center; }
+.notes pre { margin: 0 0 var(--space-2); padding: var(--space-2); background: var(--color-surface);
+  border: 1px solid var(--color-border); border-radius: var(--radius-sm); overflow-x: auto; }
+.notes strong { color: var(--color-text); }
 .notes > :last-child { margin-bottom: 0; }
 .update-foot { margin-top: var(--space-4); padding-top: var(--space-4); border-top: 1px solid var(--color-border); }
 .notes code { font-family: var(--font-mono); }

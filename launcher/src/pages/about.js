@@ -1,4 +1,6 @@
 import { getVersion } from '@tauri-apps/api/app';
+import { Marked } from 'marked';
+import DOMPurify from 'dompurify';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { upd, checkNow, available } from '../update.js';
 import { t } from '../i18n.js';
@@ -9,27 +11,43 @@ const mib = (b) => (b / (1024 * 1024)).toFixed(0);
 /* The update progress lines and the end-of-update sentence come from update.rs in English; rusttext.js translates them. */
 const updMessage = (m) => (m ? updText({ message: m }) : '');
 
-/** The release notes from their "Changes" part on (the install steps above it are for new players), as light HTML. */
-function notesHtml(md) {
-  const lines = md.split('\n');
+const notesMarkdown = new Marked({
+  gfm: true,
+  breaks: false,
+  renderer: {
+    // Keep links and images as plain text so remote notes cannot navigate the webview or fetch external resources.
+    link({ tokens }) {
+      return this.parser.parseInline(tokens);
+    },
+    image({ text }) {
+      return esc(text || '');
+    },
+    html() {
+      return '';
+    },
+  },
+});
+
+const NOTES_PURIFY_OPTS = {
+  ALLOWED_TAGS: [
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'p', 'br', 'hr',
+    'ul', 'ol', 'li',
+    'blockquote',
+    'pre', 'code',
+    'strong', 'em', 'del', 's',
+    'table', 'thead', 'tbody', 'tr', 'th', 'td',
+  ],
+  ALLOWED_ATTR: ['align'],
+};
+
+/** The release notes from their "Changes" part on (the install steps above it are for new players), as sanitized GFM HTML. */
+export function notesHtml(md) {
+  const lines = String(md || '').split('\n');
   const from = lines.findIndex((l) => /^(#+\s*)?(\*\*)?(changes|what's new|new)\b/i.test(l.trim()));
-  const inline = (s) =>
-    esc(s)
-      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-  let html = '';
-  let list = false;
-  for (const raw of lines.slice(from >= 0 ? from : 0)) {
-    const l = raw.trim();
-    const item = l.match(/^[-*]\s+(.*)$/);
-    if (item && !list) (html += '<ul>'), (list = true);
-    if (!item && list) (html += '</ul>'), (list = false);
-    if (item) html += `<li>${inline(item[1])}</li>`;
-    else if (/^#+\s/.test(l)) html += `<p><strong>${inline(l.replace(/^#+\s*/, ''))}</strong></p>`;
-    else if (l) html += `<p>${inline(l)}</p>`;
-  }
-  return html + (list ? '</ul>' : '');
+  const slice = lines.slice(from >= 0 ? from : 0).join('\n');
+  const rendered = notesMarkdown.parse(slice);
+  return DOMPurify.sanitize(typeof rendered === 'string' ? rendered : '', NOTES_PURIFY_OPTS);
 }
 
 function updateCard(cfg) {
