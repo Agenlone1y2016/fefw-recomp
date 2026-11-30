@@ -137,9 +137,18 @@ jobs:
         if: steps.rt.outputs.cache-hit != 'true'
         run: |
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install nasm -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'choco install nasm failed' }
-            $dir = 'C:\Program Files\NASM'
+            $ver = '2.16.03'
+            $sha = '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
+            $url = "https://www.nasm.us/pub/nasm/releasebuilds/$ver/win64/nasm-$ver-win64.zip"
+            $root = Join-Path (Get-Location) 'work\toolchain\nasm'
+            $zip = Join-Path $root "nasm-$ver-win64.zip"
+            New-Item -ItemType Directory -Force $root | Out-Null
+            curl.exe -fsSL --retry 3 -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "failed to download $url" }
+            $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $sha) { throw "nasm SHA-256 mismatch: expected $sha, got $got" }
+            Expand-Archive -Force -Path $zip -DestinationPath $root
+            $dir = Join-Path $root "nasm-$ver"
             if (-not (Test-Path "$dir\nasm.exe")) { throw "nasm.exe not found in $dir" }
             $dir >> $env:GITHUB_PATH
             $env:PATH = "$dir;$env:PATH"
