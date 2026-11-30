@@ -111,7 +111,14 @@ struct StagingRing {
     gfx::Buffer buf;
     VkDeviceSize size = 0, head = 0, tail = 0;
     std::deque<std::pair<uint64_t, VkDeviceSize>> live;   // (serial, end offset) of each allocation, oldest first
-    bool tried = false;
+    // Allocated and page-touched in the background from bring_up() so the first upload on the render thread never stalls.
+    std::thread init_th;
+    std::atomic<bool> init_done{false};
+    std::atomic<bool> init_stop{false};
+    gfx::Buffer init_buf;
+    VkDeviceSize init_size = 0;
+    std::atomic<uint64_t> size_pub{0};
+    bool adopted = false;
 };
 std::atomic<uint64_t> g_ring_bytes{0}, g_ring_fallback_bytes{0};
 const bool g_ring_hitch = (nxrt::hitch_add_counter("staging_ring_kb", []() -> uint64_t { return g_ring_bytes.load(std::memory_order_relaxed) >> 10; }),
@@ -776,23 +783,12 @@ UploadAlloc Frame::upload(VkDeviceSize size, VkDeviceSize align) {
 // The ring's allocation of `size` bytes for submission `serial` (aligned to 256: copies, uniform and storage offsets), or an empty one.
 UploadAlloc ring_alloc(VkDeviceSize size, uint64_t serial) {
     StagingRing& r = g->ring;
-    if (!r.tried) {
-        r.tried = true;
-        const int64_t mb = config_get_int("nvn", "staging_ring_mb", nxrt::mem::limit_by_ram(256, 128, 64));   // [memory] scale_limits
-        if (mb > 0) {
-            const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-            const VkDeviceSize bytes = static_cast<VkDeviceSize>(std::min<int64_t>(mb, 4096)) << 20;
-            if (g->dev->create_buffer(bytes, usage, gfx::MemoryUse::Staging, &r.buf, "nvn staging ring") == VK_SUCCESS && r.buf.mapped) {
-                std::memset(r.buf.mapped, 0, static_cast<size_t>(bytes));   // the pages are touched now, not by the first big upload
-                r.size = bytes;
-                NXLOG_I(kTag, "staging ring: %llu MB of host memory for texture uploads ([nvn] staging_ring_mb), mapped at %p", static_cast<unsigned long long>(bytes >> 20), r.buf.mapped);
-            } else {
-                if (r.buf.buffer) g->dev->destroy_buffer(r.buf);
-                r.buf = gfx::Buffer{};
-                NXLOG_W(kTag, "staging ring: no buffer of %lld MB: every upload gets its own staging buffer", static_cast<long long>(mb));
-            }
-        }
+    if (!r.adopted) {
+        if (!r.init_done.load(std::memory_order_acquire)) return {};   // still warming in background: temporary fallback for early boot uploads
+        r.adopted = true;
+        r.buf = r.init_buf;
+        r.size = r.init_size;
+        r.init_buf = gfx::Buffer{};
     }
     if (!r.size || size > r.size / 2) return {};
     if (size == 0) size = 16;
@@ -834,7 +830,7 @@ UploadAlloc ring_alloc(VkDeviceSize size, uint64_t serial) {
 }
 
 // Host memory the staging ring holds (0 before the first upload or without a ring): the RAM census (nvn_gpu_texture.cpp).
-uint64_t staging_ring_size() { return g ? static_cast<uint64_t>(g->ring.size) : 0; }
+uint64_t staging_ring_size() { return g ? g->ring.size_pub.load(std::memory_order_relaxed) : 0; }
 uint64_t staging_fallback_bytes() { return g_ring_fallback_bytes.load(std::memory_order_relaxed); }
 
 UploadAlloc Frame::staging(VkDeviceSize size) {
@@ -1799,6 +1795,36 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     nxrt::mem::set_restrict_hook(&pool_prepare_host_restrict);
     texup::set_integrated_gpu(dev.properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
     astc_gpu_start();   // [gfx] astc_gpu: its pipelines and self-test start now, on a thread of their own, so the first texture does not wait for them
+    {
+        const int64_t mb = config_get_int("nvn", "staging_ring_mb", nxrt::mem::limit_by_ram(256, 128, 64));   // [memory] scale_limits
+        if (mb > 0) {
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(std::min<int64_t>(mb, 4096)) << 20;
+            gp->ring.init_th = std::thread([gp, bytes, mb] {
+                log_set_thread_name("nvn-ring-init");
+                const VkBufferUsageFlags usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+                gfx::Buffer b;
+                if (gp->dev->create_buffer(bytes, usage, gfx::MemoryUse::Staging, &b, "nvn staging ring") == VK_SUCCESS && b.mapped) {
+                    // Fault every 4 KiB page in off the render thread without writing 256 MiB across host-visible memory.
+                    volatile uint8_t* p = static_cast<volatile uint8_t*>(b.mapped);
+                    for (VkDeviceSize off = 0; off < bytes; off += 4096) {
+                        if ((off & ((4ull << 20) - 1)) == 0 && gp->ring.init_stop.load(std::memory_order_relaxed)) break;
+                        p[off] = 0;
+                    }
+                    gp->ring.init_buf = b;
+                    gp->ring.init_size = bytes;
+                    gp->ring.size_pub.store(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
+                    NXLOG_I(kTag, "staging ring: %llu MB of host memory for texture uploads ([nvn] staging_ring_mb), mapped at %p", static_cast<unsigned long long>(bytes >> 20), b.mapped);
+                } else {
+                    if (b.buffer) gp->dev->destroy_buffer(b);
+                    NXLOG_W(kTag, "staging ring: no buffer of %lld MB: every upload gets its own staging buffer", static_cast<long long>(mb));
+                }
+                gp->ring.init_done.store(true, std::memory_order_release);
+            });
+        } else {
+            gp->ring.init_done.store(true, std::memory_order_release);
+        }
+    }
     return true;
 }
 
@@ -1859,16 +1885,19 @@ void tear_down() {
         gp->present.shutdown();
         gp->output.shutdown();
     });
+    gp->ring.init_stop.store(true, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> ql(gp->qmu);
         gp->stop = true;
     }
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
+    if (gp->ring.init_th.joinable()) gp->ring.init_th.join();
     cmdq::shutdown();
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
     if (gp->ring.buf.buffer) d.destroy_buffer(gp->ring.buf);
+    if (gp->ring.init_buf.buffer) d.destroy_buffer(gp->ring.init_buf);
     for (Slot& s : gp->slots) {
         for (auto& b : s.extra) d.destroy_buffer(b);
         vk_gauge_descriptor_sets().sub(static_cast<int64_t>(s.sets_live));

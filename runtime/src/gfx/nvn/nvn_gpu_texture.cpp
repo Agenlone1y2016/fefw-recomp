@@ -3332,7 +3332,16 @@ void tex_ensure_current(Texture* t, Frame& f) {
         caps.skip_entries_mask = gpu_queued ? caps.skip_entries_mask : 0;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
         caps.skip_entry_probe = nullptr;
         caps.provisional = gpu_queued || texprep::wants_provisional(t);
-        ok = prepare_texture(*t, caps, prep);
+        caps.standin_first = gpu_queued || (caps.provisional && !texprep::exact_thread() && (!t->vpool || !g->uploaded) && texprep::async_standin());
+        static const bool standin_rows = nxrt::config_get_bool("nvn", "standin_rows", true);
+        caps.compact_standin = caps.standin_first && standin_rows && !g->sparse;
+        {
+            nxrt::HitchTimer ht_prep(nxrt::kHpRenderTexPrep);
+            ok = prepare_texture(*t, caps, prep);
+        }
+        g_rt_prep_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        if (prep.provisional) g_rt_standin_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
+        else if (ok && !prep.transcoded) g_rt_untile_bytes.fetch_add(prep.data.size(), std::memory_order_relaxed);
     }
     if (ok && to_f16 && prep.format != g->format) r11g11b10f_to_f16(prep);   // a float16_scene image
     be::tx_mark("tx.use", t);
