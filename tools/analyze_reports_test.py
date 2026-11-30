@@ -126,6 +126,28 @@ class SyncTest(unittest.TestCase):
             self.assertEqual(by_key[("2026-11-30", "0.6.0", "windows", "nvidia")]["daily_active"], 25)
             self.assertEqual(by_key[("2026-11-30", "0.6.0", "linux", "amd")]["new_players"], 4)
 
+    def test_fetch_stats_deduplicates_rows_repeated_across_pages(self):
+        row1 = {
+            "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+            "new_players": 10, "daily_active": 20, "weekly_active": 20,
+        }
+        row2 = {
+            "day": "2026-11-29", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+            "new_players": 5, "daily_active": 8, "weekly_active": 8,
+        }
+        row1_updated = {**row1, "daily_active": 21}
+        pages = [
+            json.dumps({"stats": [row1, row2]}).encode("utf-8"),
+            json.dumps({"stats": [row1_updated]}).encode("utf-8"),
+        ]
+        args = argparse.Namespace(since=None, build_id=None, os=None, gpu_vendor=None)
+        with mock.patch.object(f, "STATS_PAGE_SIZE", 2), mock.patch.object(f, "_request", side_effect=pages):
+            rows = f._fetch_stats("https://worker.test", "tok", args)
+        self.assertEqual(len(rows), 2)
+        by_key = {f._stats_key(r): r for r in rows}
+        self.assertEqual(by_key[("2026-11-30", "0.6.0", "windows", "nvidia")]["daily_active"], 21)
+        self.assertEqual(by_key[("2026-11-29", "0.6.0", "windows", "nvidia")]["daily_active"], 8)
+
 
 class ReportTest(unittest.TestCase):
     def setUp(self):
@@ -301,6 +323,39 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(win_row["rate_crashes"], 2)  # only the 2 covered (2026-11-30, 0.6.0, windows, nvidia) crashes
         self.assertEqual(win_row["excluded_from_rate"], 2)
         self.assertAlmostEqual(win_row["crashes_per_100_player_days"], 2.0)
+
+        # Case-insensitive --os and --set os/gpu_vendor filters keep reports and stats aligned.
+        mixed_case = json.loads(self.run_tool("players", "--os", "Windows", "--set", "gpu_vendor=NVIDIA", "--version", "0.6.0", "--json"))
+        self.assertEqual(mixed_case["groups"][0]["player_days"], 100)
+        self.assertEqual(mixed_case["groups"][0]["rate_crashes"], 2)
+        mixed_set_os = json.loads(self.run_tool("players", "--set", "os=Windows", "--version", "0.6.0", "--json"))
+        self.assertEqual(mixed_set_os["groups"][0]["rate_crashes"], 2)
+
+        # Pre-GPU startup failure (gpu_vendor="unknown") on a covered (day, version, os) still counts in version/OS rates.
+        self.add(
+            "gggg",
+            created="2026-11-30T18:00:00Z",
+            trigger="fatal",
+            build_id="0.6.0",
+            os="windows",
+            gpu="unknown",
+            log="",
+        )
+        ver_with_startup = json.loads(self.run_tool("players", "--version", "0.6.0", "--json"))
+        self.assertEqual(ver_with_startup["groups"][0]["rate_crashes"], 3)
+        self.assertAlmostEqual(ver_with_startup["groups"][0]["crashes_per_100_player_days"], 3.0)
+        # An older version's startup failure on the same day is still excluded from --by os rates.
+        self.add(
+            "hhhh",
+            created="2026-11-30T18:30:00Z",
+            trigger="fatal",
+            build_id="0.5.0",
+            os="windows",
+            gpu="unknown",
+            log="",
+        )
+        os_with_startup = json.loads(self.run_tool("players", "--by", "os", "--os", "windows", "--json"))
+        self.assertEqual(os_with_startup["groups"][0]["rate_crashes"], 3)
 
 
 if __name__ == "__main__":

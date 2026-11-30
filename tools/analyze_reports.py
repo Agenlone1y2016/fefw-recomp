@@ -132,9 +132,9 @@ class Report:
             "setting": lambda: str(self.fps_setting),
             "trigger": lambda: self.trigger,
             "version": lambda: self.version,
-            "os": lambda: self.os,
+            "os": lambda: self.os.lower(),
             "gpu": lambda: self.gpu,
-            "gpu_vendor": lambda: self.gpu_vendor,
+            "gpu_vendor": lambda: self.gpu_vendor.lower(),
             "day": lambda: self.created[:10] if self.created else "unknown",
             # the last swapchain's: "fifo" is vsync, "immediate" is not
             "present": lambda: (_PRESENT.findall(self.log) or ["unknown"])[-1],
@@ -193,16 +193,17 @@ def apply_filters(
     if args.version:
         out = [r for r in out if r.version == args.version]
     if args.os:
-        out = [r for r in out if r.os == args.os]
+        out = [r for r in out if r.os.lower() == args.os.lower()]
     if args.gpu:
         out = [r for r in out if args.gpu.lower() in r.gpu.lower()]
     if args.gpu_vendor:
-        out = [r for r in out if r.gpu_vendor == args.gpu_vendor.lower()]
+        out = [r for r in out if r.gpu_vendor.lower() == args.gpu_vendor.lower()]
     for pair in args.set or []:
         key, sep, value = pair.partition("=")
         if not sep:
             sys.exit(f"error: --set takes KEY=VALUE, not {pair!r}")
-        out = [r for r in out if r.field(key) == value]
+        want = value.lower() if key in ("os", "gpu_vendor") else value
+        out = [r for r in out if r.field(key) == want]
     since = args.since if since_override is None else since_override
     if since:
         if warn_undated:
@@ -285,11 +286,14 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
     """Combines daily check-in counters with report counts grouped by `keys` (subset of version, os, gpu_vendor, day).
 
     Totals (`reports`, `crashes`, `perf`) include all matching downloaded reports in the group; rates (`rep/100pd`,
-    `crash/100pd`) only count reports whose exact `(day, version, os, gpu_vendor)` cell has recorded check-in data,
-    checked before merging into display groups so older versions or days without check-ins never inflate rates.
+    `crash/100pd`) only count reports whose `(day, version, os, gpu_vendor)` cell has recorded check-in data, checked
+    before merging into display groups so older versions or days without check-ins never inflate rates. When not
+    grouping by `gpu_vendor`, pre-GPU startup failures (`gpu_vendor="unknown"`) also match `(day, version, os)`
+    check-ins so an already-counted player's startup crash is not dropped from version/OS rates.
     """
     buckets: dict[tuple[str, ...], dict] = {}
     covered_cells: set[tuple[str, str, str, str]] = set()
+    covered_ver_os: set[tuple[str, str, str]] = set()
 
     def bucket(g: tuple[str, ...]) -> dict:
         return buckets.setdefault(g, {
@@ -307,6 +311,7 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
     for row in stats_rows:
         if row["daily_active"] > 0:
             covered_cells.add((row["day"], row["version"], row["os"], row["gpu_vendor"]))
+            covered_ver_os.add((row["day"], row["version"], row["os"]))
         g = tuple(row[k] for k in keys)
         b = bucket(g)
         b["new_players"] += row["new_players"]
@@ -314,6 +319,7 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
         b["weekly_active_sum"] += row["weekly_active"]
         b["by_day"][row["day"]] += row["daily_active"]
 
+    allow_unknown_gpu_fallback = "gpu_vendor" not in keys
     for rep in reports:
         g = tuple(rep.field(k) for k in keys)
         b = bucket(g)
@@ -324,7 +330,13 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
         elif rep.trigger in _PERF_TRIGGERS:
             b["perf"] += 1
         rep_day = rep.created[:10] if rep.created else ""
-        if rep_day and (rep_day, rep.version, rep.os.lower(), rep.gpu_vendor.lower()) in covered_cells:
+        rep_os = rep.os.lower()
+        rep_gpu = rep.gpu_vendor.lower()
+        covered = bool(rep_day) and (
+            (rep_day, rep.version, rep_os, rep_gpu) in covered_cells
+            or (allow_unknown_gpu_fallback and rep_gpu == "unknown" and (rep_day, rep.version, rep_os) in covered_ver_os)
+        )
+        if covered:
             b["rate_reports"] += 1
             if is_crash:
                 b["rate_crashes"] += 1

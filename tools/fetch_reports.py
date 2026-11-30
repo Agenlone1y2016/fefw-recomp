@@ -268,16 +268,19 @@ def _build_stats_url(base: str, args: argparse.Namespace, limit: int, offset: in
 
 
 def _fetch_stats(base: str, token: str, args: argparse.Namespace) -> list[dict]:
-    rows: list[dict] = []
+    by_key: dict[tuple[str, str, str, str], dict] = {}
     offset = 0
     while True:
         data = json.loads(_request(_build_stats_url(base, args, STATS_PAGE_SIZE, offset), token))
         page = data.get("stats") or []
-        rows.extend(page)
+        for row in page:
+            # New rows inserted during multi-page reads can shift offsets and repeat rows across pages.
+            if isinstance(row, dict) and (key := _stats_key(row)):
+                by_key[key] = row
         if len(page) < STATS_PAGE_SIZE:
             break
         offset += len(page)
-    return rows
+    return list(by_key.values())
 
 
 def _stats_key(row: dict) -> tuple[str, str, str, str] | None:

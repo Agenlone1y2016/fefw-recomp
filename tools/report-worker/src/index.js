@@ -448,7 +448,7 @@ export default {
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return json({ ok: true });
+      return json({ ok: true, day: new Date().toISOString().slice(0, 10) });
     }
 
     if (request.method === 'POST' && path === '/v1/report') {

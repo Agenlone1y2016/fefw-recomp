@@ -100,6 +100,9 @@ jobs:
       - name: Report analysis tests
         run: python tools/analyze_reports_test.py
 
+      - name: Report worker tests
+        run: node --test tools/report-worker/test/worker.test.mjs
+
       - name: Build script object cache tests
         run: python game-build/release/object_cache_test.py
 
