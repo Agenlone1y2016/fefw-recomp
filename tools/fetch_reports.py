@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import argparse
+import collections
+import datetime
 import getpass
 import io
 import json
@@ -23,8 +25,9 @@ from pathlib import Path
 
 # Hard cap on expanded JSON size to protect against maliciously crafted zstd bombs.
 MAX_EXPANDED_BYTES = 8 * 1024 * 1024  # 8 MiB
-# The Worker's largest list page.
+# The Worker's largest list pages.
 PAGE_SIZE = 200
+STATS_PAGE_SIZE = 5000
 
 
 _getaddrinfo = socket.getaddrinfo
@@ -255,6 +258,120 @@ def _list_page(base: str, token: str, args: argparse.Namespace, limit: int, offs
     return data.get("reports") or []
 
 
+def _build_stats_url(base: str, args: argparse.Namespace, limit: int, offset: int) -> str:
+    params: dict[str, str] = {"limit": str(limit), "offset": str(offset)}
+    for key in ("since", "build_id", "os", "gpu_vendor"):
+        val = getattr(args, key, None)
+        if val:
+            params[key] = val
+    return f"{base.rstrip('/')}/v1/stats?{urllib.parse.urlencode(params)}"
+
+
+def _fetch_stats(base: str, token: str, args: argparse.Namespace) -> list[dict]:
+    by_key: dict[tuple[str, str, str, str], dict] = {}
+    offset = 0
+    while True:
+        data = json.loads(_request(_build_stats_url(base, args, STATS_PAGE_SIZE, offset), token))
+        page = data.get("stats") or []
+        for row in page:
+            # New rows inserted during multi-page reads can shift offsets and repeat rows across pages.
+            if isinstance(row, dict) and (key := _stats_key(row)):
+                by_key[key] = row
+        if len(page) < STATS_PAGE_SIZE:
+            break
+        offset += len(page)
+    return list(by_key.values())
+
+
+def _stats_key(row: dict) -> tuple[str, str, str, str] | None:
+    day = row.get("day")
+    build_id = row.get("build_id")
+    os_name = row.get("os")
+    gpu_vendor = row.get("gpu_vendor")
+    if all(isinstance(v, str) and v for v in (day, build_id, os_name, gpu_vendor)):
+        return (day, build_id, os_name, gpu_vendor)
+    return None
+
+
+def _merge_stats_file(path: Path, fetched: list[dict]) -> list[dict]:
+    merged: dict[tuple[str, str, str, str], dict] = {}
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict) and isinstance(existing.get("rows"), list):
+            for row in existing["rows"]:
+                if isinstance(row, dict) and (key := _stats_key(row)):
+                    merged[key] = row
+    except (OSError, ValueError):
+        pass
+
+    for row in fetched:
+        if isinstance(row, dict) and (key := _stats_key(row)):
+            merged[key] = {
+                "day": key[0],
+                "build_id": key[1],
+                "os": key[2],
+                "gpu_vendor": key[3],
+                "new_players": int(row.get("new_players") or 0),
+                "daily_active": int(row.get("daily_active") or 0),
+                "weekly_active": int(row.get("weekly_active") or 0),
+            }
+
+    rows = sorted(
+        merged.values(),
+        key=lambda r: (r["day"], r["build_id"], r["os"], r["gpu_vendor"]),
+    )
+    rows.sort(key=lambda r: r["day"], reverse=True)
+    synced_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_whole(path, json.dumps({"synced_at": synced_at, "rows": rows}, indent=2).encode("utf-8"))
+    return rows
+
+
+def _print_stats_table(rows: list[dict], daily: bool = False) -> None:
+    if not rows:
+        print("No usage stats found.")
+        return
+    if daily:
+        hdr = f"{'DAY':10}  {'BUILD':16}  {'OS':7}  {'GPU':7}  {'NEW':>6}  {'DAU':>6}  {'WAU':>6}"
+        print(hdr)
+        print("-" * len(hdr))
+        for r in rows:
+            print(
+                f"{_safe_term(r.get('day'), 10):10}  {_safe_term(r.get('build_id'), 16):16}  "
+                f"{_safe_term(r.get('os'), 7):7}  {_safe_term(r.get('gpu_vendor'), 7):7}  "
+                f"{int(r.get('new_players') or 0):6d}  {int(r.get('daily_active') or 0):6d}  "
+                f"{int(r.get('weekly_active') or 0):6d}"
+            )
+        return
+
+    by_build: dict[str, dict] = {}
+    for r in rows:
+        bld = _safe_term(r.get("build_id"), 64) or "unknown"
+        day = _safe_term(r.get("day"), 10)
+        entry = by_build.setdefault(bld, {"new": 0, "pdays": 0, "by_day": collections.Counter()})
+        entry["new"] += int(r.get("new_players") or 0)
+        dau = int(r.get("daily_active") or 0)
+        entry["pdays"] += dau
+        if day:
+            entry["by_day"][day] += dau
+
+    ordered = sorted(
+        by_build.items(),
+        key=lambda kv: (max(kv[1]["by_day"], default=""), kv[1]["pdays"], kv[0]),
+        reverse=True,
+    )
+    hdr = f"{'BUILD':18}  {'NEW':>7}  {'PEAK DAU':>8}  {'P-DAYS':>8}  {'DAYS':>5}  {'LAST DAY':10}"
+    print(hdr)
+    print("-" * len(hdr))
+    for bld, info in ordered:
+        peak = max(info["by_day"].values(), default=0)
+        last_day = max(info["by_day"], default="-")
+        print(
+            f"{bld[:18]:18}  {info['new']:7d}  {peak:8d}  {info['pdays']:8d}  "
+            f"{len(info['by_day']):5d}  {last_day:10}"
+        )
+
+
 def _sync(base: str, token: str, args: argparse.Namespace) -> None:
     out_dir = Path(args.out)
     seen: set[str] = set()
@@ -290,7 +407,17 @@ def _sync(base: str, token: str, args: argparse.Namespace) -> None:
                 print(f"warning: skipping report {rid}: {e}", file=sys.stderr)
         if len(rows) < want:
             break
-    msg = f"Synced {downloaded} new report(s) into {out_dir} ({len(seen)} matched"
+
+    stats_note = ""
+    try:
+        fetched_stats = _fetch_stats(base, token, args)
+        if fetched_stats or (out_dir / "stats.json").is_file():
+            merged_stats = _merge_stats_file(out_dir / "stats.json", fetched_stats)
+            stats_note = f", {len(merged_stats)} usage row(s)"
+    except Exception as e:
+        print(f"warning: skipping usage stats sync: {e}", file=sys.stderr)
+
+    msg = f"Synced {downloaded} new report(s) into {out_dir} ({len(seen)} matched{stats_note}"
     if failed:
         msg += f", {failed} failed"
     print(msg + ").")
@@ -305,7 +432,7 @@ def main() -> None:
     sub.add_parser("login", help="Save the URL and admin token for later runs")
 
     for name in ("list", "sync"):
-        sp = sub.add_parser(name, help="List reports" if name == "list" else "Download new reports locally")
+        sp = sub.add_parser(name, help="List reports" if name == "list" else "Download new reports and usage stats locally")
         sp.add_argument("--trigger", choices=["crash", "freeze", "fatal", "exit_code", "hitch", "low_fps"])
         sp.add_argument("--build-id", dest="build_id")
         sp.add_argument("--gpu")
@@ -318,6 +445,14 @@ def main() -> None:
         sp.add_argument("--offset", type=int, default=0)
         if name == "sync":
             sp.add_argument("--out", default="work/reports", help="Output directory (default: work/reports)")
+
+    sp_stats = sub.add_parser("stats", help="Show anonymous opted-in player counts from the Worker")
+    sp_stats.add_argument("--build-id", dest="build_id")
+    sp_stats.add_argument("--os")
+    sp_stats.add_argument("--gpu-vendor", dest="gpu_vendor", choices=["nvidia", "amd", "intel", "other", "unknown"])
+    sp_stats.add_argument("--since", help="UTC date or ISO timestamp, e.g. 2026-11-01")
+    sp_stats.add_argument("--daily", action="store_true", help="Show raw daily rows instead of per-build totals")
+    sp_stats.add_argument("--json", action="store_true")
 
     sp_get = sub.add_parser("get", help="Download and unpack a single report by ID")
     sp_get.add_argument("id")
@@ -336,6 +471,12 @@ def main() -> None:
         base, token = _credentials(args)
         if args.cmd == "list":
             _print_table(_list_page(base, token, args, args.limit, args.offset))
+        elif args.cmd == "stats":
+            rows = _fetch_stats(base, token, args)
+            if args.json:
+                print(json.dumps({"stats": rows}, indent=2))
+            else:
+                _print_stats_table(rows, daily=args.daily)
         elif args.cmd == "get":
             raw = _request(f"{base}/v1/reports/{args.id}", token)
             dest = _save_bundle(args.id, raw, Path(args.out))

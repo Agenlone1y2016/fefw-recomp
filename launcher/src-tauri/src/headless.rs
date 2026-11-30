@@ -792,12 +792,17 @@ fn report_run(cfg: &Config, started_raw: &str) -> Result<Value, String> {
         launcher_dir: crate::exe_dir(),
         launcher_version: env!("CARGO_PKG_VERSION").to_string(),
     };
-    let Some(prepared) = report::prepare_external(&opts, &game_dir, &files, cause.as_deref()) else {
-        return Ok(json!({ "state": "done", "sent": false }));
-    };
-    let trigger = prepared.trigger();
-    let sent = report::send(prepared);
-    Ok(json!({ "state": "done", "sent": sent, "trigger": trigger }))
+    let prepared = report::prepare_exit_external(&opts, &game_dir, &files, cause.as_deref());
+    let trigger = prepared.report.as_ref().map(report::Prepared::trigger);
+    let (sent, ping_sent) = report::send_exit(prepared);
+    let mut out = json!({ "state": "done", "sent": sent });
+    if let Some(t) = trigger {
+        out["trigger"] = json!(t);
+    }
+    if ping_sent {
+        out["ping_sent"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// The parts fefw_build.py runs, in order, each counting from 0 again: the build step's share is split between them, so that a part

@@ -4,12 +4,18 @@
 // Raw client IP addresses are never logged or stored (only a daily salted SHA-256 hash is used for rate limiting).
 
 const MAX_BODY_BYTES = 1_572_864; // 1.5 MiB compressed
+const MAX_PING_BYTES = 1024;
 const MAX_REPORTS_PER_IP_PER_DAY = 10;
 const MAX_REPORTS_GLOBAL_PER_DAY = 500;
+const MAX_PINGS_PER_IP_PER_DAY = 20;
+const MAX_PINGS_GLOBAL_PER_DAY = 25_000;
 const MAX_TOTAL_REPORTS = 20_000;
 const MAX_TOTAL_STORAGE_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB cap (stays under 10 GiB R2 free tier)
 const RETENTION_DAYS = 90;
+const USAGE_RETENTION_DAYS = 365;
 const ALLOWED_TRIGGERS = new Set(['crash', 'freeze', 'fatal', 'exit_code', 'hitch', 'low_fps']);
+const ALLOWED_OS = new Set(['windows', 'linux', 'macos', 'unknown']);
+const ALLOWED_GPU_VENDORS = new Set(['nvidia', 'amd', 'intel', 'other', 'unknown']);
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -69,7 +75,7 @@ function isAdmin(request, env) {
   return timingSafeEqual(auth.slice(7), secret);
 }
 
-async function dailyIpBucket(request, env, day) {
+async function dailyIpBucket(request, env, day, prefix = 'ip') {
   const ip = request.headers.get('cf-connecting-ip') || 'unknown';
   const salt = typeof env.ADMIN_TOKEN === 'string' && env.ADMIN_TOKEN ? env.ADMIN_TOKEN : 'fefw-default-salt';
   const data = new TextEncoder().encode(`${day}:${salt}:${ip}`);
@@ -77,7 +83,18 @@ async function dailyIpBucket(request, env, day) {
   const hex = Array.from(new Uint8Array(digest).slice(0, 12))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
-  return `ip:${day}:${hex}`;
+  return `${prefix}:${day}:${hex}`;
+}
+
+async function consumeRateLimit(env, bucketKey, day, maxCount) {
+  const res = await env.REPORTS_DB.prepare(
+    `INSERT INTO rate_limits (bucket_key, day, count) VALUES (?, ?, 1)
+     ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1
+     WHERE count < ?`
+  )
+    .bind(bucketKey, day, maxCount)
+    .run();
+  return Boolean(res.meta && res.meta.changes > 0);
 }
 
 async function checkAndConsumeLimits(request, env, day, incomingBytes) {
@@ -99,27 +116,29 @@ async function checkAndConsumeLimits(request, env, day, incomingBytes) {
 
   // Enforce per-IP daily limit first so a rate-limited caller cannot burn the shared global allowance.
   const ipKey = await dailyIpBucket(request, env, day);
-  const ipRes = await env.REPORTS_DB.prepare(
-    `INSERT INTO rate_limits (bucket_key, day, count) VALUES (?, ?, 1)
-     ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1
-     WHERE count < ?`
-  )
-    .bind(ipKey, day, MAX_REPORTS_PER_IP_PER_DAY)
-    .run();
-  if (!ipRes.meta || ipRes.meta.changes === 0) {
+  if (!(await consumeRateLimit(env, ipKey, day, MAX_REPORTS_PER_IP_PER_DAY))) {
     return json({ error: 'rate limit exceeded' }, 429);
   }
 
   // Enforce global daily limit atomically.
-  const globalKey = `global:${day}`;
-  const globalRes = await env.REPORTS_DB.prepare(
-    `INSERT INTO rate_limits (bucket_key, day, count) VALUES (?, ?, 1)
-     ON CONFLICT(bucket_key) DO UPDATE SET count = count + 1
-     WHERE count < ?`
-  )
-    .bind(globalKey, day, MAX_REPORTS_GLOBAL_PER_DAY)
-    .run();
-  if (!globalRes.meta || globalRes.meta.changes === 0) {
+  if (!(await consumeRateLimit(env, `global:${day}`, day, MAX_REPORTS_GLOBAL_PER_DAY))) {
+    return json({ error: 'daily global limit reached' }, 429);
+  }
+
+  return null;
+}
+
+async function checkAndConsumePingLimits(request, env, day) {
+  const usageCutoffDay = new Date(Date.now() - USAGE_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
+  await env.REPORTS_DB.prepare('DELETE FROM rate_limits WHERE day < ?').bind(day).run();
+  await env.REPORTS_DB.prepare('DELETE FROM usage_daily WHERE day < ?').bind(usageCutoffDay).run();
+
+  const ipKey = await dailyIpBucket(request, env, day, 'ping-ip');
+  if (!(await consumeRateLimit(env, ipKey, day, MAX_PINGS_PER_IP_PER_DAY))) {
+    return json({ error: 'rate limit exceeded' }, 429);
+  }
+
+  if (!(await consumeRateLimit(env, `ping-global:${day}`, day, MAX_PINGS_GLOBAL_PER_DAY))) {
     return json({ error: 'daily global limit reached' }, 429);
   }
 
@@ -306,17 +325,143 @@ async function handleDeleteOne(id, env) {
   return json({ ok: true, id });
 }
 
+function resolvePingDay(rawDay, serverDay) {
+  if (typeof rawDay !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rawDay)) {
+    return serverDay;
+  }
+  const [y, m, d] = rawDay.split('-').map(Number);
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== rawDay) {
+    return serverDay;
+  }
+  const [sy, sm, sd] = serverDay.split('-').map(Number);
+  const serverMs = Date.UTC(sy, sm - 1, sd);
+  // Accept client UTC day within +/-1 day of server UTC so uploads straddling midnight stay aligned
+  // with the client's local activity flags while rejecting broken/forged historical or future dates.
+  return Math.abs(parsed.getTime() - serverMs) <= 86_400_000 ? rawDay : serverDay;
+}
+
+async function handlePing(request, env) {
+  const contentLen = Number(request.headers.get('content-length') || '0');
+  if (contentLen > MAX_PING_BYTES) {
+    return json({ error: 'payload too large' }, 413);
+  }
+
+  const body = await readBoundedBody(request, MAX_PING_BYTES);
+  if (body === null) {
+    return json({ error: 'payload too large' }, 413);
+  }
+  if (body.byteLength === 0) {
+    return json({ error: 'invalid payload size' }, 400);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(new TextDecoder().decode(body));
+  } catch {
+    return json({ error: 'invalid json' }, 400);
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return json({ error: 'invalid json' }, 400);
+  }
+
+  const buildId = cleanStr(payload.build_id, 64);
+  if (!buildId) {
+    return json({ error: 'missing build_id' }, 400);
+  }
+
+  const newPlayers = payload.new_build === true ? 1 : 0;
+  const dailyActive = payload.new_day === true ? 1 : 0;
+  const weeklyActive = payload.new_week === true ? 1 : 0;
+  if (newPlayers === 0 && dailyActive === 0 && weeklyActive === 0) {
+    return json({ error: 'no activity flags set' }, 400);
+  }
+
+  const rawOs = cleanStr(payload.os, 32).toLowerCase();
+  const os = ALLOWED_OS.has(rawOs) ? rawOs : 'unknown';
+  const rawGpuVendor = cleanStr(payload.gpu_vendor, 32).toLowerCase();
+  const gpuVendor = ALLOWED_GPU_VENDORS.has(rawGpuVendor) ? rawGpuVendor : 'unknown';
+
+  const serverDay = new Date().toISOString().slice(0, 10);
+  const limitErr = await checkAndConsumePingLimits(request, env, serverDay);
+  if (limitErr) return limitErr;
+
+  const usageDay = resolvePingDay(payload.day, serverDay);
+
+  await env.REPORTS_DB.prepare(
+    `INSERT INTO usage_daily (
+       day, build_id, os, gpu_vendor, new_players, daily_active, weekly_active
+     ) VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(day, build_id, os, gpu_vendor) DO UPDATE SET
+       new_players = new_players + excluded.new_players,
+       daily_active = daily_active + excluded.daily_active,
+       weekly_active = weekly_active + excluded.weekly_active`
+  )
+    .bind(usageDay, buildId, os, gpuVendor, newPlayers, dailyActive, weeklyActive)
+    .run();
+
+  return json({ ok: true, day: usageDay }, 202);
+}
+
+async function handleStats(request, env) {
+  const url = new URL(request.url);
+  const clauses = [];
+  const binds = [];
+
+  const since = url.searchParams.get('since');
+  if (since) {
+    clauses.push('day >= ?');
+    binds.push(since.slice(0, 10));
+  }
+  const buildId = url.searchParams.get('build_id');
+  if (buildId) {
+    clauses.push('build_id LIKE ?');
+    binds.push(`%${buildId}%`);
+  }
+  const os = url.searchParams.get('os');
+  if (os) {
+    clauses.push('os = ?');
+    binds.push(os.toLowerCase());
+  }
+  const gpuVendor = url.searchParams.get('gpu_vendor');
+  if (gpuVendor) {
+    clauses.push('gpu_vendor = ?');
+    binds.push(gpuVendor.toLowerCase());
+  }
+
+  const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') || '1000', 10) || 1000, 1), 5000);
+  const offset = Math.max(parseInt(url.searchParams.get('offset') || '0', 10) || 0, 0);
+  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const sql = `SELECT day, build_id, os, gpu_vendor, new_players, daily_active, weekly_active
+               FROM usage_daily ${where}
+               ORDER BY day DESC, build_id ASC, os ASC, gpu_vendor ASC
+               LIMIT ? OFFSET ?`;
+  binds.push(limit, offset);
+
+  const res = await env.REPORTS_DB.prepare(sql).bind(...binds).all();
+  return json({ stats: res.results || [] });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
 
     if (request.method === 'GET' && path === '/health') {
-      return json({ ok: true });
+      return json({ ok: true, day: new Date().toISOString().slice(0, 10) });
     }
 
     if (request.method === 'POST' && path === '/v1/report') {
       return handleSubmit(request, env);
+    }
+
+    if (request.method === 'POST' && path === '/v1/ping') {
+      return handlePing(request, env);
+    }
+
+    if (path === '/v1/stats' && request.method === 'GET') {
+      if (!isAdmin(request, env)) return json({ error: 'unauthorized' }, 401);
+      return handleStats(request, env);
     }
 
     if (path === '/v1/reports' && request.method === 'GET') {

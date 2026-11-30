@@ -83,10 +83,70 @@ class SyncTest(unittest.TestCase):
             (dest / "report.json").write_text("{}", encoding="utf-8")
             (dest / "server.json").write_text('{"id": "aa', encoding="utf-8")
             args = argparse.Namespace(out=tmp, offset=0, limit=None)
-            with mock.patch.object(f, "_list_page", return_value=[row]), contextlib.redirect_stdout(io.StringIO()):
+            with (
+                mock.patch.object(f, "_list_page", return_value=[row]),
+                mock.patch.object(f, "_fetch_stats", return_value=[]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 f._sync("unused", "unused", args)
             self.assertEqual(json.loads((dest / "server.json").read_text(encoding="utf-8")), row)
             self.assertEqual(sorted(p.name for p in dest.iterdir()), ["report.json", "server.json"])
+
+    def test_sync_merges_usage_stats_preserving_older_days(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_path = Path(tmp) / "stats.json"
+            old_row = {
+                "day": "2025-10-01", "build_id": "0.5.0", "os": "windows", "gpu_vendor": "nvidia",
+                "new_players": 5, "daily_active": 5, "weekly_active": 5,
+            }
+            stale_today = {
+                "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                "new_players": 10, "daily_active": 12, "weekly_active": 12,
+            }
+            stats_path.write_text(json.dumps({"rows": [old_row, stale_today]}), encoding="utf-8")
+            updated_today = {
+                "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                "new_players": 18, "daily_active": 25, "weekly_active": 25,
+            }
+            linux_amd = {
+                "day": "2026-11-30", "build_id": "0.6.0", "os": "linux", "gpu_vendor": "amd",
+                "new_players": 4, "daily_active": 4, "weekly_active": 4,
+            }
+            args = argparse.Namespace(out=tmp, offset=0, limit=None)
+            with (
+                mock.patch.object(f, "_list_page", return_value=[]),
+                mock.patch.object(f, "_fetch_stats", return_value=[updated_today, linux_amd]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                f._sync("unused", "unused", args)
+            saved = json.loads(stats_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["rows"]), 3)
+            by_key = {(r["day"], r["build_id"], r["os"], r["gpu_vendor"]): r for r in saved["rows"]}
+            self.assertEqual(by_key[("2025-10-01", "0.5.0", "windows", "nvidia")]["new_players"], 5)
+            self.assertEqual(by_key[("2026-11-30", "0.6.0", "windows", "nvidia")]["daily_active"], 25)
+            self.assertEqual(by_key[("2026-11-30", "0.6.0", "linux", "amd")]["new_players"], 4)
+
+    def test_fetch_stats_deduplicates_rows_repeated_across_pages(self):
+        row1 = {
+            "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+            "new_players": 10, "daily_active": 20, "weekly_active": 20,
+        }
+        row2 = {
+            "day": "2026-11-29", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+            "new_players": 5, "daily_active": 8, "weekly_active": 8,
+        }
+        row1_updated = {**row1, "daily_active": 21}
+        pages = [
+            json.dumps({"stats": [row1, row2]}).encode("utf-8"),
+            json.dumps({"stats": [row1_updated]}).encode("utf-8"),
+        ]
+        args = argparse.Namespace(since=None, build_id=None, os=None, gpu_vendor=None)
+        with mock.patch.object(f, "STATS_PAGE_SIZE", 2), mock.patch.object(f, "_request", side_effect=pages):
+            rows = f._fetch_stats("https://worker.test", "tok", args)
+        self.assertEqual(len(rows), 2)
+        by_key = {f._stats_key(r): r for r in rows}
+        self.assertEqual(by_key[("2026-11-30", "0.6.0", "windows", "nvidia")]["daily_active"], 21)
+        self.assertEqual(by_key[("2026-11-29", "0.6.0", "windows", "nvidia")]["daily_active"], 8)
 
 
 class ReportTest(unittest.TestCase):
@@ -143,6 +203,159 @@ class ReportTest(unittest.TestCase):
         (self.root / "cccc").mkdir()
         (self.root / "cccc" / "report.json").write_text("{not json", encoding="utf-8")
         self.assertIn("2 reports", self.run_tool("summary"))
+
+    def test_players_and_summary_compute_rates_with_stats(self):
+        self.add(
+            "cccc",
+            created="2026-11-30T10:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.6.0 (v0.6.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        stats = {
+            "rows": [
+                {
+                    "day": "2026-11-29", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                    "new_players": 40, "daily_active": 40, "weekly_active": 40,
+                },
+                {
+                    "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                    "new_players": 10, "daily_active": 60, "weekly_active": 10,
+                },
+                {
+                    "day": "2026-11-30", "build_id": "0.6.1", "os": "linux", "gpu_vendor": "amd",
+                    "new_players": 25, "daily_active": 25, "weekly_active": 25,
+                },
+            ]
+        }
+        (self.root / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+
+        summary_json = json.loads(self.run_tool("summary", "--json"))
+        by_ver = {row["group"]["version"]: row for row in summary_json["players"]}
+        self.assertEqual(by_ver["0.6.0"]["new_players"], 50)
+        self.assertEqual(by_ver["0.6.0"]["peak_dau"], 60)
+        self.assertEqual(by_ver["0.6.0"]["player_days"], 100)
+        self.assertEqual(by_ver["0.6.0"]["crashes"], 1)
+        self.assertAlmostEqual(by_ver["0.6.0"]["crashes_per_100_player_days"], 1.0)
+        self.assertEqual(by_ver["0.6.1"]["new_players"], 25)
+        self.assertEqual(by_ver["0.6.1"]["reports"], 0)
+        self.assertAlmostEqual(by_ver["0.6.1"]["crashes_per_100_player_days"], 0.0)
+
+        players_json = json.loads(self.run_tool("players", "--by", "version,gpu_vendor", "--gpu-vendor", "nvidia", "--json"))
+        self.assertEqual(len(players_json["groups"]), 1)
+        self.assertEqual(players_json["groups"][0]["group"], {"version": "0.6.0", "gpu_vendor": "nvidia"})
+        self.assertEqual(players_json["groups"][0]["crashes"], 1)
+
+        # Zero-report folder with only stats.json should still work in both `players` and `summary`.
+        with tempfile.TemporaryDirectory() as empty_dir:
+            (Path(empty_dir) / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                a.main(["players", "--version", "0.6.1", "--json", "--reports", empty_dir])
+            only_stats = json.loads(out.getvalue())
+            self.assertEqual(only_stats["groups"][0]["new_players"], 25)
+            self.assertEqual(only_stats["groups"][0]["reports"], 0)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                a.main(["summary", "--version", "0.6.1", "--json", "--reports", empty_dir])
+            only_stats_summary = json.loads(out.getvalue())
+            self.assertEqual(only_stats_summary["reports"], 0)
+            self.assertEqual(only_stats_summary["players"][0]["new_players"], 25)
+            self.assertAlmostEqual(only_stats_summary["players"][0]["crashes_per_100_player_days"], 0.0)
+
+        # Sub-day --since widens both reports and check-ins to the same whole UTC day for rates.
+        self.add(
+            "dddd",
+            created="2026-11-30T16:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.6.0 (v0.6.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        subday_summary = json.loads(self.run_tool("summary", "--since", "2026-11-30T12:00:00Z", "--json"))
+        self.assertEqual(subday_summary["reports"], 1)  # only afternoon report in summary counts
+        self.assertEqual(subday_summary["rate_since_day"], "2026-11-30")
+        v60_rate = next(r for r in subday_summary["players"] if r["group"]["version"] == "0.6.0")
+        self.assertEqual(v60_rate["player_days"], 60)
+        self.assertEqual(v60_rate["crashes"], 2)  # both morning + afternoon crashes align with the full day's 60 player-days
+        self.assertAlmostEqual(v60_rate["crashes_per_100_player_days"], round(2 * 100.0 / 60, 2))
+
+        subday_players = json.loads(self.run_tool("players", "--version", "0.6.0", "--since", "2026-11-30T12:00:00Z", "--json"))
+        self.assertEqual(subday_players["rate_since_day"], "2026-11-30")
+        self.assertEqual(subday_players["groups"][0]["crashes"], 2)
+        self.assertIn("full UTC days from 2026-11-30 onward", self.run_tool("players", "--version", "0.6.0", "--since", "2026-11-30T12:00:00Z"))
+
+        # Archived reports from days without check-in data stay in totals but do not inflate rates.
+        self.add(
+            "eeee",
+            created="2026-11-25T10:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.6.0 (v0.6.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        archived_players = json.loads(self.run_tool("players", "--version", "0.6.0", "--json"))
+        row60 = archived_players["groups"][0]
+        self.assertEqual(row60["crashes"], 3)  # all-time total includes Nov 25 archived crash
+        self.assertEqual(row60["rate_crashes"], 2)  # only Nov 30 crashes matched recorded check-in days
+        self.assertEqual(row60["excluded_from_rate"], 1)
+        self.assertAlmostEqual(row60["crashes_per_100_player_days"], 2.0)  # 2 / 100 player-days, not 3 / 100
+        self.assertIn("1 report(s) outside recorded check-in days", self.run_tool("players", "--version", "0.6.0"))
+
+        # Grouping by OS must NOT let a same-day crash from an older version without check-ins inflate rates.
+        self.add(
+            "ffff",
+            created="2026-11-30T11:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.5.0 (v0.5.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        by_os = json.loads(self.run_tool("players", "--by", "os", "--os", "windows", "--json"))
+        win_row = by_os["groups"][0]
+        self.assertEqual(win_row["crashes"], 4)  # 3 on 0.6.0 + 1 on 0.5.0
+        self.assertEqual(win_row["rate_crashes"], 2)  # only the 2 covered (2026-11-30, 0.6.0, windows, nvidia) crashes
+        self.assertEqual(win_row["excluded_from_rate"], 2)
+        self.assertAlmostEqual(win_row["crashes_per_100_player_days"], 2.0)
+
+        # Case-insensitive --os and --set os/gpu_vendor filters keep reports and stats aligned.
+        mixed_case = json.loads(self.run_tool("players", "--os", "Windows", "--set", "gpu_vendor=NVIDIA", "--version", "0.6.0", "--json"))
+        self.assertEqual(mixed_case["groups"][0]["player_days"], 100)
+        self.assertEqual(mixed_case["groups"][0]["rate_crashes"], 2)
+        mixed_set_os = json.loads(self.run_tool("players", "--set", "os=Windows", "--version", "0.6.0", "--json"))
+        self.assertEqual(mixed_set_os["groups"][0]["rate_crashes"], 2)
+
+        # Pre-GPU startup failure (gpu_vendor="unknown") on a covered (day, version, os) still counts in version/OS rates.
+        self.add(
+            "gggg",
+            created="2026-11-30T18:00:00Z",
+            trigger="fatal",
+            build_id="0.6.0",
+            os="windows",
+            gpu="unknown",
+            log="",
+        )
+        ver_with_startup = json.loads(self.run_tool("players", "--version", "0.6.0", "--json"))
+        self.assertEqual(ver_with_startup["groups"][0]["rate_crashes"], 3)
+        self.assertAlmostEqual(ver_with_startup["groups"][0]["crashes_per_100_player_days"], 3.0)
+        # An older version's startup failure on the same day is still excluded from --by os rates.
+        self.add(
+            "hhhh",
+            created="2026-11-30T18:30:00Z",
+            trigger="fatal",
+            build_id="0.5.0",
+            os="windows",
+            gpu="unknown",
+            log="",
+        )
+        os_with_startup = json.loads(self.run_tool("players", "--by", "os", "--os", "windows", "--json"))
+        self.assertEqual(os_with_startup["groups"][0]["rate_crashes"], 3)
 
 
 if __name__ == "__main__":

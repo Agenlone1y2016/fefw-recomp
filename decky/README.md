@@ -66,7 +66,8 @@ Unpack the zip into Decky's plugin folder (`~/homebrew/plugins/`, which may need
   ignores one for its timers, and a sleep the block refuses leaves Steam stuck on a black screen until a restart.
 - **Anonymous issue reports** (opt-in, shared with the desktop launcher's `launcher.json`): can be toggled in the Quick Access
   panel or the game page's **Settings** tab (including while the game runs). When the game's Steam shortcut exits in Game Mode,
-  the plugin asks the launcher (`--report-run`) to inspect fresh log and crash files from that session, scrub local paths,
-  usernames, hostnames and Steam IDs, save `fefw_last_report.json`, and upload the report if a crash, freeze, fatal error,
-  heavy hitch or sustained low FPS was detected.
+  the plugin asks the launcher (`--report-run`) to send an anonymous daily/per-update version check-in (version, OS, GPU vendor;
+  no logs or IDs) and to inspect fresh log and crash files from that session, scrub local paths, usernames, hostnames and Steam
+  IDs, save `fefw_last_report.json`, and upload the report if a crash, freeze, fatal error, heavy hitch or sustained low FPS was
+  detected.
 - Closing the panel does not stop a job. Unloading the plugin cancels it.

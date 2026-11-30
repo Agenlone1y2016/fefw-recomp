@@ -354,7 +354,7 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
           <SectionHeading>Issue reports</SectionHeading>
           <ToggleField
             label="Send anonymous issue reports"
-            description="Off by default. After a crash, freeze, heavy hitch, or sustained low FPS, scrub local paths, usernames, machine names, and Steam IDs from fefw.log and upload it to help diagnose issues. A copy is saved to fefw_last_report.json."
+            description="Off by default. Sends an anonymous daily/per-update check-in (version, OS, GPU vendor; no logs or IDs) after play, and uploads a scrubbed fefw.log after a crash, freeze, heavy hitch, or sustained low FPS (paths, usernames, machine names, and Steam IDs removed; a copy is saved to fefw_last_report.json)."
             checked={status.send_reports}
             disabled={saving || checking || !!job}
             onChange={(on: boolean) => void applySendReports(on)}
