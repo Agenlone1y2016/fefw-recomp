@@ -54,6 +54,7 @@
 #include "nxrt/overlay.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_pipeline.h"
+#include "nvn_vendor_policy.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -615,15 +616,22 @@ void init_once() {
     g_stop = false;
     g_enabled = config_get_bool("nvn", "gpl", true) && device().features().graphics_pipeline_library;
     g_lto = config_get_bool("nvn", "gpl_lto", false);
-    // [nvn] gpl_cold: true / false, or auto (the default): off on a CPU with 8 hardware threads or fewer, where compiling the parts of every
-    // program the game sets (most are never drawn: 15% bound in a 2026-11-16 log, 12% in EmblemWeave's) takes cores from an area load; on
-    // more threads the spare cores build them ahead and a new program's first draw finds its parts ready.
+    // [nvn] gpl_cold: true / false, or auto (the default): off on a CPU with 8 hardware threads or fewer, or on an integrated GPU (which
+    // shares package power and memory bandwidth with the CPU, so compiling thousands of never-drawn shader parts throttles the iGPU and fills
+    // shared RAM); on discrete GPUs with more than 8 hardware threads the spare cores build them ahead so a new program's first draw finds
+    // its parts ready.
     {
         const std::string c = config_get_str("nvn", "gpl_cold", "auto");
         const unsigned hwc = std::max(1u, std::thread::hardware_concurrency());
-        g_cold = (c == "auto") ? hwc > 8 : !(c == "false" || c == "0" || c == "off");
+        const bool igpu = device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        g_cold = (c == "auto") ? nxrt::nvn::gpl_cold_auto_enabled(hwc, igpu) : !(c == "false" || c == "0" || c == "off");
+        const char* why = "";
+        if (c == "auto") {
+            if (igpu) why = ", integrated GPU";
+            else why = hwc > 8 ? ", more than 8 hardware threads" : ", 8 hardware threads or fewer";
+        }
         NXLOG_I(kTag, "parts of programs not drawn yet: %s ([nvn] gpl_cold = %s%s)", g_cold ? "compiled ahead" : "compiled when a draw needs them",
-                c.c_str(), c == "auto" ? (hwc > 8 ? ", more than 8 hardware threads" : ", 8 hardware threads or fewer") : "");
+                c.c_str(), why);
     }
     {
         const std::string m = config_get_str("nvn", "gpl_upgrade", "whole");

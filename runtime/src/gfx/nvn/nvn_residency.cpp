@@ -20,10 +20,14 @@ namespace {
 constexpr const char* kTag = "nvn.resid";
 
 enum : uint32_t {
-    OpExtension = 10, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, OpTypeInt = 21, OpTypeRuntimeArray = 29,
-    OpTypeStruct = 30, OpTypePointer = 32, OpConstant = 43, OpFunction = 54, OpVariable = 59, OpStore = 62, OpAccessChain = 65,
-    OpInBoundsAccessChain = 66, OpDecorate = 71, OpMemberDecorate = 72, OpDecorationGroup = 73, OpGroupDecorate = 74,
-    OpGroupMemberDecorate = 75, OpKill = 252, OpDecorateId = 332, OpTerminateInvocation = 4416, OpDemoteToHelperInvocation = 5380,
+    OpExtension = 10, OpMemoryModel = 14, OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17,
+    OpTypeBool = 20, OpTypeInt = 21, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32,
+    OpConstant = 43, OpConstantNull = 46, OpSpecConstant = 50, OpSpecConstantOp = 52,
+    OpFunction = 54, OpVariable = 59, OpStore = 62, OpAccessChain = 65, OpInBoundsAccessChain = 66,
+    OpUndef = 1,
+    OpDecorate = 71, OpMemberDecorate = 72, OpDecorationGroup = 73, OpGroupDecorate = 74, OpGroupMemberDecorate = 75,
+    OpBitcast = 124, OpSelect = 169, OpULessThan = 176,
+    OpKill = 252, OpDecorateId = 332, OpTerminateInvocation = 4416, OpDemoteToHelperInvocation = 5380,
     OpDecorateString = 5632, OpMemberDecorateString = 5633,
     DecBlock = 2, DecArrayStride = 6, DecBuiltIn = 11, DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35,
     BuiltInSampleMask = 20, BuiltInFragDepth = 22, StorageBuffer = 12, ModelFragment = 4, ModeEarlyFragmentTests = 9,
@@ -56,9 +60,10 @@ bool spirv_pool_feedback(std::vector<uint32_t>& w) {
         ins.push_back({i, op, wc});
         i += wc;
     }
-    // the pool texture arrays (moved to kPoolSet), the uint type, an existing StorageBuffer pointer to it, what the fragment shader may do
+    // the pool texture arrays (moved to kPoolSet), the bool/uint types, 32-bit int value signedness, what the fragment shader may do
     std::unordered_map<uint32_t, uint32_t> set_of, binding_of;
-    uint32_t uint_t = 0;
+    std::unordered_map<uint32_t, uint32_t> int32_signed;   // 32-bit OpTypeInt id -> signedness (0 unsigned, 1 signed)
+    uint32_t bool_t = 0, uint_t = 0;
     bool kills = false, depth_or_mask = false, early = false, fragment = false;
     size_t last_entry = SIZE_MAX, last_annot = SIZE_MAX, first_fn = SIZE_MAX;
     for (size_t k = 0; k < ins.size(); ++k) {
@@ -73,7 +78,11 @@ bool spirv_pool_feedback(std::vector<uint32_t>& w) {
         if (is_annotation(x.op)) last_annot = k;
         if (x.op == OpEntryPoint) { last_entry = k; fragment |= a[0] == ModelFragment; }
         if (x.op == OpExecutionMode && x.wc >= 3 && a[1] == ModeEarlyFragmentTests) early = true;
-        if (x.op == OpTypeInt && x.wc == 4 && a[1] == 32 && a[2] == 0 && !uint_t) uint_t = a[0];
+        if (x.op == OpTypeBool && x.wc == 2 && !bool_t) bool_t = a[0];
+        if (x.op == OpTypeInt && x.wc == 4 && a[1] == 32) {
+            int32_signed[a[0]] = a[2];
+            if (a[2] == 0 && !uint_t) uint_t = a[0];
+        }
         if (x.op == OpKill || x.op == OpTerminateInvocation || x.op == OpDemoteToHelperInvocation) kills = true;
         if (x.op == OpFunction && first_fn == SIZE_MAX) first_fn = k;
     }
@@ -84,9 +93,25 @@ bool spirv_pool_feedback(std::vector<uint32_t>& w) {
             if (b != binding_of.end() && (b->second == kPoolTex2D || b->second == kPoolTexCube)) pool_vars.insert(id);
         }
     if (pool_vars.empty() || last_entry == SIZE_MAX || last_annot == SIZE_MAX || first_fn == SIZE_MAX) return true;
+    // Track result signedness of every 32-bit integer value so pool access indices can be safely clamped to [0, kPoolTextureCount].
+    // Only typed-result instructions (and OpFunction, skipped below) ever carry a TypeId in operand 0.
+    std::unordered_map<uint32_t, uint32_t> val_int32_signed;
+    for (size_t k = 0; k < ins.size(); ++k) {
+        const I& x = ins[k];
+        if (x.wc < 3 || x.op == OpFunction) continue;
+        if (k < first_fn && x.op != OpConstant && x.op != OpConstantNull && x.op != OpSpecConstant && x.op != OpSpecConstantOp && x.op != OpUndef)
+            continue;
+        const uint32_t* a = &w[x.at + 1];
+        auto it = int32_signed.find(a[0]);
+        if (it != int32_signed.end()) val_int32_signed[a[1]] = it->second;
+    }
     bool any = false;
-    for (const I& x : ins)
-        if ((x.op == OpAccessChain || x.op == OpInBoundsAccessChain) && x.wc >= 5 && pool_vars.count(w[x.at + 3])) any = true;
+    for (const I& x : ins) {
+        if ((x.op == OpAccessChain || x.op == OpInBoundsAccessChain) && x.wc >= 5 && pool_vars.count(w[x.at + 3])) {
+            if (!val_int32_signed.count(w[x.at + 4])) return false;   // non-32-bit or unknown index type: do not emit an unchecked store
+            any = true;
+        }
+    }
     if (!any) return true;
     uint32_t ptr_u = 0;
     if (uint_t)
@@ -94,15 +119,17 @@ bool spirv_pool_feedback(std::vector<uint32_t>& w) {
             if (x.op == OpTypePointer && x.wc == 4 && w[x.at + 2] == StorageBuffer && w[x.at + 3] == uint_t) { ptr_u = w[x.at + 1]; break; }
 
     uint32_t bound = w[3];
+    const bool new_bool = bool_t == 0;
+    if (new_bool) bool_t = bound++;
     const bool new_uint = uint_t == 0;
     if (new_uint) uint_t = bound++;
     const bool new_ptr_u = ptr_u == 0;
     if (new_ptr_u) ptr_u = bound++;
-    const uint32_t rta = bound++, st = bound++, ptr_st = bound++, var = bound++, c0 = bound++, c1 = bound++;
+    const uint32_t rta = bound++, st = bound++, ptr_st = bound++, var = bound++, c0 = bound++, c1 = bound++, c_limit = bound++;
     const bool add_early = fragment && !kills && !depth_or_mask && !early;
 
     std::vector<uint32_t> out;
-    out.reserve(w.size() + 64);
+    out.reserve(w.size() + 128);
     out.insert(out.end(), w.begin(), w.begin() + 5);
     auto emit = [&](std::initializer_list<uint32_t> v) {
         out.push_back(static_cast<uint32_t>(v.size()) << 16 | *v.begin());
@@ -111,6 +138,7 @@ bool spirv_pool_feedback(std::vector<uint32_t>& w) {
     for (size_t k = 0; k < ins.size(); ++k) {
         const I& x = ins[k];
         if (k == first_fn) {   // the declarations, at the end of the global section
+            if (new_bool) emit({OpTypeBool, bool_t});
             if (new_uint) emit({OpTypeInt, uint_t, 32, 0});
             emit({OpTypeRuntimeArray, rta, uint_t});
             emit({OpTypeStruct, st, rta});
@@ -118,6 +146,7 @@ bool spirv_pool_feedback(std::vector<uint32_t>& w) {
             if (new_ptr_u) emit({OpTypePointer, ptr_u, StorageBuffer, uint_t});
             emit({OpConstant, uint_t, c0, 0});
             emit({OpConstant, uint_t, c1, 1});
+            emit({OpConstant, uint_t, c_limit, kPoolTextureCount});
             emit({OpVariable, ptr_st, var, StorageBuffer});
         }
         if (x.op == OpEntryPoint && version >= 0x10400) {   // SPIR-V 1.4: every global the entry point uses is in its interface
@@ -138,8 +167,20 @@ bool spirv_pool_feedback(std::vector<uint32_t>& w) {
             emit({OpDecorate, var, DecBinding, kPoolFeedback});
         }
         if ((x.op == OpAccessChain || x.op == OpInBoundsAccessChain) && x.wc >= 5 && pool_vars.count(w[x.at + 3])) {
+            // Clamp the index unsigned to [0, kPoolTextureCount] so any negative or out-of-range pool handle lands in the trailing
+            // sink slot at index kPoolTextureCount instead of writing past fb->dev (robustBufferAccess is off).
+            uint32_t uidx = w[x.at + 4];
+            if (val_int32_signed[uidx] != 0) {
+                const uint32_t cast_id = bound++;
+                emit({OpBitcast, uint_t, cast_id, uidx});
+                uidx = cast_id;
+            }
+            const uint32_t cond = bound++;
+            const uint32_t safe = bound++;
             const uint32_t p = bound++;
-            emit({OpAccessChain, ptr_u, p, var, c0, w[x.at + 4]});
+            emit({OpULessThan, bool_t, cond, uidx, c_limit});
+            emit({OpSelect, uint_t, safe, cond, uidx, c_limit});
+            emit({OpAccessChain, ptr_u, p, var, c0, safe});
             emit({OpStore, p, c1});
         }
     }
@@ -154,6 +195,7 @@ thread_local bool g_resid_pool_view = false;
 namespace {
 std::atomic<bool> g_unmarked{false};
 constexpr VkDeviceSize kFbBytes = sizeof(uint32_t) * kPoolTextureCount;
+constexpr VkDeviceSize kFbDevBytes = sizeof(uint32_t) * (kPoolTextureCount + 1);   // +1 sink word for clamped OOB pool indices
 }  // namespace
 
 struct PoolFeedback {
@@ -172,7 +214,7 @@ bool residency_marks_complete() { return !g_unmarked.load(std::memory_order_rela
 
 PoolFeedback* feedback_create() {
     auto* fb = new PoolFeedback();
-    if (device().create_buffer(kFbBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    if (device().create_buffer(kFbDevBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                gfx::MemoryUse::GpuOnly, &fb->dev, "nvn pool feedback") != VK_SUCCESS ||
         device().create_buffer(kFbBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &fb->rb, "nvn pool feedback readback") != VK_SUCCESS) {
         feedback_destroy(fb);
@@ -198,7 +240,10 @@ void feedback_record(PoolFeedback* fb, Frame& f) {
     memory_barrier(f.cb);
     VkBufferCopy c = {0, 0, kFbBytes};
     vkCmdCopyBuffer(f.cb, fb->dev.buffer, fb->rb.buffer, 1, &c);
-    vkCmdFillBuffer(f.cb, fb->dev.buffer, 0, kFbBytes, 0);
+    // Transfer WAR barrier: wait for vkCmdCopyBuffer to finish reading fb->dev before vkCmdFillBuffer zeroes it.
+    scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                   VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    vkCmdFillBuffer(f.cb, fb->dev.buffer, 0, kFbDevBytes, 0);
     memory_barrier(f.cb);
     fb->pending = true;
     fb->first = fb->fresh;

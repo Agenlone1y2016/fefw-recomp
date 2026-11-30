@@ -185,10 +185,11 @@ struct GpuQuirks {
     // texture_detail = half does), so scene loads stop pushing video memory past the budget, where Windows moves it to system memory
     // and the frame rate halves (#49).
     bool pressure_detail = false;
-    // [gfx] igpu_compat (auto: on for every Intel GPU): [nvn] lean_draws and [gfx] residency default to off. On an Arc B390
+    // [gfx] igpu_compat (auto: on for every Intel GPU): [nvn] push_uniforms_delta and [gfx] residency default to off. On an Arc B390
     // (#18) and an Arc 140V (#5) the device was lost on the title screen from 0.2.0 on: with the other paths added after 0.1.7 off,
-    // either of these two on alone was enough (#18), so turning off only one never helped (#5). The discrete Arc A770 and B580 lost
-    // the device in the first scene the same way and ran with it on (#45). A key set in the ini or the environment still wins.
+    // either lean_draws (whose only Vulkan command change is delta push descriptors in push_set0) or residency on alone was enough
+    // (#18), so turning off only one never helped (#5). The discrete Arc A770 and B580 lost the device in the first scene the same way
+    // and ran with it on (#45). The CPU-only lean_draws paths stay on; a key set in the ini or the environment still wins.
     bool igpu_compat = false;
     // [gfx] borderless_only (auto: on for the AMD Radeon 8050S / 8060S, vendor 0x1002 device 0x1586, on Windows, not under Wine): windowed
     // mode becomes borderless. On a Radeon 8060S the first frames of a windowed run never finished on the GPU (an amdkmdag.sys timeout),

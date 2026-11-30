@@ -32,6 +32,7 @@
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
 #include "nvn_mirror_cap.h"
+#include "nvn_vendor_policy.h"
 
 namespace nxrt::nvn::be {
 
@@ -265,8 +266,10 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     vkGetBufferMemoryRequirements(dev.device(), c.buffer, &req);
     hp.memoryTypeBits &= req.memoryTypeBits;
     if (!hp.memoryTypeBits || req.size > size) { c.failed = true; destroy_chunk(c); c.tried = c.failed = true; return false; }
-    uint32_t ty = 0;
-    while (!(hp.memoryTypeBits & (1u << ty))) ++ty;
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(dev.physical(), &mp);
+    const uint32_t ty = pick_host_import_memory_type(mp, hp.memoryTypeBits);
+    if (ty == UINT32_MAX) { c.failed = true; destroy_chunk(c); c.tried = c.failed = true; return false; }
     VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     imp.pHostPointer = import_ptr;
@@ -308,6 +311,13 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
         g_any_direct_import.store(true, std::memory_order_release);
     }
     counters().pools_imported.fetch_add(1);
+    {
+        static std::atomic<bool> logged_memtype{false};
+        if (!logged_memtype.exchange(true, std::memory_order_relaxed)) {
+            const VkMemoryPropertyFlags pf = ty < mp.memoryTypeCount ? mp.memoryTypes[ty].propertyFlags : 0;
+            NXLOG_I(kTag, "host-memory import: using memory type %u (flags 0x%x) from candidate mask 0x%x", ty, static_cast<unsigned>(pf), hp.memoryTypeBits);
+        }
+    }
     {   // a slow import stalls a vkQueueSubmit2 running beside it (the driver): size and where the time went, to tell page pinning from the rest
         const auto tm3 = std::chrono::steady_clock::now();
         auto msd = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -1010,8 +1020,10 @@ void probe_wine_section() {
         vkGetBufferMemoryRequirements(dev.device(), out_buf, &req);
         const uint32_t bits = hp.memoryTypeBits & req.memoryTypeBits;
         if (!bits || req.size > probe_size) return false;
-        uint32_t ty = 0;
-        while (!(bits & (1u << ty))) ++ty;
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(dev.physical(), &mp);
+        const uint32_t ty = pick_host_import_memory_type(mp, bits);
+        if (ty == UINT32_MAX) return false;
         VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
         imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
         imp.pHostPointer = ptr;
@@ -1775,6 +1787,7 @@ VkBuffer mirror_src(Mirror& m, uint64_t page, uint64_t* base) {
 // [nvn] storage_read_copy diagnostics: draws' storage buffers (graphics stages) and whether the device copy could serve them. No side effects.
 // [0] vertex stage, [1] other graphics stages; per row: served by the copy, read from the pool (host memory), not eligible.
 void storage_probe(uint64_t gpu_address, uint64_t size, bool vertex) {
+    if (!g_mirror_on) return;
     const int s = vertex ? 0 : 1;
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
@@ -1996,7 +2009,7 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
 }
 
 void mirror_begin_submit(Frame& f, bool on) {
-    g_mirror_on = on && mirror_mode() != MirrorMode::Off;
+    g_mirror_on = on && mirror_mode() != MirrorMode::Off && mirror_cap_bytes() > 0;
     out_retire();
     out_log();
     if (!g_mirror_on) {
