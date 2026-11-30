@@ -54,6 +54,7 @@
 #include <psapi.h>
 #include "nvn_texup.h"
 #include "nvn_texture_layout.h"
+#include "nvn_vendor_policy.h"
 #include "tegra_tiling.h"
 #include "astc2bc7.h"
 
@@ -603,13 +604,19 @@ bool create_sparse_texture(Texture* t, TexGpu* g, const Shape& s, std::string* w
 
 // ---- texture detail --------------------------------------------------------------------------------------------------------
 // The game's ASTC textures are 8x8 blocks (2 bits per texel); stored as BC7 (8 bits) they take four times the console's memory, about
-// 2.5 GB in the capital. [gfx] texture_detail = half leaves out their largest level: the image starts at the second one, a quarter of the
-// memory (what the console spends). Only mipmapped 2D textures from kDropMinSize texels up (UI and other single-level textures keep every
-// texel). auto (the default): half on a GPU whose video memory heap is under kDropAutoHeap, full otherwise. Read once: images keep their shape.
+// 2.5 GB in the capital. [gfx] texture_detail = half leaves out the largest level of mipmapped compressed 2D textures from kDropMinSize
+// texels up (a quarter of the memory; UI and other single-level textures keep every texel). auto (the default): drops the largest level of
+// transcoded ASTC textures on a GPU whose video memory heap is under kDropAutoHeap (or whose OS budget is under budget_detail_gib when
+// [gfx] budget_detail is on), while native compressed textures (e.g. ASTC on Intel Iris Xe) stay full resolution until pressure_detail
+// fires (>90% of the OS budget) or texture_detail = half is set explicitly. Read once: images keep their shape.
 constexpr uint32_t kDropMinSize = 512;
 constexpr uint64_t kDropAutoHeap = 9ull << 30;
-bool texture_detail_half() {
-    static const bool half = [] {
+struct TextureDetailMode {
+    bool auto_half = false;
+    bool explicit_half = false;
+};
+TextureDetailMode texture_detail_mode() {
+    static const TextureDetailMode mode = [] {
         std::string v = nxrt::config_get_str("gfx", "texture_detail", "auto");
         std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         VkPhysicalDeviceMemoryProperties mp{};
@@ -617,27 +624,29 @@ bool texture_detail_half() {
         uint64_t heap = 0;
         for (uint32_t i = 0; i < mp.memoryHeapCount; ++i)
             if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) heap = std::max<uint64_t>(heap, mp.memoryHeaps[i].size);
-        bool h = false;
-        if (v == "half") h = true;
-        else if (v == "full") h = false;
+        TextureDetailMode m;
+        if (v == "half") m.explicit_half = true;
+        else if (v == "full") {}
         else {
             if (v != "auto") NXLOG_W(kTag, "[gfx] texture_detail '%s' is not auto, full or half: using auto", v.c_str());
             v = "auto";
-            h = heap != 0 && heap < kDropAutoHeap;
+            m.auto_half = heap != 0 && heap < kDropAutoHeap;
             // [gfx] budget_detail (on for Intel GPUs, gfx::GpuQuirks): the OS budget, not the heap, is where the frame rate falls (#49)
             const uint64_t budget = nxrt::gfx::gpu_quirks().budget_detail ? nxrt::gfx::video_budget_bytes() : 0;
             static const uint64_t limit = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("gfx", "budget_detail_gib", 10))) << 30;
-            if (!h && budget != 0 && budget < limit) {
-                h = true;
+            if (!m.auto_half && budget != 0 && budget < limit) {
+                m.auto_half = true;
                 v = "auto, by the OS budget of " + std::to_string(budget / (1ull << 20)) + " MiB ([gfx] budget_detail)";
             }
         }
-        NXLOG_I(kTag, "texture detail: %s ([gfx] texture_detail = %s, video memory heap %.1f GiB)%s", h ? "half" : "full", v.c_str(),
+        const bool half = m.explicit_half || m.auto_half;
+        NXLOG_I(kTag, "texture detail: %s ([gfx] texture_detail = %s, video memory heap %.1f GiB)%s", half ? "half" : "full", v.c_str(),
                 static_cast<double>(heap) / (1024.0 * 1024.0 * 1024.0),
-                h ? ": transcoded ASTC textures of 512 texels and more are stored without their largest level" : "");
-        return h;
+                m.explicit_half ? ": compressed textures of 512 texels and more are stored without their largest level"
+                                : m.auto_half ? ": transcoded ASTC textures of 512 texels and more are stored without their largest level" : "");
+        return m;
     }();
-    return half;
+    return mode;
 }
 
 // ---- [gfx] astc_bc (nvn_texdata.h) -------------------------------------------------------------------------------------------
@@ -979,8 +988,12 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
                         s.base.height, static_cast<unsigned>(t->b.flags), s.levels, s.layers, s.samples, w, h, want_scale);
         }
     }
-    if (g->transcoded && !t->vpool && s.type == VK_IMAGE_TYPE_2D && s.samples == 1 && s.levels >= 2 &&
-        std::max(s.base.width, s.base.height) >= kDropMinSize && (texture_detail_half() || nxrt::gfx::video_memory_pressure())) {   // pressure: [gfx] pressure_detail
+    const TextureDetailMode td = texture_detail_mode();
+    const bool native_compressed = !g->transcoded && g->fmt->compressed && t->mem && !t->overflow && !t->is_display &&
+                                   !(t->b.flags & (NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_DISPLAY));
+    if (!t->vpool && !g->sparse && s.type == VK_IMAGE_TYPE_2D && s.samples == 1 && s.levels >= 2 &&
+        std::max(s.base.width, s.base.height) >= kDropMinSize &&
+        nxrt::nvn::should_drop_top_mip(g->transcoded, native_compressed, td.auto_half, td.explicit_half, nxrt::gfx::video_memory_pressure())) {   // pressure: [gfx] pressure_detail
         g->drop = 1;
         is.base = level_extent(s.base, 1);
         is.levels = s.levels - 1;
@@ -991,12 +1004,12 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         const bool bc8 = chosen >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && chosen <= VK_FORMAT_BC1_RGBA_SRGB_BLOCK;
         const bool bc4 = chosen == VK_FORMAT_BC4_UNORM_BLOCK || chosen == VK_FORMAT_BC4_SNORM_BLOCK;
         if (is_block_format(chosen) && (g->transcoded || !g->fmt->compressed))
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 4, 4, bc8 || bc4 ? 8 : 16);
+            g->est_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, 4, 4, bc8 || bc4 ? 8 : 16);
         else if (g->transcoded || g->promoted)   // RGBA8 for an ASTC texture BC7 cannot reproduce; RGBA16F for a promoted target
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, 1, 1, g->promoted ? 8 : 4);
+            g->est_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, 1, 1, g->promoted ? 8 : 4);
         else
-            g->est_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
-        if (g->transcoded) g->est_native_bytes = estimate_image_bytes(is.base, s.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
+            g->est_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
+        if (g->transcoded) g->est_native_bytes = estimate_image_bytes(is.base, is.levels, s.layers, s.samples, g->fmt->block_w, g->fmt->block_h, g->fmt->bytes);
     }
     gfx::ImageDesc nd = make_desc(is, chosen, usage, flags);
     {
@@ -3596,7 +3609,7 @@ VkImageView tex_sampled_view(Texture* t, const ViewRequest& req) {
     // Check the actual alias format, rather than only the image's original format. view_for
     // can restrict inherited usages, but a descriptor must still have sampled-image usage.
     // Cache per image/device; this is also called for every pool descriptor refresh.
-    static const bool lean = nxrt::config_get_bool("nvn", "lean_draws", !nxrt::gfx::gpu_quirks().igpu_compat);   // the last format's answer without the map (a property of the format)
+    static const bool lean = nxrt::config_get_bool("nvn", "lean_draws", true);   // the last format's answer without the map (a property of the format)
     if (!lean || g->last_sampled_fmt != fmt) {
         auto [feature, inserted] = g->sampled_formats.try_emplace(fmt, false);
         if (inserted) {

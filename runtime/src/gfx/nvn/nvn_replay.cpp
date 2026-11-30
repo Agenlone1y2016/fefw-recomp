@@ -53,6 +53,7 @@
 #include "nvn_cmdq.h"
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
+#include "nvn_vendor_policy.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -287,16 +288,28 @@ bool ubo_only_rebind_on() {
 }
 // [nvn] lean_draws (default true): cheaper forms of work every draw repeats, with the same Vulkan state as a result: the held-result
 // check visits only the buffer slots that are bound (not all 180), the colour-feedback test compares image identities without
-// looking every image up again, a resolved binding is read in place instead of copied, and a pushed set 0 pushes only the uniform
-// buffers that differ from what the same layout pushed last in this command buffer (the delta push is adapted from Hookshot's
-// bind_descriptors, GPL-3). [nvn] lean_ab = N (debug): on and off in alternating windows of N submissions, for a paired
-// measurement with [nvn] replay_stats in one run.
+// looking every image up again, a resolved binding is read in place instead of copied, and (with [nvn] push_uniforms_delta) a pushed
+// set 0 pushes only the uniform buffers that differ from what the same layout pushed last in this command buffer (the delta push is
+// adapted from Hookshot's bind_descriptors, GPL-3). [nvn] lean_ab = N (debug): on and off in alternating windows of N submissions, for
+// a paired measurement with [nvn] replay_stats in one run.
 bool g_lean = true;
 bool lean_setting() {
-    static const bool on = nxrt::config_get_bool("nvn", "lean_draws", !nxrt::gfx::gpu_quirks().igpu_compat);   // [gfx] igpu_compat: off
+    static const bool on = nxrt::config_get_bool("nvn", "lean_draws", true);
     return on;
 }
 inline bool lean_on() { return g_lean; }
+// [nvn] push_uniforms_delta (default auto): partial/delta vkCmdPushDescriptorSetKHR in push_set0 (the only part of lean_draws that
+// changes the Vulkan command stream). auto: off under [gfx] igpu_compat (Intel Windows drivers can lose the device on partial push
+// descriptor updates, #18/#45), on elsewhere. Always off when lean_draws is off.
+bool push_uniforms_delta_on() {
+    static const bool on = [] {
+        std::string v = nxrt::config_get_str("nvn", "push_uniforms_delta", "auto");
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty() || v == "auto") return !nxrt::gfx::gpu_quirks().igpu_compat;
+        return !(v == "false" || v == "0" || v == "off" || v == "no");
+    }();
+    return on;
+}
 // (lean_draws' bound-slot masks are the out_masks ones here: S.vtx_mask / S.ubo_mask / S.ssbo_mask / S.xfb_mask, kept by the BindBuffers op.)
 // What set 0 of the graphics bind point holds from the last push: valid for one command buffer and one pipeline layout, until
 // something else binds graphics state (begin_draw then finds no bound pipeline).
@@ -1515,16 +1528,17 @@ Texture* feedback_clone(Texture* t) {
 // [nvn] lean_barriers (default auto): the measured GPU sync set (PERF_NOTES, GPU track: GPU time per frame 15.1 -> 10.9 ms at 4K on an
 // RTX 3080, and -14% to -25% GPU time / +20-23% 1% low FPS on AMD RADV PHOENIX, no visual difference) as the default of its five keys:
 // dispatch_barriers = tracked, game_barriers = tracked, batch_ubo_updates, feedback_levels, depth_ro_sticky. Each of those keys set in
-// the ini or the environment still wins. auto: on for NVIDIA (0x10de) and AMD (0x1002) GPUs while pass_barriers is tracked (the F1 page's
-// "Fewer GPU pipeline waits", which turns this off with it); other vendors stay off until tested there. true / false force it.
+// the ini or the environment still wins. auto: on for NVIDIA (0x10de) and AMD (0x1002) GPUs while pass_barriers is tracked (the F1
+// page's "Fewer GPU pipeline waits", which turns this off with it); Intel and other vendors stay off until tested there.
+// true / false force it.
 bool lean_barriers_on() {
     static const bool on = [] {
         std::string v = nxrt::config_get_str("nvn", "lean_barriers", "auto");
         for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (v.empty() || v == "auto") {
             const uint32_t vid = device().properties().vendorID;
-            const bool supported = (vid == 0x10de || vid == 0x1002);
-            const char* who = vid == 0x10de ? "NVIDIA GPU" : (vid == 0x1002 ? "AMD GPU" : "untested GPU vendor");
+            const bool supported = nxrt::nvn::lean_barriers_vendor_supported(vid);
+            const char* who = nxrt::nvn::lean_barriers_vendor_name(vid);
             const bool pass_tracked = nxrt::config_get_str("nvn", "pass_barriers", "tracked") != "full";
             const bool r = supported && pass_tracked;
             NXLOG_I(kTag, "[nvn] lean_barriers = auto: %s (%s%s)", r ? "on" : "off", who,
@@ -3196,7 +3210,7 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
 void push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, std::vector<VkWriteDescriptorSet>& writes) {
     if (writes.empty()) return;   // a push of no writes is not allowed
     PushedSet0& ps = g_pushed0;
-    bool plain = bp != VK_PIPELINE_BIND_POINT_GRAPHICS || !lean_on();
+    bool plain = bp != VK_PIPELINE_BIND_POINT_GRAPHICS || !lean_on() || !push_uniforms_delta_on();
     if (!plain && !pl.push_set0)
         for (const VkWriteDescriptorSet& w : writes) plain |= !w.pBufferInfo || w.descriptorCount != 1;
     if (plain) {
@@ -5430,7 +5444,7 @@ void wm_close() {
     g_wm_open = false;
     if (F && F->cb == g_wm_cb && memory_barrier_count(F->cb) == g_wm_mark) {
         VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-        mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+        mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
         mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
