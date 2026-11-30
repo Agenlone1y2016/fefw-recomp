@@ -389,10 +389,9 @@ fn verify_extracted_tree(top: &Path) -> Result<(), String> {
                         }
                     }
                 }
-                if let Ok(canon) = fs::canonicalize(&path) {
-                    if !canon.starts_with(&canon_top) {
-                        return Err(format!("The package contains an unsafe link: {}", r.display()));
-                    }
+                let canon = fs::canonicalize(&path).map_err(|_| format!("The package contains an unresolved link: {}", r.display()))?;
+                if !canon.starts_with(&canon_top) {
+                    return Err(format!("The package contains an unsafe link: {}", r.display()));
                 }
             } else if !ft.is_file() {
                 return Err(format!("The package contains an unsupported entry: {}", r.display()));
@@ -628,8 +627,9 @@ mod tests {
 
         let ok_top = tmp("vt-ok");
         put(ok_top.join("tools/python/bin/python3.12"), "bin");
+        fs::create_dir_all(ok_top.join("tools/python/lib")).unwrap();
         symlink("python3.12", ok_top.join("tools/python/bin/python3")).unwrap();
-        symlink("../bin/python3.12", ok_top.join("tools/python/python3")).unwrap();
+        symlink("../bin/python3.12", ok_top.join("tools/python/lib/python3")).unwrap();
         assert!(verify_extracted_tree(&ok_top).is_ok());
 
         let esc_top = tmp("vt-esc");
@@ -641,6 +641,12 @@ mod tests {
         put(abs_top.join("tools/a.py"), "ok");
         symlink("/etc/hosts", abs_top.join("tools/abs")).unwrap();
         assert!(verify_extracted_tree(&abs_top).is_err());
+
+        // Chained link escaping through a `.` alias when the final target does not exist must be rejected.
+        let chain_top = tmp("vt-chain");
+        symlink(".", chain_top.join("a")).unwrap();
+        symlink("a/../outside", chain_top.join("b")).unwrap();
+        assert!(verify_extracted_tree(&chain_top).is_err());
 
         let stage_sym = tmp("vt-stage-sym");
         let outside = tmp("vt-outside");
