@@ -32,6 +32,8 @@ public:
     GaugeCounter(const GaugeCounter&) = delete;
     GaugeCounter& operator=(const GaugeCounter&) = delete;
     void add(int64_t n = 1) { v_.fetch_add(n, std::memory_order_relaxed); }
+    // Single-writer fast path (e.g. render thread): avoids an atomic RMW (LOCK XADD on x86) on hot paths.
+    void add_single_writer(int64_t n = 1) { v_.store(v_.load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
     void sub(int64_t n = 1) { v_.fetch_sub(n, std::memory_order_relaxed); }
     GaugeCounter& operator++() { add(1); return *this; }
     GaugeCounter& operator--() { sub(1); return *this; }

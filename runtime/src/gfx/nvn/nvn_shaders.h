@@ -268,6 +268,8 @@ struct ShaderInfo {
     bool masks_known = false;
     // The replay's memo of extras::hdr_is_tonemap for this shader (scene_upscale_for_draw): -1 not asked yet, else 0 / 1. Render thread only.
     mutable int8_t tonemap_match = -1;
+    // The replay's memo of refl.outputs for GraphicsKey::no_out / color_count: -1 uncomputed, 0 empty, 1..9 = 1 + max_color_count. Render thread only.
+    mutable int8_t fs_out_info = -1;
     uint64_t dynamic_uniforms = 0, written_storage = 0;
     // Bit k (0..15): NVN storage buffer slot k may be written by this stage (DescriptorBinding::written); 0xffff when a written slot is dynamic.
     uint16_t written_ssbo_mask = 0;

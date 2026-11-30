@@ -18,6 +18,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <type_traits>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -75,8 +76,11 @@ struct GState {
     Ref<TexturePool> tpool;
     Ref<SamplerPool> spool;
     VertexAttribInfo attr[16];
+    VkFormat attr_vk_fmt[16] = {};
+    bool attr_is_int[16] = {};
     uint32_t attr_count = 0;
     VertexStreamInfo stream[16];
+    uint16_t stream_inst_mask = 0;
     uint32_t stream_count = 0;
     BlendInfo blend[8];
     struct BlendVk {
@@ -275,8 +279,22 @@ bool g_mask_ready = false, g_mask_ok = false;
 // kDescUbo: only uniform buffers (or graphics push constants, which are bound as one) changed; the draw treats it as kDesc unless the
 // uniform-only rebind applies (begin_draw).
 enum : uint32_t {
-    kPipe = 1, kDesc = 2, kVb = 4, kDynVp = 8, kDynRaster = 16, kDynDepth = 32, kDynStencil = 64, kDynBias = 128, kDynBlend = 256, kDescUbo = 512,
-    kAllDirty = 0x3ff
+    kPipeProg   = 1u << 0,
+    kPipeAttr   = 1u << 1,
+    kPipeBlend  = 1u << 2,
+    kPipePass   = 1u << 3,
+    kPipeState  = 1u << 4,
+    kPipeAny    = kPipeProg | kPipeAttr | kPipeBlend | kPipePass | kPipeState,
+    kDesc       = 1u << 5,
+    kVb         = 1u << 6,
+    kDynVp      = 1u << 7,
+    kDynRaster  = 1u << 8,
+    kDynDepth   = 1u << 9,
+    kDynStencil = 1u << 10,
+    kDynBias    = 1u << 11,
+    kDynBlend   = 1u << 12,
+    kDescUbo    = 1u << 13,
+    kAllDirty   = 0x3fff
 };
 uint32_t g_dirty = kAllDirty;
 // The program layout and command buffer of the last draw that bound all its descriptor sets (bind_sets): a uniform-only rebind keeps
@@ -436,6 +454,8 @@ bool g_tonemap_frame = false;    // the tone-map draw ran in this frame
 bool g_gain_frame = false;       // a draw of this frame got the scene gain
 bool g_tonemap_seen = false;     // the tone-map draw ran in some frame (the game's tone map is recognised at all)
 VkPipeline g_pipe = VK_NULL_HANDLE;
+GraphicsKey g_key;
+bool g_key_valid = false;
 VkPrimitiveTopology g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 VkPrimitiveTopology g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
 bool g_restart = false, g_restart_valid = false;
@@ -1086,6 +1106,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false) {
     }
     counters().passes.fetch_add(1, std::memory_order_relaxed);
     g_bound_pipeline = VK_NULL_HANDLE;
+    g_dirty |= kPipePass;
     return true;
 }
 
@@ -3889,6 +3910,213 @@ bool build_key(GraphicsKey& key, VkPrimitiveTopology topo) {
     return true;
 }
 
+struct KeyFeats {
+    bool init = false;
+    bool unused_att = false, xfb = false, fill_non_solid = false, depth_clamp = false, logic_op = false;
+    void ensure() {
+        if (init) return;
+        const auto& f = device().features();
+        unused_att = f.dynamic_rendering_unused_attachments;
+        xfb = f.transform_feedback;
+        fill_non_solid = f.fill_mode_non_solid;
+        depth_clamp = f.depth_clamp;
+        logic_op = f.logic_op;
+        init = true;
+    }
+};
+KeyFeats g_key_feats;
+
+// Cached summary of a fragment shader's refl.outputs: 0 = empty, 1..9 = non-empty with max (location + e + 1) clamped to 8.
+int8_t fs_out_info(const ShaderInfo* fs) {
+    if (!fs) return 0;
+    if (fs->fs_out_info >= 0) return fs->fs_out_info;
+    if (fs->refl.outputs.empty()) return fs->fs_out_info = 0;
+    uint32_t m = 0;
+    for (const ShaderIo& o : fs->refl.outputs) {
+        const uint32_t elems = o.array ? o.array : 1;
+        for (uint32_t e = 0; e < elems; ++e)
+            if (o.location + e < 8 && o.location + e >= m) m = o.location + e + 1;
+    }
+    return fs->fs_out_info = static_cast<int8_t>(1 + m);
+}
+
+// Updates g_key incrementally for the dirty pipe subsets and returns whether any byte of g_key changed.
+// Verified byte-for-byte against a fresh build_key() when [nvn] rt_check = 1.
+bool update_key(uint32_t pipe_dirty, VkPrimitiveTopology topo, bool any_variant) {
+    g_key_feats.ensure();
+    bool changed = !g_key_valid;
+    if (!g_key_valid) {
+        std::memset(&g_key, 0, sizeof g_key);
+        pipe_dirty = kPipeAny;
+        g_key_valid = true;
+    }
+    if (topo != static_cast<VkPrimitiveTopology>(g_key.topology)) pipe_dirty |= kPipeProg;
+    if (pipe_dirty & kPipePass) pipe_dirty |= kPipeBlend;
+    auto set = [&](auto& dst, auto val) {
+        using T = std::remove_reference_t<decltype(dst)>;
+        const T v = static_cast<T>(val);
+        if (dst != v) { dst = v; changed = true; }
+    };
+    if (pipe_dirty & kPipeProg) {
+        set(g_key.stage[0], S.stage[kVertex]);
+        set(g_key.stage[1], S.stage[kFragment]);
+        set(g_key.stage[2], S.stage[kGeometry]);
+        set(g_key.topology, topo);
+        if (topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
+            set(g_key.tess[0], tcs_now());
+            set(g_key.tess[1], S.stage[kTessEval]);
+            set(g_key.patch_control_points, std::clamp<uint32_t>(S.patch_size, 1, 32));
+        } else {
+            set(g_key.tess[0], static_cast<const ShaderInfo*>(nullptr));
+            set(g_key.tess[1], static_cast<const ShaderInfo*>(nullptr));
+            set(g_key.patch_control_points, 0);
+        }
+        set(g_key.xfb, (g_xfb_active && g_key_feats.xfb && S.stage[kVertex] && xfb_stride(S.stage[kVertex])) ? 1 : 0);
+    }
+    if (pipe_dirty & (kPipeProg | kPipePass)) {
+        const int8_t fso = fs_out_info(S.stage[kFragment]);
+        const uint8_t no_out = (!P.ncolor && fso > 0) ? 1 : 0;
+        uint32_t cc = P.ncolor;
+        if (!no_out && g_key_feats.unused_att && fso > 0) {
+            const uint32_t fmax = static_cast<uint32_t>(fso - 1);
+            if (fmax > cc) cc = fmax;
+        }
+        set(g_key.no_out, no_out);
+        set(g_key.color_count, cc);
+    }
+    if (pipe_dirty & kPipePass) {
+        const uint32_t n = std::min<uint32_t>(P.ncolor, 8);
+        for (uint32_t i = 0; i < 8; ++i) set(g_key.color_format[i], i < n ? P.color_fmt[i] : VK_FORMAT_UNDEFINED);
+        set(g_key.depth_format, P.depth_fmt);
+        set(g_key.stencil_format, P.has_stencil ? P.depth_fmt : VK_FORMAT_UNDEFINED);
+        set(g_key.samples, P.samples);
+    }
+    if (pipe_dirty & kPipeAttr) {
+        const ShaderInfo* vs = g_key.stage[0];
+        struct Missing { uint32_t location; ScalarType type; };
+        Missing missing[32];
+        uint32_t nmissing = 0;
+        uint32_t ac = 0;
+        uint8_t bi[16] = {};
+        uint8_t dummy_b = 0;
+        for (const ShaderIo& in : vs->refl.inputs) {
+            const uint32_t elems = in.array ? in.array : 1;
+            for (uint32_t e = 0; e < elems; ++e) {
+                const uint32_t loc = in.location + e;
+                if (loc >= 32) break;
+                VkFormat f = VK_FORMAT_UNDEFINED;
+                const VertexAttribInfo* a = nullptr;
+                bool is_int = false;
+                if (loc < S.attr_count && loc < 16) {
+                    a = &S.attr[loc];
+                    f = S.attr_vk_fmt[loc];
+                    is_int = S.attr_is_int[loc];
+                }
+                if (f == VK_FORMAT_UNDEFINED) {
+                    if (nmissing < 32) missing[nmissing++] = {loc, in.type};
+                    continue;
+                }
+                if (in.type == ScalarType::Float && is_int && g_xfb_active) f = scaled_for(f);
+                else if ((in.type == ScalarType::Uint || in.type == ScalarType::Sint) && !is_int)
+                    NVN_LOG_ONCE("attr-type-mismatch", "a vertex attribute with a float format feeds an integer shader input (needs a SPIR-V variant)");
+                if (ac >= 16) break;
+                const KeyAttr ka{static_cast<uint8_t>(loc), static_cast<uint8_t>(a->stream & 15), static_cast<uint16_t>(a->relative_offset), static_cast<uint32_t>(f)};
+                if (std::memcmp(&g_key.attr[ac], &ka, sizeof ka) != 0) {
+                    g_key.attr[ac] = ka;
+                    changed = true;
+                }
+                bi[ka.binding] = static_cast<uint8_t>((S.stream_inst_mask >> ka.binding) & 1u);
+                ++ac;
+            }
+        }
+        if (nmissing) {
+            uint32_t used = 0;
+            for (uint32_t i = 0; i < ac; ++i) used |= 1u << g_key.attr[i].binding;
+            uint32_t free_binding = 0;
+            while (free_binding < 16 && (used >> free_binding & 1)) ++free_binding;
+            if (free_binding < 16) {
+                dummy_b = static_cast<uint8_t>(free_binding + 1);
+                bi[free_binding] = 0;
+                for (uint32_t i = 0; i < nmissing && ac < 16; ++i) {
+                    const bool is_float = missing[i].type != ScalarType::Uint && missing[i].type != ScalarType::Sint;
+                    const KeyAttr ka{static_cast<uint8_t>(missing[i].location), static_cast<uint8_t>(free_binding), static_cast<uint16_t>(is_float ? 0 : 16),
+                                     static_cast<uint32_t>(is_float ? VK_FORMAT_R32G32B32A32_SFLOAT
+                                                                    : (missing[i].type == ScalarType::Uint ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SINT))};
+                    if (std::memcmp(&g_key.attr[ac], &ka, sizeof ka) != 0) {
+                        g_key.attr[ac] = ka;
+                        changed = true;
+                    }
+                    ++ac;
+                }
+            }
+        }
+        if (ac < g_key.attr_count) {
+            std::memset(&g_key.attr[ac], 0, (g_key.attr_count - ac) * sizeof(KeyAttr));
+            changed = true;
+        }
+        set(g_key.attr_count, ac);
+        set(g_key.dummy_binding, dummy_b);
+        if (std::memcmp(g_key.binding_instance, bi, sizeof bi) != 0) {
+            std::memcpy(g_key.binding_instance, bi, sizeof bi);
+            changed = true;
+        }
+        g_key_attr_count = ac;
+        g_key_dummy_binding = dummy_b;
+        for (uint32_t i = 0; i < ac; ++i) g_key_binding[i] = g_key.attr[i].binding;
+    }
+    if (pipe_dirty & kPipeBlend) {
+        const uint32_t n = std::min<uint32_t>(P.ncolor, 8);
+        const bool logic = S.color.logic_op != 0 && S.color.logic_op != NVN_LOGIC_OP_COPY && g_key_feats.logic_op;
+        uint8_t dual = 0;
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (i < n) {
+                const uint8_t be = (S.color.blend_enable_mask >> i) & 1;
+                const GState::BlendVk& bv = S.blend_vk[i];
+                if (be && bv.dual_src) dual = 1;
+                set(g_key.blend_enable[i], logic ? 0 : be);
+                set(g_key.blend_src_rgb[i], bv.src_rgb);
+                set(g_key.blend_dst_rgb[i], bv.dst_rgb);
+                set(g_key.blend_src_a[i], bv.src_a);
+                set(g_key.blend_dst_a[i], bv.dst_a);
+                set(g_key.blend_op_rgb[i], bv.op_rgb);
+                set(g_key.blend_op_a[i], bv.op_a);
+                set(g_key.write_mask[i], P.color_fmt[i] == VK_FORMAT_UNDEFINED ? 0 : (S.chmask.mask[i] & 0xf));
+            } else {
+                set(g_key.blend_enable[i], 0);
+                set(g_key.blend_src_rgb[i], 0);
+                set(g_key.blend_dst_rgb[i], 0);
+                set(g_key.blend_src_a[i], 0);
+                set(g_key.blend_dst_a[i], 0);
+                set(g_key.blend_op_rgb[i], 0);
+                set(g_key.blend_op_a[i], 0);
+                set(g_key.write_mask[i], 0);
+            }
+        }
+        set(g_key.dual_src, dual);
+        set(g_key.logic_op_enable, logic ? 1 : 0);
+        set(g_key.logic_op, logic ? static_cast<uint8_t>(vk_logic_op(S.color.logic_op)) : 0);
+    }
+    if (pipe_dirty & kPipeState) {
+        uint8_t pm = static_cast<uint8_t>(vk_polygon_mode(S.poly.polygon_mode));
+        if (pm != VK_POLYGON_MODE_FILL && !g_key_feats.fill_non_solid) pm = VK_POLYGON_MODE_FILL;
+        set(g_key.polygon_mode, pm);
+        set(g_key.depth_clamp, S.depth_clamp && g_key_feats.depth_clamp);
+        set(g_key.alpha_to_coverage, (S.ms.alpha_to_coverage && S.ms.enable) ? 1 : 0);
+        set(g_key.depth_neg_one, S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W ? 1 : 0);
+    }
+    if (any_variant || g_key.alpha_layout) {
+        set(g_key.alpha_layout, any_variant ? 1 : 0);
+        const bool ok = any_variant && g_key.stage[1] && !g_key.no_out && !g_key.dual_src && !g_key.xfb && g_key.color_format[0] != 0;
+        set(g_key.alpha_func, (ok && g_alpha_draw) ? static_cast<uint8_t>(S.color.alpha_test) : 0);
+        set(g_key.scene_gain, (ok && g_gain_draw) ? 1 : 0);
+        set(g_key.grade, (ok && g_grade_draw) ? 1 : 0);
+        set(g_key.bloom, (ok && g_bloom_draw) ? 1 : 0);
+        set(g_key.sharpen, (ok && g_sharp_draw) ? 1 : 0);
+        set(g_key.post, (ok && g_post_draw) ? 1 : 0);
+    }
+    return changed;
+}
+
 void set_dynamic_state(uint32_t dirty, VkPrimitiveTopology topo, bool indexed, int index_type) {
     VkCommandBuffer cb = F->cb;
     if (dirty & kDynVp) set_viewports_and_scissors();
@@ -4224,16 +4452,9 @@ bool alpha_test_wanted() {
     static const bool on = nxrt::config_get_bool("nvn", "alpha_test", true);
     if (!on || S.color.alpha_test < NVN_ALPHA_FUNC_NEVER || S.color.alpha_test > NVN_ALPHA_FUNC_GEQUAL) return false;
     if (!S.stage[kFragment] || S.stage[kTessCtl] || S.stage[kTessEval] || g_xfb_active || S.ncolor == 0) return false;
-    auto uses_src1 = [](VkBlendFactor f) {
-        return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR || f == VK_BLEND_FACTOR_SRC1_ALPHA ||
-               f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
-    };
     for (uint32_t i = 0; i < S.ncolor && i < 8; ++i) {
         if (!((S.color.blend_enable_mask >> i) & 1)) continue;
-        const BlendInfo& b = S.blend[i];
-        if ((b.src_rgb && uses_src1(vk_blend_factor(b.src_rgb))) || (b.dst_rgb && uses_src1(vk_blend_factor(b.dst_rgb))) ||
-            (b.src_a && uses_src1(vk_blend_factor(b.src_a))) || (b.dst_a && uses_src1(vk_blend_factor(b.dst_a))))
-            return false;
+        if (S.blend_vk[i].dual_src) return false;
     }
     return true;
 }
@@ -4253,13 +4474,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         if (!S.stage[kTessCtl]) {
             const ShaderInfo* gen = passthrough_tcs_for(vs, S.stage[kTessEval]);
             if (!gen) { note_unsupported("tessellation draw: evaluation shader without a control shader, no pass-through could be made"); return false; }
-            if (gen != g_gen_tcs) g_dirty |= kPipe;
+            if (gen != g_gen_tcs) g_dirty |= kPipeProg | kDesc;
             g_gen_tcs = gen;
         }
-    } else {
+    } else if (g_gen_tcs) {
         g_gen_tcs = nullptr;
+        g_dirty |= kPipeProg | kDesc;
     }
-    if (g_dirty & (kPipe | kDesc)) {
+    if ((g_dirty & kPipeProg) || !g_pl) {
         const ShaderInfo* stages[6] = {vs, S.stage[kFragment], S.stage[kGeometry], tcs_now(), S.stage[kTessEval], nullptr};
         // the layout of the same stages as at the last lookup is the same layout (layouts live until pipeline_shutdown): no lock, no map
         static const ShaderInfo* last_stages[6] = {};
@@ -4338,7 +4560,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (pl != g_last_draw_pl) {   // another layout than the last draw's (the alpha test came or went): the sets and the pipeline are bound again
         g_last_draw_pl = pl;
-        g_dirty |= kDesc | kPipe;
+        g_dirty |= kDesc | kPipeProg;
     }
     MemoScope memo(*pl);
     cs_check_draw(*pl);     // before this draw records anything (uploads, layout changes, feedback copies)
@@ -4354,7 +4576,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (extras::temporal_wanted()) temporal_gbuffer_note();
     rs_mark(kRsHead);
     bool fb_possible = false;
-    if (g_dirty & (kDesc | kPipe)) {
+    if (g_dirty & (kDesc | kPipeProg | kPipePass)) {
         ++g_rs.draws_desc;
         g_prog_writes = pl->writes_storage;   // worked out once per layout (prog_layout), not over every binding per draw
         bool need_attach = S.depth_tex && !S.depth_tex->gpu;
@@ -4380,6 +4602,9 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             }
         }
         scene_upscale_for_draw(*pl);
+    } else if (g_su_tex) {
+        g_su_tex = nullptr;
+        g_su_view = VK_NULL_HANDLE;
     }
     rs_mark(kRsPrep);
     if (S.ncolor && fg_hudless_candidate(S.color_tex[0].get(), (S.color.blend_enable_mask & 1u) != 0)) {   // frame generation: the scene before the UI
@@ -4417,17 +4642,27 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_prog_writes || g_xfb_active) g_pass_unsafe = true;
     rs_mark(kRsPass);
     const VkPrimitiveTopology topo = vk_topology(mode);
-    if (g_dirty & kPipe) ++g_rs.draws_pipe;
-    if ((g_dirty & kPipe) || topo != g_pipe_topo || !g_pipe) {
-        ++g_rs.keys;
-        GraphicsKey key;
-        build_key(key, topo);
-        g_pipe = graphics_pipeline(key, *pl);
-        g_pipe_xfb = key.xfb != 0;
+    const uint32_t pipe_dirty = g_dirty & kPipeAny;
+    const bool any_variant = g_alpha_draw | g_gain_draw | g_grade_draw | g_bloom_draw | g_sharp_draw | g_post_draw;
+    if (pipe_dirty) ++g_rs.draws_pipe;
+    if (pipe_dirty || topo != g_pipe_topo || !g_pipe || !g_key_valid || any_variant || g_key.alpha_layout) {
+        const bool key_changed = update_key(pipe_dirty, topo, any_variant);
+        if (key_changed || !g_pipe) {
+            ++g_rs.keys;
+            g_pipe = graphics_pipeline(g_key, *pl);
+        } else if (rt_check()) {
+            chk(graphics_pipeline(g_key, *pl) == g_pipe, "incremental graphics pipeline");
+        }
+        g_pipe_xfb = g_key.xfb != 0;
         g_pipe_topo = topo;
-        g_key_attr_count = key.attr_count;
-        g_key_dummy_binding = key.dummy_binding;
-        for (uint32_t i = 0; i < key.attr_count; ++i) g_key_binding[i] = key.attr[i].binding;
+    }
+    if (rt_check()) {
+        GraphicsKey ref;
+        build_key(ref, topo);
+        chk(std::memcmp(&g_key, &ref, sizeof ref) == 0, "incremental graphics key");
+        bool attr_ok = g_key_attr_count == ref.attr_count && g_key_dummy_binding == ref.dummy_binding;
+        for (uint32_t i = 0; attr_ok && i < ref.attr_count; ++i) attr_ok = g_key_binding[i] == ref.attr[i].binding;
+        chk(attr_ok, "incremental graphics key attrs");
     }
     if (!g_pipe) return false;
     // a draw inside a stream-out section that has no stream-out variant and nothing to render to has no effect
@@ -4543,7 +4778,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     if (g_pipe != g_bound_pipeline) {
         xfb_end_in_pass();     // the pipeline cannot change while feedback is active; the byte counter carries the position over
         vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
-        g_gauge_pipeline_binds.add(1);
+        g_gauge_pipeline_binds.add_single_writer(1);
         g_bound_pipeline = g_pipe;
     }
     if (g_xfb_active && g_pipe_xfb && !g_xfb_began && device().features().transform_feedback && S.xfb[0].addr) {
@@ -4612,7 +4847,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                     S.stage[kTessEval]->hash.c_str(), g_gen_tcs->hash.c_str(), static_cast<unsigned>(std::clamp<uint32_t>(S.patch_size, 1, 32)),
                     S.tess_outer[0], S.tess_outer[1], S.tess_outer[2], S.tess_outer[3], S.tess_inner[0], S.tess_inner[1]);
     }
-    if (g_dirty & (kVb | kPipe)) {
+    if (g_dirty & (kVb | kPipeAttr)) {
         // each binding's buffer, then consecutive changed bindings in one call
         if (g_vb_cb != F->cb) {
             g_vb_cb = F->cb;
@@ -6101,6 +6336,7 @@ bool out_prog_dirty_on() {
     if (g_out_prog < 0) g_out_prog = nxrt::config_get_bool("nvn", "out_prog_dirty", true) ? 1 : 0;
     return g_out_prog != 0;
 }
+bool same_binds_on();
 void apply_bind_program(const P_BindProgram& p) {
     if (rs_on()) ++g_rs.out_prog;
     if (out_prog_dirty_on() && out_memo_dirty_on()) {
@@ -6130,8 +6366,19 @@ void apply_bind_program(const P_BindProgram& p) {
     } else {
         g_out_all = true;     // out_draw_bindings: the active stages may change
     }
-    for (int st = 0; st < 6; ++st)
-        if (p.stages & (1u << st)) S.stage[st] = p.program ? p.program->stage[st] : nullptr;
+    bool vs_chg = false, other_gfx_chg = false;
+    for (int st = 0; st < 6; ++st) {
+        if (!(p.stages & (1u << st))) continue;
+        const ShaderInfo* new_sh = p.program ? p.program->stage[st] : nullptr;
+        if (st < kCompute && S.stage[st] != new_sh) {
+            if (st == kVertex) vs_chg = true;
+            else other_gfx_chg = true;
+        }
+        S.stage[st] = new_sh;
+    }
+    if (vs_chg) g_dirty |= kPipeProg | kPipeAttr | kDesc;
+    else if (other_gfx_chg) g_dirty |= kPipeProg | kDesc;
+    else if (!same_binds_on() && (p.stages & 0x1fu)) g_dirty |= kPipeProg | kPipeAttr | kDesc | kVb;
     if (g_trace && (p.stages & (1u << kCompute))) {
         g_cs_missing = (p.program && !p.program->stage[kCompute]) ? std::string(p.program->missing) : std::string();
         if (!g_cs_missing.empty()) TRACE("bind program: compute block(s) %s not in the shader cache", g_cs_missing.c_str());
@@ -6246,22 +6493,25 @@ bool mark_dirty(const RecordReader& r) {
         }
     }
     switch (r.op()) {
-        case Op::BindProgram: g_dirty |= kPipe | kDesc | kVb; break;
+        case Op::BindProgram: break;   // apply_bind_program sets kPipeProg / kPipeAttr / kDesc only for changed graphics stages
         case Op::BindBuffers: {
             const uint32_t kind = r.payload<P_BindBuffers>().kind;
             g_dirty |= kind == kBufVertex ? kVb : kind == kBufUniform ? kDescUbo : kDesc;
             break;
         }
         case Op::BindTextures: case Op::BindImages: case Op::SetTexturePool: case Op::SetSamplerPool: g_dirty |= kDesc; break;
-        case Op::BindVertexAttribs: case Op::BindVertexStreams: g_dirty |= kPipe | kVb; break;
-        case Op::BindBlend: case Op::BindColor: case Op::BindChannelMask: case Op::BindMultisample: case Op::SetDepthClamp: g_dirty |= kPipe; break;
-        case Op::BindPolygon: g_dirty |= kPipe | kDynRaster | kDynBias; break;
+        case Op::BindVertexAttribs: g_dirty |= kPipeAttr | kVb; break;
+        case Op::BindVertexStreams: g_dirty |= kVb; break;   // kPipeAttr set in run_list only when stream_inst_mask changes
+        case Op::BindBlend: break;                           // kPipeBlend set in run_list only when blend_vk changes
+        case Op::BindColor: case Op::BindChannelMask: g_dirty |= kPipeBlend; break;
+        case Op::BindMultisample: case Op::SetDepthClamp: break;   // kPipeState set in run_list only when key-relevant fields change
+        case Op::BindPolygon: g_dirty |= kDynRaster | kDynBias; break;   // kPipeState set in run_list only when polygon_mode changes
         case Op::BindDepthStencil: case Op::SetDepthBounds: g_dirty |= kDynDepth | kDynStencil; break;
         case Op::SetViewports: case Op::SetScissors: case Op::SetDepthRanges: g_dirty |= kDynVp; break;
         case Op::SetStencil: g_dirty |= kDynStencil; break;
         case Op::SetBlendColor: g_dirty |= kDynBlend; break;
         case Op::SetLineWidth: case Op::SetRasterizerDiscard: case Op::SetPrimitiveRestart: g_dirty |= kDynRaster; break;
-        case Op::SetPatchSize: g_dirty |= kPipe; break;   // patch control points are part of the pipeline
+        case Op::SetPatchSize: break;   // kPipeProg set in run_list only when patch_size changes
         case Op::SetPolygonOffsetClamp: g_dirty |= kDynBias; break;
         case Op::SetRenderTargets: g_dirty = kAllDirty; break;
         default: break;
@@ -6477,14 +6727,28 @@ void run_list(const CmdList& list, int depth) {
                 const auto& p = r.payload<P_BindVertexAttribs>();
                 const NVNvertexAttribState* a = reinterpret_cast<const NVNvertexAttribState*>(r.blob<P_BindVertexAttribs>());
                 S.attr_count = std::min<uint32_t>(p.count, 16);
-                for (uint32_t i = 0; i < S.attr_count; ++i) S.attr[i] = decode(&a[i]);
+                for (uint32_t i = 0; i < S.attr_count; ++i) {
+                    S.attr[i] = decode(&a[i]);
+                    const VkFormat vf = vertex_format(S.attr[i].format);
+                    S.attr_vk_fmt[i] = vf;
+                    S.attr_is_int[i] = is_int_format(vf);
+                }
                 break;
             }
             case Op::BindVertexStreams: {
                 const auto& p = r.payload<P_BindVertexStreams>();
                 const NVNvertexStreamState* a = reinterpret_cast<const NVNvertexStreamState*>(r.blob<P_BindVertexStreams>());
                 S.stream_count = std::min<uint32_t>(p.count, 16);
-                for (uint32_t i = 0; i < S.stream_count; ++i) S.stream[i] = decode(&a[i]);
+                uint16_t mask = S.stream_inst_mask;
+                for (uint32_t i = 0; i < S.stream_count; ++i) {
+                    S.stream[i] = decode(&a[i]);
+                    if (S.stream[i].divisor > 0) mask |= static_cast<uint16_t>(1u << i);
+                    else mask &= static_cast<uint16_t>(~(1u << i));
+                }
+                if (mask != S.stream_inst_mask || !same_binds_on()) {
+                    S.stream_inst_mask = mask;
+                    g_dirty |= kPipeAttr;
+                }
                 break;
             }
             case Op::BindBlend: {
@@ -6492,26 +6756,43 @@ void run_list(const CmdList& list, int depth) {
                 BlendInfo b = decode(&st);
                 if (b.target >= 0 && b.target < 8) {
                     S.blend[b.target] = b;
-                    GState::BlendVk& bv = S.blend_vk[b.target];
-                    bv.src_rgb = static_cast<uint8_t>(b.src_rgb ? vk_blend_factor(b.src_rgb) : VK_BLEND_FACTOR_ONE);
-                    bv.dst_rgb = static_cast<uint8_t>(b.dst_rgb ? vk_blend_factor(b.dst_rgb) : VK_BLEND_FACTOR_ZERO);
-                    bv.src_a = static_cast<uint8_t>(b.src_a ? vk_blend_factor(b.src_a) : VK_BLEND_FACTOR_ONE);
-                    bv.dst_a = static_cast<uint8_t>(b.dst_a ? vk_blend_factor(b.dst_a) : VK_BLEND_FACTOR_ZERO);
-                    bv.op_rgb = static_cast<uint8_t>(b.eq_rgb ? vk_blend_op(b.eq_rgb) : VK_BLEND_OP_ADD);
-                    bv.op_a = static_cast<uint8_t>(b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD);
+                    GState::BlendVk nbv;
+                    nbv.src_rgb = static_cast<uint8_t>(b.src_rgb ? vk_blend_factor(b.src_rgb) : VK_BLEND_FACTOR_ONE);
+                    nbv.dst_rgb = static_cast<uint8_t>(b.dst_rgb ? vk_blend_factor(b.dst_rgb) : VK_BLEND_FACTOR_ZERO);
+                    nbv.src_a = static_cast<uint8_t>(b.src_a ? vk_blend_factor(b.src_a) : VK_BLEND_FACTOR_ONE);
+                    nbv.dst_a = static_cast<uint8_t>(b.dst_a ? vk_blend_factor(b.dst_a) : VK_BLEND_FACTOR_ZERO);
+                    nbv.op_rgb = static_cast<uint8_t>(b.eq_rgb ? vk_blend_op(b.eq_rgb) : VK_BLEND_OP_ADD);
+                    nbv.op_a = static_cast<uint8_t>(b.eq_a ? vk_blend_op(b.eq_a) : VK_BLEND_OP_ADD);
                     auto uses_src1 = [](uint8_t f) {
                         return f == VK_BLEND_FACTOR_SRC1_COLOR || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ||
                                f == VK_BLEND_FACTOR_SRC1_ALPHA || f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
                     };
-                    bv.dual_src = (uses_src1(bv.src_rgb) || uses_src1(bv.dst_rgb) || uses_src1(bv.src_a) || uses_src1(bv.dst_a)) ? 1 : 0;
+                    nbv.dual_src = (uses_src1(nbv.src_rgb) || uses_src1(nbv.dst_rgb) || uses_src1(nbv.src_a) || uses_src1(nbv.dst_a)) ? 1 : 0;
+                    if (std::memcmp(&S.blend_vk[b.target], &nbv, sizeof nbv) != 0 || !same_binds_on()) {
+                        S.blend_vk[b.target] = nbv;
+                        g_dirty |= kPipeBlend;
+                    }
                 }
                 break;
             }
             case Op::BindColor: { NVNcolorState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st); S.color = decode(&st); break; }
             case Op::BindChannelMask: { NVNchannelMaskState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st); S.chmask = decode(&st); break; }
             case Op::BindDepthStencil: { NVNdepthStencilState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st); S.ds = decode(&st); break; }
-            case Op::BindPolygon: { NVNpolygonState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st); S.poly = decode(&st); break; }
-            case Op::BindMultisample: { NVNmultisampleState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st); S.ms = decode(&st); break; }
+            case Op::BindPolygon: {
+                NVNpolygonState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st);
+                const int old_mode = S.poly.polygon_mode;
+                S.poly = decode(&st);
+                if (S.poly.polygon_mode != old_mode || !same_binds_on()) g_dirty |= kPipeState;
+                break;
+            }
+            case Op::BindMultisample: {
+                NVNmultisampleState st; std::memcpy(&st, r.payload<P_RawState>().bytes, sizeof st);
+                const bool old_a2c = S.ms.alpha_to_coverage && S.ms.enable;
+                S.ms = decode(&st);
+                const bool new_a2c = S.ms.alpha_to_coverage && S.ms.enable;
+                if (new_a2c != old_a2c || !same_binds_on()) g_dirty |= kPipeState;
+                break;
+            }
             case Op::SetTexturePool: S.tpool = Ref<TexturePool>::share(static_cast<TexturePool*>(r.payload<P_Pool>().pool)); break;
             case Op::SetSamplerPool: S.spool = Ref<SamplerPool>::share(static_cast<SamplerPool*>(r.payload<P_Pool>().pool)); break;
             case Op::SetViewports: {
@@ -6553,9 +6834,17 @@ void run_list(const CmdList& list, int depth) {
             case Op::SetPolygonOffsetClamp: { const auto& p = r.payload<P_PolygonOffsetClamp>(); S.bias_factor = p.factor; S.bias_units = p.units; S.bias_clamp = p.clamp; break; }
             case Op::SetSampleMask: S.sample_mask = r.payload<P_U32>().v; break;
             case Op::SetRasterizerDiscard: S.rasterizer_discard = r.payload<P_U32>().v != 0; break;
-            case Op::SetDepthClamp: S.depth_clamp = r.payload<P_U32>().v != 0; break;
+            case Op::SetDepthClamp: {
+                const bool v = r.payload<P_U32>().v != 0;
+                if (v != S.depth_clamp || !same_binds_on()) { S.depth_clamp = v; g_dirty |= kPipeState; }
+                break;
+            }
             case Op::SetPrimitiveRestart: { const auto& p = r.payload<P_PrimitiveRestart>(); S.prim_restart = p.enable != 0; S.restart_index = p.index; break; }
-            case Op::SetPatchSize: S.patch_size = r.payload<P_U32>().v; g_dirty |= kPipe; break;   // the patch size is in the pipeline key
+            case Op::SetPatchSize: {
+                const uint32_t v = r.payload<P_U32>().v;
+                if (v != S.patch_size || !same_binds_on()) { S.patch_size = v; g_dirty |= kPipeProg; }
+                break;
+            }
             case Op::SetTessLevels: {
                 const auto& p = r.payload<P_TessLevels>();
                 if (p.outer) std::memcpy(S.tess_outer, p.v, sizeof S.tess_outer);
@@ -6893,10 +7182,12 @@ void run_list(const CmdList& list, int depth) {
                     }
                     g_xfb_cur = sit->second;
                     g_xfb_slot_written[g_xfb_cur] = false;
+                    if (!g_xfb_active) g_dirty |= kPipeProg | kPipeAttr;
                     g_xfb_active = true;
                     g_xfb_have_counter = false;
                 } else if (r.op() == Op::EndXfb) {
                     xfb_end_in_pass();
+                    if (g_xfb_active) g_dirty |= kPipeProg | kPipeAttr;
                     g_xfb_active = false;
                     g_xfb_have_counter = false;
                 }
@@ -7123,6 +7414,7 @@ void replay_begin_submit(Frame& f) {
     g_pl = nullptr;
     g_last_draw_pl = nullptr;
     g_pipe = VK_NULL_HANDLE;
+    g_key_valid = false;
     g_topo = g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     g_restart_valid = false;
     g_vb_bound_in_cb = false;
@@ -7327,6 +7619,15 @@ void replay_shutdown() {
     pipeline_shutdown();
     invalidate_gfx_desc_state();
     g_pl = nullptr;                // the layouts are gone with the pipelines
+    g_last_draw_pl = nullptr;
+    g_sets_pl = nullptr;
+    g_sets_cb = VK_NULL_HANDLE;
+    g_pipe = VK_NULL_HANDLE;
+    g_bound_pipeline = VK_NULL_HANDLE;
+    g_key_valid = false;
+    g_key = GraphicsKey();
+    g_key_feats = KeyFeats();
+    g_dirty = kAllDirty;
     for (LayoutCacheSlot& sl : g_layout_cache) sl = LayoutCacheSlot();
     for (AlphaCacheSlot& sl : g_alpha_cache) sl = AlphaCacheSlot();
     S = GState();
