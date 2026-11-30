@@ -22,6 +22,9 @@ const notesMarkdown = new Marked({
     image({ text }) {
       return esc(text || '');
     },
+    checkbox({ checked }) {
+      return checked ? '[x] ' : '[ ] ';
+    },
     html() {
       return '';
     },
@@ -38,7 +41,7 @@ const NOTES_PURIFY_OPTS = {
     'strong', 'em', 'del', 's',
     'table', 'thead', 'tbody', 'tr', 'th', 'td',
   ],
-  ALLOWED_ATTR: ['align'],
+  ALLOWED_ATTR: ['align', 'start'],
 };
 
 /** The release notes from their "Changes" part on (the install steps above it are for new players), as sanitized GFM HTML. */
