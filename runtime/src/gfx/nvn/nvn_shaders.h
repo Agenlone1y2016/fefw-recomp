@@ -269,6 +269,8 @@ struct ShaderInfo {
     // The replay's memo of extras::hdr_is_tonemap for this shader (scene_upscale_for_draw): -1 not asked yet, else 0 / 1. Render thread only.
     mutable int8_t tonemap_match = -1;
     uint64_t dynamic_uniforms = 0, written_storage = 0;
+    // Bit k (0..15): NVN storage buffer slot k may be written by this stage (DescriptorBinding::written); 0xffff when a written slot is dynamic.
+    uint16_t written_ssbo_mask = 0;
     // A generated stage that reads push constants (the pass-through tessellation control shader: its levels), bytes from offset 0; the
     // program's pipeline layout then has that range for this stage. 0 = none (every translated shader).
     uint32_t push_bytes = 0;

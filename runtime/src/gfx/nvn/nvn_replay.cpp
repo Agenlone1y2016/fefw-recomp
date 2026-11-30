@@ -53,6 +53,7 @@
 #include "nvn_cmdq.h"
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
+#include "nvn_shadow_plan.h"
 #include "nvn_vendor_policy.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -369,11 +370,13 @@ int g_tsr_ubo_cache_next = 0;
 uint64_t g_tsr_ubo_cache_serial = ~0ull;
 
 uint64_t g_mirror_inv_seq = 0;   // bumped on gpu_wrote / submission start (invalidates OutSlot::servable memo)
+void shadows_invalidate_range(uint64_t addr, uint64_t size, VkBuffer skip_shadow);
 
-void gpu_wrote(uint64_t addr, uint64_t size, int use) {
+void gpu_wrote(uint64_t addr, uint64_t size, int use, VkBuffer skip_shadow = VK_NULL_HANDLE) {
     ++g_mirror_inv_seq;
     g_tsr_ubo_cache_n = 0;
     note_gw(addr, size);
+    shadows_invalidate_range(addr, size, skip_shadow);
     if (note_gpu_write(addr, size, use)) {
         g_dirty |= kVb | kDesc;
         g_mirror_stale = true;
@@ -1994,9 +1997,34 @@ int storage_slot_for(int nvn_stage, int c0_offset) {
 //    before the dispatch and copied back after it when the shader can write it (and into the pool copy, when there is one).
 // Game memory holds every result by the end of the submission, in queue order, as before. Ranges that overlap another range of the same
 // dispatch stay in the pool.
-struct Shadow { gfx::Buffer buf; VkDeviceSize size = 0; uint64_t last = 0; };
-std::unordered_map<uint64_t, Shadow> g_shadows;            // by GPU address and size
-struct ShadowUse { uint64_t addr; VkDeviceSize size; BufRef host; VkBuffer buf; VkDeviceSize off; bool writes; bool direct; MirrorSpan mirror; bool host_direct = false; };
+struct Shadow {
+    gfx::Buffer buf;
+    uint64_t addr = 0;
+    VkDeviceSize size = 0;
+    uint64_t last = 0;
+    bool sub_valid = false;              // Layer 1: current in sh.buf for the submission being recorded
+    bool persist_watch = false;          // Layer 2: all pages armed via PoolGpu::mirror's write-watch
+    uint64_t pool_base = 0;
+    uint64_t first_page = 0;
+    uint64_t page_count = 0;
+    std::vector<uint64_t> copied_pages;  // bitmap relative to first_page (valid iff bit set && mem::ww page_valid)
+};
+std::unordered_map<ShadowKey, Shadow, ShadowKeyHash> g_shadows;   // by exact (GPU address, size)
+uint64_t g_shadow_vram_bytes = 0;
+struct ShadowUse {
+    uint64_t addr;
+    VkDeviceSize size;
+    BufRef host;
+    VkBuffer buf;
+    VkDeviceSize off;
+    bool writes;
+    bool direct;
+    MirrorSpan mirror;
+    bool host_direct = false;
+    bool coalesced = false;              // Layer 1/2: held in g_out instead of immediate per-dispatch copy-out
+    bool allow_watch = false;            // Layer 2: all pages armed via shadow_watch_prepare (eligible for lazy PAGE_NOACCESS holding)
+    bool from_shadow_out = false;        // reused via out_exact from an active held shadow
+};
 std::vector<ShadowUse> g_shadow_uses;                       // this dispatch
 // Results of direct bindings still only in the pool copy: nvn_gpu_pool.cpp (out_add ... out_end_submit, "compute out").
 bool g_shadowing = false;
@@ -2004,7 +2032,15 @@ bool g_sh_barrier = false, g_sh_copied = false;             // this dispatch: th
 uint64_t g_sh_uses = 0, g_sh_from_mirror = 0, g_sh_bytes_mirror = 0, g_sh_bytes_pool = 0, g_sh_bytes_out = 0, g_sh_no_span = 0;   // summary line
 uint64_t g_sh_direct = 0, g_sh_direct_filled = 0, g_sh_bytes_fill = 0, g_sh_bytes_dout = 0, g_sh_merged = 0, g_sh_flushes = 0;
 uint64_t g_sh_small_skipped = 0, g_sh_ro_skipped = 0;
+uint64_t g_sh_reused = 0, g_sh_partial = 0, g_sh_bytes_partial = 0, g_sh_evicted = 0;
 constexpr VkDeviceSize kShadowMax = 16ull << 20;
+constexpr VkBufferUsageFlags kShadowLegacyUsage =
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+constexpr VkBufferUsageFlags kShadowCoalesceUsage =
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
 // [nvn] compute_shadows (default auto): copy compute storage buffers to/from device-local shadow buffers (or direct pool mirror)
 // so discrete GPUs do not cross PCIe per shader access. auto: off on integrated GPUs (unified memory: host-imported buffers are already
@@ -2029,6 +2065,28 @@ bool compute_direct_on() {
     static const bool on = nxrt::config_get_bool("nvn", "compute_direct", true);
     return on;
 }
+// [nvn] compute_shadow_coalesce (default true): coalesce g_shadows copy-in / copy-out across dispatches and draw reads within a
+// submission (and across submissions in a frame batch under submit_batch = frame), reusing g_out instead of copying every dispatch.
+bool compute_shadow_coalesce_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "compute_shadow_coalesce", true);
+    return on;
+}
+// [nvn] compute_shadow_persist (default true): on viewed pools without a pool_mirror chunk (e.g. <=4 GB Windows discrete cards where
+// pool_mirror is off, or unallocated chunks under VRAM pressure), keep compute shadows resident across submissions using write-watch
+// dirty-page tracking and lazy PAGE_NOACCESS output holding without allocating 64 MiB mirror chunks.
+bool compute_shadow_persist_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "compute_shadow_persist", true);
+    return on;
+}
+// [nvn] compute_shadow_max_mb (default 128; 0 = uncapped): VRAM budget for g_shadows buffers with LRU eviction.
+uint64_t compute_shadow_max_bytes() {
+    static const uint64_t bytes = static_cast<uint64_t>(std::max<int64_t>(0, nxrt::config_get_int("nvn", "compute_shadow_max_mb", 128))) << 20;
+    return bytes;
+}
+bool gfx_ssbo_readonly_on() {
+    static const bool on = nxrt::config_get_bool("nvn", "gfx_ssbo_readonly", true);
+    return on;
+}
 // [nvn] cs_ssbo_readonly (default true): a compute shader's storage buffer that SPIR-V reflection shows is never stored to or
 // atomically modified (DescriptorBinding::written) is treated as read-only: no copy-back out of the shadow, no gpu_wrote() mirror
 // invalidation, and tracked dispatch barriers treat it as a read rather than a write.
@@ -2050,6 +2108,7 @@ void flush_compute_out(int why) {
     if (!out_any()) return;
     end_pass();
     if (out_flush(F->cb, 0, UINT64_MAX, why)) {
+        g_dirty |= kVb | kDesc;
         ++g_sh_flushes;
         gstamp("compute out");
     }
@@ -2061,9 +2120,49 @@ void compute_out_guard(uint64_t addr, uint64_t size, int why) {
     if (!size || !out_overlaps(addr, size)) return;
     end_pass();
     if (out_flush(F->cb, addr, size, why)) {
+        g_dirty |= kVb | kDesc;
         ++g_sh_flushes;
         gstamp("compute out");
     }
+}
+
+// Before opening the render pass: check every texel buffer binding (samplerBuffer / imageBuffer) of a graphics draw
+// against held compute results. If a binding overlaps a held result and cannot be forwarded cleanly to a shadow or
+// mirror VkBufferView, flush the held result back to the pool now (outside the render pass).
+bool prepare_texel_buffers(const ProgLayout& pl) {
+    if (pl.texel_buf_bindings.empty() || !out_any()) return false;
+    const VkDeviceSize ta = device().properties().limits.minTexelBufferOffsetAlignment;
+    bool flushed = false;
+    for (uint16_t bi : pl.texel_buf_bindings) {
+        const BindingDesc& d = pl.bindings[bi];
+        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        const bool storage = d.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        const VkFormat shader_fmt = storage ? image_format_vk(b.image.format) : VK_FORMAT_UNDEFINED;
+        const int component = storage ? 0 : b.image.component == ScalarType::Float ? 1 : b.image.component == ScalarType::Sint ? 2
+                              : b.image.component == ScalarType::Uint ? 3 : 0;
+        TexResolved r_tmp;
+        const TexResolved& r = storage ? resolve_image_ref(d, r_tmp) : resolve_texture_ref(d, r_tmp);
+        uint64_t addr = 0, bytes = 0;
+        VkFormat vfmt = VK_FORMAT_UNDEFINED;
+        VkBufferView v = r.tex ? tex_buffer_view(r.tex, r.has_view ? &r.view : nullptr, component, shader_fmt, storage, &addr, &bytes, &vfmt) : VK_NULL_HANDLE;
+        if (!v || !bytes || !out_overlaps(addr, bytes)) continue;
+        bool can_forward = false;
+        if (out_lazy()) {
+            VkBuffer sb = VK_NULL_HANDLE;
+            VkDeviceSize so = 0, sav = 0;
+            if (out_shadow_span(addr, bytes, &sb, &so, &sav, ta, storage)) {
+                can_forward = make_buffer_view(sb, so, bytes, vfmt) != VK_NULL_HANDLE;
+            } else if (out_servable(addr, bytes, ta, storage)) {
+                const MirrorSpan ms = mirror_span(addr, bytes);
+                if (ms.buf) can_forward = make_buffer_view(ms.buf, ms.offset, bytes, vfmt) != VK_NULL_HANDLE;
+            }
+        }
+        if (!can_forward) {
+            compute_out_guard(addr, bytes, storage ? kOutStorageXfb : kOutDrawBuffer);
+            flushed = true;
+        }
+    }
+    return flushed;
 }
 
 // Ops after which the pending results may stay in the pool copy: state that touches no memory, barriers (the copies carry their own),
@@ -2074,22 +2173,26 @@ bool compute_out_may_wait(Op op) {
     return op < Op::DrawArrays && op != Op::SetRenderEnable && op != Op::SetRenderTargets;
 }
 
-// A buffer a draw reads: results it shares a page with go back first, unless the draw binds the pool copy for it (vertex, index and aligned
-// uniform buffers whose pages are all current there, resolve_read).
-void out_draw_read(uint64_t addr, uint64_t size, bool copy_ok, int why) {
+// A buffer a draw reads: results it shares a page with go back first, unless the draw binds the pool copy or a held shadow for it.
+void out_draw_read(uint64_t addr, uint64_t size, bool copy_ok, int why, VkDeviceSize align = 1, bool require_exact_shadow = false) {
     if (!addr) return;
     if (!size) size = 65536;
     if (!out_overlaps(addr, size)) return;
-    if (copy_ok && out_servable(addr, size)) return;
+    if (copy_ok && out_servable(addr, size, align, require_exact_shadow)) return;
     compute_out_guard(addr, size, why);
 }
 
-// The buffer for [addr, +size) that a command reads through a plain buffer binding (storage buffers, indirect arguments, copy sources): the
-// pool copy when it holds a compute result there and is current for the whole range, else the pool, after the results there went back
-// (flush: false inside a pass, where out_before_op has done that already).
-BufRef held_or_pool(uint64_t addr, uint64_t size, int why, bool flush) {
+// The buffer for [addr, +size) that a command reads through a plain buffer binding (storage buffers, indirect arguments, copy sources): a
+// held compute shadow or the pool copy when it holds a compute result there and is current for the whole range, else the pool, after the
+// results there went back (flush: false inside a pass, where out_before_op has done that already).
+BufRef held_or_pool(uint64_t addr, uint64_t size, int why, bool flush, VkDeviceSize align = 1) {
     if (size && out_overlaps(addr, size)) {
-        if (out_lazy() && out_servable(addr, size)) {
+        VkBuffer sb = VK_NULL_HANDLE;
+        VkDeviceSize so = 0, sav = 0;
+        if (out_shadow_span(addr, size, &sb, &so, &sav, align)) {
+            return BufRef{sb, so, sav, true};
+        }
+        if (out_lazy() && out_servable(addr, size, align)) {
             const MirrorSpan ms = mirror_span(addr, size);
             BufRef r = resolve_buffer(addr, size);
             if (ms.buf && r.ok) {
@@ -2162,12 +2265,13 @@ void out_dirty_clear() {
     for (int i = 0; i < g_out_dirty_n; ++i) g_out_dirty[g_out_dirty_list[i]] = 0;
     g_out_dirty_n = 0;
 }
-void out_draw_read_slot(OutSlot& m, const GState::Bind& b, bool copy_ok, int why, uint64_t gen, const OutOverlapSnap*& snap) {
+void out_draw_read_slot(OutSlot& m, const GState::Bind& b, bool copy_ok, int why, uint64_t gen, const OutOverlapSnap*& snap,
+                        VkDeviceSize align = 1, bool require_exact_shadow = false) {
     if (!b.addr) return;
     const uint64_t sz = b.size ? b.size : 65536;
     if (m.gen != ~0ull && m.addr == b.addr && m.size == b.size &&
         (m.gen == gen || (!m.servable && out_clear_since(b.addr, sz, m.gen)))) {   // clear then, and nothing held there was added since
-        if (rt_check()) chk(!out_overlaps(b.addr, sz) || (m.servable && copy_ok && out_servable(b.addr, sz)), "out memo");
+        if (rt_check()) chk(!out_overlaps(b.addr, sz) || (m.servable && copy_ok && out_servable(b.addr, sz, align, require_exact_shadow)), "out memo");
         m.gen = gen;
         return;
     }
@@ -2179,7 +2283,7 @@ void out_draw_read_slot(OutSlot& m, const GState::Bind& b, bool copy_ok, int why
         m.servable = false;
         return;
     }
-    if (copy_ok && out_servable(b.addr, sz)) {
+    if (copy_ok && out_servable(b.addr, sz, align, require_exact_shadow)) {
         m.addr = b.addr;
         m.size = b.size;
         m.gen = gen;
@@ -2215,22 +2319,29 @@ void out_masks_check() {
 }
 
 // One slot of out_draw_bindings by index (the same order as its full pass).
-void out_check_slot(int idx, uint64_t gen, VkDeviceSize ua, const OutOverlapSnap*& snap) {
+void out_check_slot(int idx, uint64_t gen, VkDeviceSize ua, VkDeviceSize sa, const OutOverlapSnap*& snap) {
     const GState::Bind* b;
     bool copy_ok;
     int why;
+    VkDeviceSize align = 1;
+    bool require_exact_shadow = false;
     if (idx < 16) {
         b = &S.vtx[idx], copy_ok = true, why = kOutDrawBuffer;
     } else if (idx < 16 + kCompute * 32) {
         const int st = (idx - 16) / 32, j = (idx - 16) % 32;
         if (!S.stage[st]) return;                   // as the full pass: an inactive stage's slots are not read by the draw
-        if (j < 16) b = &S.ubo[st][j], copy_ok = ua && ((ua & (ua - 1)) == 0 ? (b->addr & (ua - 1)) == 0 : (b->addr % ua) == 0), why = kOutDrawBuffer;
-        else b = &S.ssbo[st][j - 16], copy_ok = true, why = kOutStorageXfb;
+        if (j < 16) {
+            b = &S.ubo[st][j], copy_ok = ua && ((ua & (ua - 1)) == 0 ? (b->addr & (ua - 1)) == 0 : (b->addr % ua) == 0), why = kOutDrawBuffer, align = ua;
+        } else {
+            const int k = j - 16;
+            b = &S.ssbo[st][k], copy_ok = true, why = kOutStorageXfb, align = sa;
+            require_exact_shadow = !gfx_ssbo_readonly_on() || (((S.stage[st]->written_ssbo_mask >> k) & 1u) != 0);
+        }
     } else {
         b = &S.xfb[idx - 16 - kCompute * 32], copy_ok = false, why = kOutStorageXfb;
     }
     OutSlot& m = g_out_slot[idx];
-    out_draw_read_slot(m, *b, copy_ok, why, gen, snap);
+    out_draw_read_slot(m, *b, copy_ok, why, gen, snap, align, require_exact_shadow);
     if (b->addr && m.gen == ~0ull) {
         g_out_unmemo = true;
         out_held_note(idx, m, b->addr);
@@ -2240,6 +2351,9 @@ void out_check_slot(int idx, uint64_t gen, VkDeviceSize ua, const OutOverlapSnap
 // The reads of a draw's bound buffers (out_before_op).
 const OutOverlapSnap* out_draw_bindings() {
     static const bool memo_on_v = out_memo_on();
+    static const VkDeviceSize ua = device().properties().limits.minUniformBufferOffsetAlignment;
+    static const VkDeviceSize sa = device().properties().limits.minStorageBufferOffsetAlignment;
+    const bool ro_ssbo = gfx_ssbo_readonly_on();
     if (memo_on_v) {
         const OutOverlapSnap* snap = out_overlap_snap();
         if (!snap) return nullptr;
@@ -2263,7 +2377,6 @@ const OutOverlapSnap* out_draw_bindings() {
                 g_out_servable_n = 0;
             }
         }
-        static const VkDeviceSize ua = device().properties().limits.minUniformBufferOffsetAlignment;
         static const bool dirty_on_v = out_memo_dirty_on();
         const bool held_path = out_memo_held_on() && g_out_held_ok;
         if (dirty_on_v && !g_out_all && !g_out_unmemo && g_out_dirty_n == 0 && gen == g_out_last_gen) {
@@ -2283,19 +2396,26 @@ const OutOverlapSnap* out_draw_bindings() {
             if (pn) std::memcpy(prev, g_out_held_list, static_cast<size_t>(pn) * sizeof prev[0]);
             g_out_held_n = 0;
             g_out_unmemo = false;
-            for (int i = 0; i < g_out_dirty_n; ++i) out_check_slot(g_out_dirty_list[i], gen, ua, snap);
-            for (int i = 0; i < pn; ++i) if (!g_out_dirty[prev[i]]) out_check_slot(prev[i], gen, ua, snap);
+            for (int i = 0; i < g_out_dirty_n; ++i) out_check_slot(g_out_dirty_list[i], gen, ua, sa, snap);
+            for (int i = 0; i < pn; ++i) if (!g_out_dirty[prev[i]]) out_check_slot(prev[i], gen, ua, sa, snap);
             if (rt_check()) {     // [nvn] rt_check: a slot the fast path skipped must have nothing held in its range
                 uint8_t was_held[kOutSlots] = {};
                 for (int i = 0; i < pn; ++i) was_held[prev[i]] = 1;
                 for (int idx = 0; idx < kOutSlots; ++idx) {
                     if (g_out_dirty[idx] || was_held[idx]) continue;
-                    const GState::Bind* b = idx < 16 ? &S.vtx[idx] : idx >= 16 + kCompute * 32 ? &S.xfb[idx - 16 - kCompute * 32]
-                                          : !S.stage[(idx - 16) / 32] ? nullptr : (idx - 16) % 32 < 16 ? &S.ubo[(idx - 16) / 32][(idx - 16) % 32]
-                                                                                                        : &S.ssbo[(idx - 16) / 32][(idx - 16) % 32 - 16];
+                    const GState::Bind* b = nullptr;
+                    VkDeviceSize align = 1;
+                    bool req_exact = false;
+                    if (idx < 16) b = &S.vtx[idx];
+                    else if (idx >= 16 + kCompute * 32) b = &S.xfb[idx - 16 - kCompute * 32];
+                    else if (S.stage[(idx - 16) / 32]) {
+                        const int st = (idx - 16) / 32, j = (idx - 16) % 32;
+                        if (j < 16) { b = &S.ubo[st][j]; align = ua; }
+                        else { b = &S.ssbo[st][j - 16]; align = sa; req_exact = !ro_ssbo || (((S.stage[st]->written_ssbo_mask >> (j - 16)) & 1u) != 0); }
+                    }
                     if (b && b->addr) {
                         const uint64_t sz = b->size ? b->size : 65536;
-                        chk(!out_overlaps(b->addr, sz) || (g_out_slot[idx].servable && out_servable(b->addr, sz)), "out memo dirty");
+                        chk(!out_overlaps(b->addr, sz) || (g_out_slot[idx].servable && out_servable(b->addr, sz, align, req_exact)), "out memo dirty");
                     }
                 }
             }
@@ -2322,16 +2442,18 @@ const OutOverlapSnap* out_draw_bindings() {
             for (int st = 0; st < kCompute; ++st) {
                 if (!S.stage[st]) continue;
                 OutSlot* ms = m0 + 16 + st * 32;
+                const uint16_t wr_mask = S.stage[st]->written_ssbo_mask;
                 for (uint32_t mk = S.ubo_mask[st]; mk; mk &= mk - 1) {
                     const unsigned k = static_cast<unsigned>(std::countr_zero(mk));
                     const GState::Bind& b = S.ubo[st][k];
-                    out_draw_read_slot(ms[k], b, ua && ((ua & (ua - 1)) == 0 ? (b.addr & (ua - 1)) == 0 : (b.addr % ua) == 0), kOutDrawBuffer, gen, snap);
+                    out_draw_read_slot(ms[k], b, ua && ((ua & (ua - 1)) == 0 ? (b.addr & (ua - 1)) == 0 : (b.addr % ua) == 0), kOutDrawBuffer, gen, snap, ua);
                     g_out_unmemo |= ms[k].gen == ~0ull;
                     out_held_note(16 + st * 32 + static_cast<int>(k), ms[k], b.addr);
                 }
                 for (uint32_t mk = S.ssbo_mask[st]; mk; mk &= mk - 1) {
                     const unsigned k = static_cast<unsigned>(std::countr_zero(mk));
-                    out_draw_read_slot(ms[16 + k], S.ssbo[st][k], true, kOutStorageXfb, gen, snap);
+                    const bool req_exact = !ro_ssbo || (((wr_mask >> k) & 1u) != 0);
+                    out_draw_read_slot(ms[16 + k], S.ssbo[st][k], true, kOutStorageXfb, gen, snap, sa, req_exact);
                     g_out_unmemo |= ms[16 + k].gen == ~0ull;
                     out_held_note(16 + st * 32 + 16 + static_cast<int>(k), ms[16 + k], S.ssbo[st][k].addr);
                 }
@@ -2349,8 +2471,15 @@ const OutOverlapSnap* out_draw_bindings() {
             for (const GState::Bind& b : S.vtx) { out_draw_read_slot(*m, b, true, kOutDrawBuffer, gen, snap); g_out_unmemo |= b.addr && m->gen == ~0ull; ++m; }
             for (int st = 0; st < kCompute; ++st) {
                 if (!S.stage[st]) { m += 32; continue; }
-                for (const GState::Bind& b : S.ubo[st]) { out_draw_read_slot(*m, b, ua && (b.addr % ua) == 0, kOutDrawBuffer, gen, snap); g_out_unmemo |= b.addr && m->gen == ~0ull; ++m; }
-                for (const GState::Bind& b : S.ssbo[st]) { out_draw_read_slot(*m, b, true, kOutStorageXfb, gen, snap); g_out_unmemo |= b.addr && m->gen == ~0ull; ++m; }
+                const uint16_t wr_mask = S.stage[st]->written_ssbo_mask;
+                for (const GState::Bind& b : S.ubo[st]) { out_draw_read_slot(*m, b, ua && (b.addr % ua) == 0, kOutDrawBuffer, gen, snap, ua); g_out_unmemo |= b.addr && m->gen == ~0ull; ++m; }
+                for (int k = 0; k < 16; ++k) {
+                    const GState::Bind& b = S.ssbo[st][k];
+                    const bool req_exact = !ro_ssbo || (((wr_mask >> k) & 1u) != 0);
+                    out_draw_read_slot(*m, b, true, kOutStorageXfb, gen, snap, sa, req_exact);
+                    g_out_unmemo |= b.addr && m->gen == ~0ull;
+                    ++m;
+                }
             }
             for (const GState::Bind& b : S.xfb) { out_draw_read_slot(*m, b, false, kOutStorageXfb, gen, snap); g_out_unmemo |= b.addr && m->gen == ~0ull; ++m; }
         }
@@ -2361,11 +2490,15 @@ const OutOverlapSnap* out_draw_bindings() {
         return snap;
     }
     for (const GState::Bind& b : S.vtx) out_draw_read(b.addr, b.size, true, kOutDrawBuffer);
-    const VkDeviceSize ualign = device().properties().limits.minUniformBufferOffsetAlignment;
     for (int st = 0; st < kCompute; ++st) {
         if (!S.stage[st]) continue;
-        for (const GState::Bind& b : S.ubo[st]) out_draw_read(b.addr, b.size, ualign && (b.addr % ualign) == 0, kOutDrawBuffer);
-        for (const GState::Bind& b : S.ssbo[st]) out_draw_read(b.addr, b.size, true, kOutStorageXfb);   // bound from the copy (build_set)
+        const uint16_t wr_mask = S.stage[st]->written_ssbo_mask;
+        for (const GState::Bind& b : S.ubo[st]) out_draw_read(b.addr, b.size, ua && (b.addr % ua) == 0, kOutDrawBuffer, ua);
+        for (int k = 0; k < 16; ++k) {
+            const GState::Bind& b = S.ssbo[st][k];
+            const bool req_exact = !ro_ssbo || (((wr_mask >> k) & 1u) != 0);
+            out_draw_read(b.addr, b.size, true, kOutStorageXfb, sa, req_exact);   // bound from the copy/shadow (build_set)
+        }
     }
     for (const GState::Bind& b : S.xfb) out_draw_read(b.addr, b.size, false, kOutStorageXfb);
     return out_overlap_snap();
@@ -2424,7 +2557,7 @@ void out_before_op(const RecordReader& r) {
                 const uint32_t isz = index_size_bytes(static_cast<int>(p.type));
                 const uint64_t ib_bytes = static_cast<uint64_t>(p.count) * (isz ? isz : 4);
                 if (p.index_address && out_snap_overlaps(*snap, p.index_address, ib_bytes ? ib_bytes : 65536))
-                    out_draw_read(p.index_address, ib_bytes, true, kOutDrawBuffer);
+                    out_draw_read(p.index_address, ib_bytes, true, kOutDrawBuffer, 4);
             }
             return;
         }
@@ -2435,8 +2568,8 @@ void out_before_op(const RecordReader& r) {
             const uint64_t cmd = indexed ? 20 : 16;
             const uint64_t stride = p.stride ? static_cast<uint64_t>(p.stride) : cmd;
             const uint64_t n = p.multi && p.count_address ? std::max<uint64_t>(1, p.max_count) : 1;
-            out_draw_read(p.indirect_address, stride * (n - 1) + cmd, true, kOutIndirect);   // do_draw_indirect binds the copy for them
-            if (p.multi && p.count_address) out_draw_read(p.count_address, 4, true, kOutIndirect);
+            out_draw_read(p.indirect_address, stride * (n - 1) + cmd, true, kOutIndirect, 4);   // do_draw_indirect binds the copy/shadow for them
+            if (p.multi && p.count_address) out_draw_read(p.count_address, 4, true, kOutIndirect, 4);
             if (indexed) compute_out_guard(p.index_address, indirect_index_span(p), kOutIndirect);   // the draw binds the pool for its indices
             return;
         }
@@ -2474,8 +2607,80 @@ void out_before_op(const RecordReader& r) {
 
 void sh_barrier_once() {
     if (g_sh_barrier) return;
-    memory_barrier(F->cb);       // earlier writes to these ranges (any command) before the copies read them
+    // Earlier writes to these ranges (host or shadow) must complete before COPY reads/writes them.
+    // Narrow dst=COPY avoids stalling unrelated compute/graphics work and keeps tracked dispatch barriers intact.
+    scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                   VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_COPY_BIT,
+                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     g_sh_barrier = true;
+}
+
+void shadows_invalidate_range(uint64_t addr, uint64_t size, VkBuffer skip_shadow) {
+    if (g_shadows.empty() || !size) return;
+    for (auto& kv : g_shadows) {
+        Shadow& sh = kv.second;
+        if (!sh.buf || sh.buf.buffer == skip_shadow) continue;
+        if (!shadow_bytes_overlap(sh.addr, sh.size, addr, size)) continue;
+        sh.sub_valid = false;
+        if (sh.page_count && !sh.copied_pages.empty() && sh.pool_base) {
+            const uint64_t w_lo = addr >= sh.pool_base ? (addr - sh.pool_base) / 4096 : 0;
+            const uint64_t w_end_addr = size >= UINT64_MAX - addr ? UINT64_MAX : addr + size;
+            const uint64_t w_hi = w_end_addr > sh.pool_base ? (w_end_addr - 1 - sh.pool_base) / 4096 + 1 : 0;
+            const uint64_t a = std::max(sh.first_page, w_lo);
+            const uint64_t b = std::min(sh.first_page + sh.page_count, w_hi);
+            for (uint64_t p = a; p < b; ++p) {
+                const uint64_t rel = p - sh.first_page;
+                sh.copied_pages[static_cast<size_t>(rel >> 6)] &= ~(uint64_t{1} << (rel & 63));
+            }
+            sh.persist_watch = false;
+        }
+    }
+}
+
+// Ensures g_shadow_vram_bytes + need_bytes <= compute_shadow_max_bytes() by LRU-evicting idle shadows.
+bool shadow_evict_for(VkDeviceSize need_bytes) {
+    const uint64_t cap = compute_shadow_max_bytes();
+    if (!cap) return true;
+    if (need_bytes > cap) return false;
+    if (g_shadow_vram_bytes <= cap - need_bytes) return true;
+    auto in_cur_dispatch = [](VkBuffer b) {
+        for (const ShadowUse& u : g_shadow_uses)
+            if (u.buf == b) return true;
+        return false;
+    };
+    std::vector<ShadowEvictItem> items;
+    std::vector<ShadowKey> victims;
+    for (int pass = 0; pass < 2; ++pass) {
+        items.clear();
+        items.reserve(g_shadows.size());
+        for (const auto& kv : g_shadows) {
+            const Shadow& sh = kv.second;
+            if (!sh.buf) continue;
+            const bool pinned = in_cur_dispatch(sh.buf.buffer) || (pass == 0 && out_uses_buffer_live(sh.buf.buffer));
+            items.push_back(ShadowEvictItem{kv.first, sh.size, sh.last, pinned});
+        }
+        plan_shadow_evictions(g_shadow_vram_bytes, cap, need_bytes, items, victims);
+        for (const ShadowKey& k : victims) {
+            const auto it = g_shadows.find(k);
+            if (it == g_shadows.end() || !it->second.buf) continue;
+            Shadow& sh = it->second;
+            if (out_uses_buffer_live(sh.buf.buffer)) {
+                if (pass == 0) continue;
+                out_flush(F->cb, sh.addr, sh.size, kOutOther);
+                if (out_uses_buffer_live(sh.buf.buffer)) continue;   // guarded entry still retiring: skip until next submit
+            }
+            gfx::Buffer old = sh.buf;
+            forget_buffer_views(old.buffer);
+            defer_destroy([old]() mutable { device().destroy_buffer(old); });
+            g_shadow_vram_bytes -= std::min<uint64_t>(g_shadow_vram_bytes, sh.size);
+            g_shadows.erase(it);
+            ++g_sh_evicted;
+            if (g_shadow_vram_bytes <= cap - need_bytes) return true;
+        }
+        if (g_shadow_vram_bytes <= cap - need_bytes) return true;
+    }
+    return g_shadow_vram_bytes <= cap - need_bytes;
 }
 
 // The buffer a dispatch binds for [addr, addr + size): the pool copy, the shadow (its copy-in recorded now), or `host` when it cannot have
@@ -2484,7 +2689,7 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
     if (!g_shadowing || !host.ok || size == 0) return host;
     auto use_host = [&]() -> BufRef {
         // Record host-direct ranges too so a later overlapping binding in the same dispatch does not shadow over them and clobber writes.
-        g_shadow_uses.push_back({addr, size, host, host.buffer, host.offset, false, false, MirrorSpan{}, true});
+        g_shadow_uses.push_back({addr, size, host, host.buffer, host.offset, false, false, MirrorSpan{}, true, false, false, false});
         return host;
     };
     for (ShadowUse& u : g_shadow_uses) {
@@ -2499,34 +2704,49 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
             return use_host();
         }
     }
-    // a result an earlier dispatch left in the pool copy: this dispatch binds it there again (the pages are not valid for the tracker
-    // until the result goes back, so mirror_span would not say so)
+    // a result an earlier dispatch left in the pool copy or a coalesced shadow: this dispatch binds it there again (the pages are not valid
+    // for the tracker until the result goes back, so mirror_span would not say so)
     {
         VkBuffer ob = VK_NULL_HANDLE;
         VkDeviceSize oo = 0;
-        if (out_exact(addr, size, &ob, &oo)) {
+        bool from_sh = false;
+        bool has_watch = false;
+        if (out_exact(addr, size, &ob, &oo, &from_sh, &has_watch)) {
             ++g_sh_uses;
-            ++g_sh_direct;
-            g_shadow_uses.push_back({addr, size, host, ob, oo, writes, true, MirrorSpan{ob, oo, true}});
+            if (from_sh) {
+                ++g_sh_reused;
+                const auto it = g_shadows.find(ShadowKey{addr, size});
+                if (it != g_shadows.end() && it->second.buf.buffer == ob) it->second.last = F->serial;
+                g_shadow_uses.push_back({addr, size, host, ob, oo, writes, false, MirrorSpan{}, false, true, has_watch, true});
+            } else {
+                ++g_sh_direct;
+                g_shadow_uses.push_back({addr, size, host, ob, oo, writes, true, MirrorSpan{ob, oo, true}, false, false, false, false});
+            }
             BufRef r = host; r.buffer = ob; r.offset = oo; r.avail = size;
             return r;
         }
     }
     if (!out_lazy()) compute_out_guard(addr, size, kOutDispatch);
     if (size > kShadowMax) { compute_out_guard(addr, size, kOutDispatch); return use_host(); }
-    const MirrorSpan ms = mirror_span(addr, size);    // pages holding a compute result count as current there (compute_out_lazy)
+    MirrorSpan ms = mirror_span(addr, size);    // pages holding a compute result count as current there (compute_out_lazy)
     if (ms.buf && compute_direct_on()) {
+        // If a newly-available mirror chunk overlaps any held shadow (page-granular), flush those shadows to the pool
+        // first so mirror_fill never copies stale host bytes (or uses m.tv over guarded shadow pages).
+        if (out_has_shadows() && out_flush_shadows(F->cb, addr, size, kOutDispatch)) {
+            ms = mirror_span(addr, size);
+        }
         bool ok = ms.valid;
         if (!ok) {
             uint64_t filled = 0;
-            ok = mirror_fill(F->cb, addr, size, &filled, &g_sh_barrier);   // barrier only emitted if mirror_fill actually records copies
+            const bool allow_hot_tv = atomic || size >= compute_shadow_min_bytes();
+            ok = mirror_fill(F->cb, addr, size, &filled, &g_sh_barrier, allow_hot_tv);   // barrier only emitted if mirror_fill actually records copies
             if (filled) { g_sh_copied = true; g_sh_bytes_fill += filled; }
             if (ok) ++g_sh_direct_filled;
         }
         if (ok) {
             ++g_sh_uses;
             ++g_sh_direct;
-            g_shadow_uses.push_back({addr, size, host, ms.buf, ms.offset, writes, true, ms});
+            g_shadow_uses.push_back({addr, size, host, ms.buf, ms.offset, writes, true, ms, false, false, false, false});
             BufRef r = host; r.buffer = ms.buf; r.offset = ms.offset; r.avail = size;
             return r;
         }
@@ -2536,30 +2756,90 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
         ++g_sh_small_skipped;
         return use_host();
     }
-    const uint64_t key = addr ^ (static_cast<uint64_t>(size) << 40) ^ (static_cast<uint64_t>(size) >> 24);
-    Shadow& sh = g_shadows[key];
-    if (!sh.buf || sh.size != size) {
-        if (sh.buf) { gfx::Buffer old = sh.buf; forget_buffer_views(old.buffer); defer_destroy([old]() mutable { device().destroy_buffer(old); }); sh.buf = gfx::Buffer{}; }
-        const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-                                         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        if (device().create_buffer(size, usage, gfx::MemoryUse::GpuOnly, &sh.buf, "nvn compute shadow") != VK_SUCCESS) {
-            sh.buf = gfx::Buffer{};
-            g_shadows.erase(key);
+    const bool coalesce = compute_shadow_coalesce_on();
+    const ShadowKey key{addr, size};
+    auto it = g_shadows.find(key);
+    if (it == g_shadows.end() || !it->second.buf) {
+        if (!shadow_evict_for(size)) {
             return use_host();
         }
-        sh.size = size;
+        gfx::Buffer nb;
+        const VkBufferUsageFlags usage = coalesce ? kShadowCoalesceUsage : kShadowLegacyUsage;
+        if (device().create_buffer(size, usage, gfx::MemoryUse::GpuOnly, &nb, "nvn compute shadow") != VK_SUCCESS) {
+            return use_host();
+        }
+        Shadow& created = g_shadows[key];
+        created.buf = nb;
+        created.addr = addr;
+        created.size = size;
+        created.sub_valid = false;
+        created.persist_watch = false;
+        created.pool_base = 0;
+        created.first_page = 0;
+        created.page_count = 0;
+        created.copied_pages.clear();
+        g_shadow_vram_bytes += size;
+        it = g_shadows.find(key);
     }
+    Shadow& sh = it->second;
     sh.last = F->serial;
-    sh_barrier_once();
-    // The device-local pool copy, when it holds the range, is the cheap source (video memory to video memory instead of over PCIe); after a
-    // dispatch that writes the range, the result goes to both, so the next dispatch finds the copy valid again (mirror_span_written).
     ++g_sh_uses;
     if (!ms.buf) ++g_sh_no_span;
-    if (ms.valid) { ++g_sh_from_mirror; g_sh_bytes_mirror += size; } else g_sh_bytes_pool += size;
-    VkBufferCopy c = {ms.valid ? ms.offset : host.offset, 0, size};
-    vkCmdCopyBuffer(F->cb, ms.valid ? ms.buf : host.buffer, sh.buf.buffer, 1, &c);
-    g_sh_copied = true;
-    g_shadow_uses.push_back({addr, size, host, sh.buf.buffer, 0, writes, false, ms});
+    bool allow_watch = false;
+    if (coalesce && sh.sub_valid) {
+        // Layer 1: already copied into sh.buf in this submission (no intervening write): reuse with 0 copy-in.
+        ++g_sh_reused;
+        allow_watch = sh.persist_watch;
+    } else if (coalesce && compute_shadow_persist_on() && !ms.buf) {
+        // Layer 2: persistent write-watched shadow on viewed pools without a mirror chunk (e.g., <=4 GB Windows cards).
+        static std::vector<VkBufferCopy> copies;
+        uint64_t pbase = 0, pfirst = 0, pcount = 0;
+        bool all_armed = false;
+        if (shadow_watch_prepare(addr, size, host.offset, sh.copied_pages, copies, &pbase, &pfirst, &pcount, &all_armed)) {
+            sh.pool_base = pbase;
+            sh.first_page = pfirst;
+            sh.page_count = pcount;
+            sh.persist_watch = all_armed;
+            sh.sub_valid = true;
+            allow_watch = all_armed;
+            if (copies.empty()) {
+                ++g_sh_reused;
+            } else {
+                sh_barrier_once();
+                vkCmdCopyBuffer(F->cb, host.buffer, sh.buf.buffer, static_cast<uint32_t>(copies.size()), copies.data());
+                g_sh_copied = true;
+                uint64_t cbytes = 0;
+                for (const VkBufferCopy& cp : copies) cbytes += cp.size;
+                g_sh_bytes_pool += cbytes;
+                if (cbytes < size) {
+                    ++g_sh_partial;
+                    g_sh_bytes_partial += cbytes;
+                }
+            }
+        } else {
+            // Unviewed pool (e.g., Linux AMD direct import) or chunked mirror: full copy-in once for this submission.
+            sh.persist_watch = false;
+            sh.copied_pages.clear();
+            sh_barrier_once();
+            if (ms.valid) { ++g_sh_from_mirror; g_sh_bytes_mirror += size; } else g_sh_bytes_pool += size;
+            VkBufferCopy c = {ms.valid ? ms.offset : host.offset, 0, size};
+            vkCmdCopyBuffer(F->cb, ms.valid ? ms.buf : host.buffer, sh.buf.buffer, 1, &c);
+            g_sh_copied = true;
+            sh.sub_valid = true;
+        }
+    } else {
+        sh.persist_watch = false;
+        sh.copied_pages.clear();
+        sh_barrier_once();
+        // The device-local pool copy, when it holds the range, is the cheap source (video memory to video memory instead of over PCIe); after a
+        // dispatch that writes the range, the result goes to both, so the next dispatch finds the copy valid again (mirror_span_written).
+        if (ms.valid) { ++g_sh_from_mirror; g_sh_bytes_mirror += size; } else g_sh_bytes_pool += size;
+        VkBufferCopy c = {ms.valid ? ms.offset : host.offset, 0, size};
+        vkCmdCopyBuffer(F->cb, ms.valid ? ms.buf : host.buffer, sh.buf.buffer, 1, &c);
+        g_sh_copied = true;
+        sh.sub_valid = coalesce;
+    }
+    g_shadow_uses.push_back({addr, size, host, sh.buf.buffer, 0, writes, false, ms, false, coalesce, allow_watch, false});
     BufRef r = host;
     r.buffer = sh.buf.buffer;
     r.offset = 0;
@@ -2567,14 +2847,18 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
     return r;
 }
 
-// After the dispatch: the written shadows go back to the pool; written direct ranges wait in g_out_pending. Shadows unused for a while
-// are freed.
+// After the dispatch: written coalesced shadows and direct bindings stay in g_out (copied back once on flush / submit end / batch flush);
+// uncoalesced legacy shadows copy back immediately. Shadows unused for a while are freed.
 void shadows_after_dispatch() {
     bool any = false;
     for (const ShadowUse& u : g_shadow_uses) {
         if (u.host_direct || !u.writes) continue;
         if (u.direct) {
             if (out_add(u.addr, u.size, u.buf, u.off, u.host)) ++g_sh_merged;   // written again before it went back: one copy out for both
+            continue;
+        }
+        if (u.coalesced) {
+            if (out_add(u.addr, u.size, u.buf, u.off, u.host, true, u.allow_watch)) ++g_sh_merged;
             continue;
         }
         if (!any) { memory_barrier(F->cb); any = true; }
@@ -2592,17 +2876,26 @@ void shadows_after_dispatch() {
     static uint64_t last_sweep = 0;
     if (F->serial - last_sweep > 600) {
         last_sweep = F->serial;
-        NXLOG_I("nvn.replay", "compute shadows: %llu bound (%llu from the pool copy, %llu with no copy), in from the copy %llu MiB, in from the pool %llu MiB, out %llu MiB; "
+        NXLOG_I("nvn.replay", "compute shadows: %llu bound (%llu from the pool copy, %llu with no copy, %llu reused, %llu partial %llu MiB), in from the copy %llu MiB, in from the pool %llu MiB, out %llu MiB (live %zu, %llu MiB, evicted %llu); "
                 "direct to the pool copy %llu (%llu after filling pages, in %llu MiB, out %llu MiB in %llu flushes, %llu writes merged); small direct-host %llu, read-only SSBOs %llu",
-                (unsigned long long)g_sh_uses, (unsigned long long)g_sh_from_mirror, (unsigned long long)g_sh_no_span, (unsigned long long)(g_sh_bytes_mirror >> 20),
-                (unsigned long long)(g_sh_bytes_pool >> 20), (unsigned long long)(g_sh_bytes_out >> 20), (unsigned long long)g_sh_direct,
-                (unsigned long long)g_sh_direct_filled, (unsigned long long)(g_sh_bytes_fill >> 20), (unsigned long long)(out_bytes_total() >> 20),
-                (unsigned long long)g_sh_flushes, (unsigned long long)g_sh_merged, (unsigned long long)g_sh_small_skipped, (unsigned long long)g_sh_ro_skipped);
+                (unsigned long long)g_sh_uses, (unsigned long long)g_sh_from_mirror, (unsigned long long)g_sh_no_span,
+                (unsigned long long)g_sh_reused, (unsigned long long)g_sh_partial, (unsigned long long)(g_sh_bytes_partial >> 20),
+                (unsigned long long)(g_sh_bytes_mirror >> 20), (unsigned long long)(g_sh_bytes_pool >> 20), (unsigned long long)(g_sh_bytes_out >> 20),
+                g_shadows.size(), (unsigned long long)(g_shadow_vram_bytes >> 20), (unsigned long long)g_sh_evicted,
+                (unsigned long long)g_sh_direct, (unsigned long long)g_sh_direct_filled, (unsigned long long)(g_sh_bytes_fill >> 20),
+                (unsigned long long)(out_bytes_total() >> 20), (unsigned long long)g_sh_flushes, (unsigned long long)g_sh_merged,
+                (unsigned long long)g_sh_small_skipped, (unsigned long long)g_sh_ro_skipped);
         for (auto it = g_shadows.begin(); it != g_shadows.end();) {
             if (F->serial - it->second.last > 600) {
-                gfx::Buffer old = it->second.buf;
+                Shadow& sh = it->second;
+                if (out_uses_buffer_live(sh.buf.buffer)) {
+                    out_flush(F->cb, sh.addr, sh.size, kOutOther);
+                    if (out_uses_buffer_live(sh.buf.buffer)) { ++it; continue; }   // guarded entry still retiring
+                }
+                gfx::Buffer old = sh.buf;
                 forget_buffer_views(old.buffer);
                 defer_destroy([old]() mutable { device().destroy_buffer(old); });
+                g_shadow_vram_bytes -= std::min<uint64_t>(g_shadow_vram_bytes, sh.size);
                 it = g_shadows.erase(it);
             } else {
                 ++it;
@@ -2746,7 +3039,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         const GState::Bind& bind = S.ubo[d.nvn_stage][idx];
                         if (d.nvn_stage == kCompute || !out_lazy()) {                   // draws: checked before the op (out_before_op)
                             const VkDeviceSize ua = device().properties().limits.minUniformBufferOffsetAlignment;
-                            out_draw_read(bind.addr, bind.size ? bind.size : 65536, ua && (bind.addr % ua) == 0, kOutDrawBuffer);   // resolve_read serves the copy
+                            out_draw_read(bind.addr, bind.size ? bind.size : 65536, ua && (bind.addr % ua) == 0, kOutDrawBuffer, ua);   // resolve_read serves the copy/shadow
                         }
                         BufRef br = resolve_read(bind.addr, bind.size, kReadUniform);
                         const VkDeviceSize align = ubo_align;
@@ -2850,20 +3143,41 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         }
                         BufRef br = resolve_buffer(bind.addr, bind.size);
                         bi = {br.buffer, br.offset, std::min<VkDeviceSize>(bind.size ? bind.size : br.avail, br.avail)};
-                        if (!g_shadowing && br.ok && out_lazy() && out_overlaps(bind.addr, bi.range)) {   // a draw over a held compute result: the copy
-                            const BufRef hb = held_or_pool(bind.addr, bi.range, kOutStorageXfb, false);
+                        if (!g_shadowing && br.ok && out_lazy() && out_overlaps(bind.addr, bi.range)) {   // a draw over a held compute result: shadow or pool copy
+                            const bool read_only_gfx = ssbo_ro && !b.written;
+                            const VkDeviceSize sa = device().properties().limits.minStorageBufferOffsetAlignment;
+                            VkBuffer sb = VK_NULL_HANDLE;
+                            VkDeviceSize so = 0, sav = 0;
+                            if (out_shadow_span(bind.addr, bi.range, &sb, &so, &sav, sa, !read_only_gfx)) {
+                                bi.buffer = sb;
+                                bi.offset = so;
+                                if (!read_only_gfx) {
+                                    VkBuffer eb = VK_NULL_HANDLE;
+                                    VkDeviceSize eo = 0;
+                                    bool is_sh = false, has_watch = false;
+                                    const bool exact = out_exact(bind.addr, bi.range, &eb, &eo, &is_sh, &has_watch);
+                                    gpu_wrote(bind.addr, bi.range, kWriteStorage, sb);
+                                    out_add(bind.addr, bi.range, sb, so, br, true, exact && has_watch);
+                                }
+                                break;
+                            }
+                            const BufRef hb = held_or_pool(bind.addr, bi.range, kOutStorageXfb, false, sa);
                             if (hb.buffer != br.buffer) {
                                 bi.buffer = hb.buffer;
                                 bi.offset = hb.offset;
-                                gpu_wrote(bind.addr, bi.range, kWriteStorage);
-                                out_add(bind.addr, bi.range, hb.buffer, hb.offset, br);   // what the draw writes there is held like a dispatch's
+                                if (!read_only_gfx) {
+                                    gpu_wrote(bind.addr, bi.range, kWriteStorage);
+                                    out_add(bind.addr, bi.range, hb.buffer, hb.offset, br);   // what the draw writes there is held like a dispatch's
+                                }
                                 break;
                             }
                         }
                         const bool cs_ro = cs_ssbo_readonly_on() && d.nvn_stage == kCompute && !b.written;
+                        VkBuffer skip_shadow = VK_NULL_HANDLE;
                         if (g_shadowing && br.ok) {                                  // before gpu_wrote: the shadow reads the pool copy while valid
                             if (cs_ro) ++g_sh_ro_skipped;
                             const BufRef sh = shadow_of(bind.addr, bi.range, br, !cs_ro, b.atomic);
+                            if (sh.buffer != br.buffer) skip_shadow = sh.buffer;
                             bi.buffer = sh.buffer;
                             bi.offset = sh.offset;
                         }
@@ -2885,7 +3199,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         // (reflection: DescriptorBinding::written) leaves the pages valid: no GPU write is recorded, the device copies of the pool stay usable
                         // and the next draw does not have to bind again. [nvn] cs_ssbo_readonly applies the same check to compute storage buffers.
                         const bool read_only_gfx = ssbo_ro && d.nvn_stage != kCompute && !b.written;
-                        if (br.ok && !served && !read_only_gfx && !cs_ro) gpu_wrote(bind.addr, bi.range, kWriteStorage);      // a storage buffer may be written by the shader
+                        if (br.ok && !served && !read_only_gfx && !cs_ro) gpu_wrote(bind.addr, bi.range, kWriteStorage, skip_shadow);      // a storage buffer may be written by the shader
                     }
                     break;
                 }
@@ -2896,7 +3210,8 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         const GState::Bind& bind = S.ubo[d.nvn_stage][idx];
                         const BufRef br0 = resolve_buffer(bind.addr, bind.size);
                         const VkDeviceSize range = std::min<VkDeviceSize>(bind.size ? bind.size : br0.avail, br0.avail);
-                        const BufRef br = held_or_pool(bind.addr, range, kOutDispatch, true);
+                        const VkDeviceSize sa = device().properties().limits.minStorageBufferOffsetAlignment;
+                        const BufRef br = held_or_pool(bind.addr, range, kOutDispatch, true, sa);
                         bi = {br.buffer, br.offset, range};
                     }
                     break;
@@ -3043,19 +3358,46 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                 NXLOG_I(kTag, "texture %u (%s %dx%dx%d, target %d) is read as a texel buffer by %s binding %s: it gets a buffer view over its storage (%llu bytes)",
                         r.tex->id, r.tex->fmt ? r.tex->fmt->name : "?", r.tex->b.width, r.tex->b.height, r.tex->b.depth, r.tex->b.target,
                         d.shader->hash.c_str(), b.name.c_str(), static_cast<unsigned long long>(bytes));
+            VkBuffer skip_shadow = VK_NULL_HANDLE;
             if (v && g_shadowing) {                                        // before gpu_wrote: the shadow reads the pool copy while valid
                 const BufRef host = resolve_buffer(addr, bytes);
                 const BufRef sh = shadow_of(addr, bytes, host, storage, b.atomic);
                 if (sh.buffer != host.buffer)
-                    if (VkBufferView sv = make_buffer_view(sh.buffer, sh.offset, bytes, vfmt)) v = sv;   // offset: non-zero in the pool copy
+                    if (VkBufferView sv = make_buffer_view(sh.buffer, sh.offset, bytes, vfmt)) {
+                        v = sv;   // offset: non-zero in the pool copy
+                        skip_shadow = sh.buffer;
+                    }
             }
-            if (v && !g_shadowing && out_lazy() && out_overlaps(addr, bytes)) {   // a draw reads a held compute result as texels: from the copy
-                const MirrorSpan ms = out_servable(addr, bytes) ? mirror_span(addr, bytes) : MirrorSpan{};
-                VkBufferView mv = ms.buf ? make_buffer_view(ms.buf, ms.offset, bytes, vfmt) : VK_NULL_HANDLE;
+            bool did_gpu_wrote = false;
+            if (v && !g_shadowing && out_lazy() && out_overlaps(addr, bytes)) {   // a draw reads a held compute result as texels: from a shadow or the pool copy
+                const VkDeviceSize ta = device().properties().limits.minTexelBufferOffsetAlignment;
+                VkBuffer sb = VK_NULL_HANDLE;
+                VkDeviceSize so = 0, sav = 0;
+                VkBufferView mv = VK_NULL_HANDLE;
+                if (out_shadow_span(addr, bytes, &sb, &so, &sav, ta, storage)) {
+                    mv = make_buffer_view(sb, so, bytes, vfmt);
+                    if (mv && storage) {
+                        VkBuffer eb = VK_NULL_HANDLE;
+                        VkDeviceSize eo = 0;
+                        bool is_sh = false, has_watch = false;
+                        const bool exact = out_exact(addr, bytes, &eb, &eo, &is_sh, &has_watch);
+                        gpu_wrote(addr, bytes, kWriteStorage, sb);
+                        out_add(addr, bytes, sb, so, resolve_buffer(addr, bytes), true, exact && has_watch);
+                        did_gpu_wrote = true;
+                    }
+                } else if (out_servable(addr, bytes, ta, storage)) {
+                    const MirrorSpan ms = mirror_span(addr, bytes);
+                    mv = ms.buf ? make_buffer_view(ms.buf, ms.offset, bytes, vfmt) : VK_NULL_HANDLE;
+                    if (mv && storage) {
+                        gpu_wrote(addr, bytes, kWriteStorage);
+                        out_add(addr, bytes, ms.buf, ms.offset, resolve_buffer(addr, bytes));
+                        did_gpu_wrote = true;
+                    }
+                }
                 if (mv) v = mv;
                 else NVN_LOG_ONCE("out-texel", "a draw reads a compute result held in the pool copy as a texel buffer the copy cannot serve: it reads the pool");
             }
-            if (v && storage) gpu_wrote(addr, bytes, kWriteStorage);      // an image buffer may be written by the shader
+            if (v && storage && !did_gpu_wrote) gpu_wrote(addr, bytes, kWriteStorage, skip_shadow);      // an image buffer may be written by the shader
             if (!v) {
                 if (r.tex && first_time_id(3, d.shader, static_cast<uint64_t>(d.index), r.tex->id))
                     NXLOG_W(kTag, "texel buffer: texture %u (%s, target %d, %dx%dx%d, storage %llu bytes at %p) has no buffer view: shader %s binding %s (NVN slot %d, set %u binding %u)",
@@ -3891,6 +4233,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         fg_hudless_capture(*F, S.color_tex[0].get());
     }
     if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
+    if (!pl->texel_buf_bindings.empty() && out_any() && prepare_texel_buffers(*pl)) {
+        ubo_fast = false;
+        g_dirty |= kDesc;
+    }
     rs_mark(kRsFb);
     if (!ensure_pass(depth_ro_for_draw(), g_prog_writes)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)
@@ -4516,7 +4862,7 @@ void do_draw_indirect(const P_DrawIndirect& p) {
     if (indexed && isz == 1 && !noted_u8) { noted_u8 = true; NXLOG_I("nvn.replay", "replay: indirect draw with 8-bit indices (first): VK_EXT_index_type_uint8"); }
     const uint64_t cmd_size = indexed ? 20 : 16;
     const uint64_t n_cmds = p.multi && p.count_address ? std::max<uint64_t>(1, p.max_count) : 1;
-    BufRef ib = held_or_pool(p.indirect_address, (p.stride ? static_cast<uint64_t>(p.stride) : cmd_size) * (n_cmds - 1) + cmd_size, kOutIndirect, false);
+    BufRef ib = held_or_pool(p.indirect_address, (p.stride ? static_cast<uint64_t>(p.stride) : cmd_size) * (n_cmds - 1) + cmd_size, kOutIndirect, false, 4);
     if (indexed) {
         BufRef xb = resolve_buffer(p.index_address, 4);
         vkCmdBindIndexBuffer(F->cb, xb.buffer, xb.offset, vk_index_type(static_cast<int>(p.type)));
@@ -4532,7 +4878,7 @@ void do_draw_indirect(const P_DrawIndirect& p) {
         return static_cast<const uint8_t*>(hit.pool->base) + hit.offset;
     };
     if (p.multi && p.count_address) {
-        BufRef cb = held_or_pool(p.count_address, 4, kOutIndirect, false);
+        BufRef cb = held_or_pool(p.count_address, 4, kOutIndirect, false, 4);
         const uint32_t stride = static_cast<uint32_t>(p.stride ? p.stride : cmd_size);
         ckpt_args(indexed ? "idx-ind-count" : "ind-count", p.max_count, stride, static_cast<uint32_t>(p.type), 0, 0, p.indirect_address, ckpt_snap(p.count_address, 4), 1);
         if (indexed) vkCmdDrawIndexedIndirectCount(F->cb, ib.buffer, ib.offset, cb.buffer, cb.offset, p.max_count, stride);
@@ -4998,7 +5344,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     g_bound_pipeline = VK_NULL_HANDLE;
     support_for_draw(*pl, true);
-    const BufRef ind = indirect ? held_or_pool(indirect, 12, kOutIndirect, true) : BufRef{};   // arguments a dispatch wrote: from the copy
+    const BufRef ind = indirect ? held_or_pool(indirect, 12, kOutIndirect, true, 4) : BufRef{};   // arguments a dispatch wrote: from the copy/shadow
     g_shadowing = compute_shadows_on();
     g_shadow_uses.clear();
     g_sh_barrier = g_sh_copied = false;
@@ -5024,12 +5370,12 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
         mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
         mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+        mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.memoryBarrierCount = 1;
         di.pMemoryBarriers = &mb;
-        vkCmdPipelineBarrier2(F->cb, &di);     // the copies into the shadows before the dispatch reads them
+        vkCmdPipelineBarrier2(F->cb, &di);     // copies into shadows / pool copy before the dispatch (and later tracked draws) read them
         gstamp("shadow in");
     }
     cs_before_dispatch(*pl, indirect);
@@ -5275,7 +5621,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     if (t->b.target != NVN_TEXTURE_TARGET_3D && rd > 1) { c.imageSubresource.layerCount = rd; c.imageSubresource.baseArrayLayer = s.layer + static_cast<uint32_t>(std::max(0, r.z)); c.imageOffset.z = 0; c.imageExtent.depth = 1; }
     const uint64_t buf_bytes = stride * ((rh + bh - 1) / bh) * rd;
     if (!to_texture) compute_out_guard(p.address, buf_bytes, kOutBufferWrite);     // written: held results there go back first
-    BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true) : resolve_buffer(p.address, buf_bytes);
+    BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true, 16) : resolve_buffer(p.address, buf_bytes);
     c.bufferOffset = br.offset;
     if (to_texture) {
         tex_ensure_exact(t, *F);
@@ -5517,11 +5863,27 @@ void apply_bind_program(const P_BindProgram& p) {
     if (rs_on()) ++g_rs.out_prog;
     if (out_prog_dirty_on() && out_memo_dirty_on()) {
         for (int st = 0; st < kCompute; ++st) {
-            if (!(p.stages & (1u << st)) || S.stage[st] || !p.program || !p.program->stage[st]) continue;
+            if (!(p.stages & (1u << st))) continue;
+            const ShaderInfo* old_sh = S.stage[st];
+            const ShaderInfo* new_sh = p.program ? p.program->stage[st] : nullptr;
+            if (!new_sh) continue;
             const int base = 16 + st * 32;
-            for (uint32_t mk = S.ubo_mask[st]; mk; mk &= mk - 1) out_slot_changed(base + std::countr_zero(mk));
-            for (uint32_t mk = S.ssbo_mask[st]; mk; mk &= mk - 1) out_slot_changed(base + 16 + std::countr_zero(mk));
-            if (rs_on()) g_rs.out_prog_marked += std::popcount(S.ubo_mask[st]) + std::popcount(S.ssbo_mask[st]);
+            if (!old_sh) {
+                for (uint32_t mk = S.ubo_mask[st]; mk; mk &= mk - 1) out_slot_changed(base + std::countr_zero(mk));
+                for (uint32_t mk = S.ssbo_mask[st]; mk; mk &= mk - 1) out_slot_changed(base + 16 + std::countr_zero(mk));
+                if (rs_on()) g_rs.out_prog_marked += std::popcount(S.ubo_mask[st]) + std::popcount(S.ssbo_mask[st]);
+            } else {
+                const uint32_t newly_written = static_cast<uint32_t>(new_sh->written_ssbo_mask & ~old_sh->written_ssbo_mask) & S.ssbo_mask[st];
+                for (uint32_t mk = newly_written; mk; mk &= mk - 1) {
+                    const int idx = base + 16 + std::countr_zero(mk);
+                    if (g_out_slot[idx].servable) {
+                        g_out_slot[idx].gen = ~0ull;
+                        g_out_slot[idx].servable = false;
+                    }
+                    out_slot_changed(idx);
+                }
+                if (rs_on()) g_rs.out_prog_marked += std::popcount(newly_written);
+            }
         }
     } else {
         g_out_all = true;     // out_draw_bindings: the active stages may change
@@ -6281,6 +6643,62 @@ void run_list(const CmdList& list, int depth) {
 
 }  // namespace
 
+void shadows_on_cpu_writes(uint64_t pool_base, const std::vector<uint64_t>& pages) {
+    if (g_shadows.empty() || pages.empty()) return;
+    for (auto& kv : g_shadows) {
+        Shadow& sh = kv.second;
+        if (sh.pool_base != pool_base || !sh.page_count || sh.copied_pages.empty()) continue;
+        const uint64_t lo = sh.first_page;
+        const uint64_t hi = lo + sh.page_count;
+        for (uint64_t p : pages) {
+            if (p < lo || p >= hi) continue;
+            const uint64_t rel = p - lo;
+            sh.copied_pages[static_cast<size_t>(rel >> 6)] &= ~(uint64_t{1} << (rel & 63));
+            sh.sub_valid = false;
+            sh.persist_watch = false;
+        }
+    }
+}
+
+void shadows_on_pool_destroy(uint64_t pool_base, uint64_t pool_size) {
+    if (g_shadows.empty() || !pool_size) return;
+    const uint64_t pool_end = pool_size >= UINT64_MAX - pool_base ? UINT64_MAX : pool_base + pool_size;
+    for (auto it = g_shadows.begin(); it != g_shadows.end();) {
+        Shadow& sh = it->second;
+        const uint64_t sh_end = sh.size >= UINT64_MAX - sh.addr ? UINT64_MAX : sh.addr + sh.size;
+        if (sh.addr < pool_end && pool_base < sh_end) {
+            if (sh.buf) {
+                gfx::Buffer old = sh.buf;
+                forget_buffer_views(old.buffer);
+                defer_destroy([old]() mutable { device().destroy_buffer(old); });
+            }
+            g_shadow_vram_bytes -= std::min<uint64_t>(g_shadow_vram_bytes, sh.size);
+            it = g_shadows.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void shadows_on_out_rearm(uint64_t addr, uint64_t size, uint64_t pool_base, uint64_t first_whole, uint64_t end_whole) {
+    const auto it = g_shadows.find(ShadowKey{addr, size});
+    if (it == g_shadows.end()) return;
+    Shadow& sh = it->second;
+    if (sh.pool_base != pool_base || !sh.page_count || sh.copied_pages.empty()) return;
+    std::fill(sh.copied_pages.begin(), sh.copied_pages.end(), uint64_t{0});
+    if (first_whole < end_whole) {
+        const uint64_t sh_lo = sh.first_page;
+        const uint64_t sh_hi = sh.first_page + sh.page_count;
+        const uint64_t a = std::max(sh_lo, first_whole);
+        const uint64_t b = std::min(sh_hi, end_whole);
+        for (uint64_t p = a; p < b; ++p) {
+            const uint64_t rel = p - sh_lo;
+            sh.copied_pages[static_cast<size_t>(rel >> 6)] |= uint64_t{1} << (rel & 63);
+        }
+    }
+    sh.persist_watch = (first_whole == sh.first_page && end_whole == sh.first_page + sh.page_count);
+}
+
 // [diag] load_census (default on): what is alive by kind and size (game pools, their imports and mirrors, texture images, video memory), logged
 // as nvn.census lines when a load starts and 20 s after it ends (the scene has streamed in by then). Once per load: a walk of the live textures
 // and pools on the render thread, a few milliseconds. 2: also hashes the stored bytes of every CPU-filled texture to count duplicate copies
@@ -6525,10 +6943,12 @@ void replay_end_submit(Frame& f) {
     F = &f;
     cs_close();
     wm_close();
-    if (out_any()) {         // every compute result is in game memory, or held and guarded, before the submission's serial signals
+    if (out_any()) {         // every compute result is in game memory, held and guarded, or deferred in g->batch before the serial signals
         end_pass();
-        out_end_submit(F->cb, F->serial);
+        const bool batch_defer = compute_shadow_coalesce_on() && batch_defer_ok(f);
+        out_end_submit(F->cb, F->serial, batch_defer);
     }
+    for (auto& kv : g_shadows) kv.second.sub_valid = false;   // submission-scoped validity ends here (Layer 2 uses copied_pages + ww; batched writes stay in g_out)
     end_pass();
     if ((f.serial & 127) == 0 && !g_fb_clone.empty()) fb_sweep(f.serial);
     if ((f.serial & 127) == 0 && !g_vol3d.empty()) {   // 3D copies of 2D textures no submission used for kFbIdleSubmits are released
@@ -6558,6 +6978,19 @@ void replay_abort_submit() {
     g_wm_ranges.clear();
     g_cs_open = false;
     g_cs_open_set.clear();
+    g_shadow_uses.clear();
+    g_shadowing = false;
+    out_abort_serial(current_serial());
+    for (auto& kv : g_shadows) {
+        Shadow& sh = kv.second;
+        sh.sub_valid = false;
+        if (sh.persist_watch || !sh.copied_pages.empty() || sh.page_count) {
+            sh.persist_watch = false;
+            sh.copied_pages.clear();
+            sh.page_count = 0;
+            shadow_watch_invalidate(sh.addr, sh.size);
+        }
+    }
     g_xfb_began = false;
     g_pending.clear();
     g_occ_active = -1;
@@ -6610,6 +7043,7 @@ void replay_shutdown() {
         device().destroy_buffer(kv.second.buf);
     }
     g_shadows.clear();
+    g_shadow_vram_bytes = 0;
     g_set_cache.clear();
     g_fb_use.clear();
     g_fb_clone.clear();

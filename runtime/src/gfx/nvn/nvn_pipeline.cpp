@@ -829,6 +829,8 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                    (b.nvn.source == NvnSource::SamplerBinding || b.nvn.source == NvnSource::HandleInUniform || b.nvn.source == NvnSource::ImageBinding)) {
             pl.sampled_tex_bindings.push_back(static_cast<uint16_t>(bi));
             if (b.image.dim == 2 && b.nvn.source != NvnSource::ImageBinding) pl.has_3d_sampler = true;
+        } else if (d.type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || d.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            pl.texel_buf_bindings.push_back(static_cast<uint16_t>(bi));
         }
     }
     return &g_layouts.emplace(key, std::move(pl)).first->second;

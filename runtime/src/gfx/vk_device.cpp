@@ -1734,9 +1734,21 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
     vk_gauge_command_buffers().add(1);
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &bi);
+    const VkResult br = vkBeginCommandBuffer(cmd, &bi);
+    if (br != VK_SUCCESS) {
+        diag_vk_note(static_cast<int>(br), "vkBeginCommandBuffer (submit_once)", __FILE__, __LINE__);
+        vkFreeCommandBuffers(device_, impl_->once_pool, 1, &cmd);
+        vk_gauge_command_buffers().sub(1);
+        return false;
+    }
     fn(cmd);
-    vkEndCommandBuffer(cmd);
+    const VkResult er = vkEndCommandBuffer(cmd);
+    if (er != VK_SUCCESS) {
+        diag_vk_note(static_cast<int>(er), "vkEndCommandBuffer (submit_once)", __FILE__, __LINE__);
+        vkFreeCommandBuffers(device_, impl_->once_pool, 1, &cmd);
+        vk_gauge_command_buffers().sub(1);
+        return false;
+    }
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;
