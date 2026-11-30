@@ -128,6 +128,7 @@ struct Gpu {
     uint64_t submitted = 0;               // render thread: last serial recorded (handed to vkQueueSubmit2, or waiting in `batch`)
     uint64_t flushed = 0;                 // render thread: last serial handed to vkQueueSubmit2
     uint64_t unsignalled_batched_serial = 0;  // render thread: serial left unsignalled because fallback copy-back failed
+    std::chrono::steady_clock::time_point unsignalled_retry_at{};  // render thread: earliest next retry for unsignalled copy-back
     // [nvn] submit_batch: recorded submissions wait here and go to the GPU in one vkQueueSubmit2 (flush_batch). Render thread.
     std::vector<Slot*> batch;
     uint32_t batch_max = 1;
@@ -190,9 +191,10 @@ void flush_batch();   // [nvn] submit_batch, below
 void note_begin_cb(); // resets per-command-buffer barrier counter for the dispatch ring
 // submit_batch = frame: a thread waits for a serial of the batch (render thread; the batch only changes there).
 bool batch_flush_wanted() {
-    if (g->batch.empty()) return false;
     const uint64_t want = g->flush_want_serial.load();
-    return want > g->flushed && g->batch.back()->serial >= want;
+    if (!g->batch.empty()) return want > g->flushed && g->batch.back()->serial >= want;
+    return g->unsignalled_batched_serial != 0 && want > g->flushed &&
+           std::chrono::steady_clock::now() >= g->unsignalled_retry_at;
 }
 std::mutex g_install_mu;
 std::atomic<uint64_t> g_copy_inflight{0};
@@ -307,15 +309,23 @@ void render_loop() {
         std::function<void()> job;
         {
             std::unique_lock<std::mutex> lk(g->qmu);
-            if (!g->batch.empty() && (batch_flush_wanted() || (!g->frame_batch && !g->stop && g->queue.empty()))) {
+            const bool retry_unsignalled = g->unsignalled_batched_serial != 0 && !g->stop &&
+                                           std::chrono::steady_clock::now() >= g->unsignalled_retry_at;
+            if ((!g->batch.empty() && (batch_flush_wanted() || (!g->frame_batch && !g->stop && g->queue.empty()))) ||
+                retry_unsignalled) {
                 lk.unlock();
-                flush_batch();      // nothing more to record for now (or a thread waits for it): the GPU gets what there is
+                flush_batch();      // nothing more to record for now (or a thread waits for it, or retrying unsignalled copy-back)
                 lk.lock();
             }
             if (!g->stop && g->queue.empty()) {
                 nxrt::HitchTimer ht(nxrt::kHpRenderIdle);      // the hitch line: the render thread waited for the game
-                g->qcv.wait(lk, [] { return g->stop || !g->queue.empty() || batch_flush_wanted(); });
-                if (g->queue.empty() && !g->stop) continue;    // woken to flush
+                if (g->unsignalled_batched_serial) {
+                    g->qcv.wait_until(lk, g->unsignalled_retry_at,
+                                      [] { return g->stop || !g->queue.empty() || batch_flush_wanted(); });
+                } else {
+                    g->qcv.wait(lk, [] { return g->stop || !g->queue.empty() || batch_flush_wanted(); });
+                }
+                if (g->queue.empty() && !g->stop) continue;    // woken to flush or retry copy-back
             }
             if (g->queue.empty()) {   // stop requested and drained
                 lk.unlock();
@@ -433,6 +443,8 @@ void flush_batch() {
                 g->unsignalled_batched_serial = 0;
                 g->flushed = std::max(g->flushed, pending_serial);
                 g->flushed_pub.store(g->flushed);
+            } else {
+                g->unsignalled_retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
             }
         }
         return;
@@ -502,6 +514,7 @@ void flush_batch() {
             g->flushed_pub.store(serial);
         } else {
             g->unsignalled_batched_serial = std::max(g->unsignalled_batched_serial, serial);
+            g->unsignalled_retry_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
             NXLOG_E(kTag, "batched compute shadow copy-back fallback failed for serial %llu: leaving serial unsignalled",
                     static_cast<unsigned long long>(serial));
         }
@@ -577,7 +590,8 @@ namespace {
 // the render thread flushes it as soon as it is in the batch instead of with the next present (which that thread may be the one to queue).
 // renotify: wake the render thread even when the serial was asked for already (wait_serial's backstop).
 void want_flush(uint64_t serial, bool renotify = false) {
-    if (!g->frame_batch || serial <= g->flushed_pub.load()) return;
+    if (serial <= g->flushed_pub.load()) return;
+    if (!g->frame_batch && !out_has_batched()) return;
     uint64_t cur = g->flush_want_serial.load();
     do {
         if (cur >= serial) {
@@ -598,7 +612,13 @@ void wait_serial_blocking(uint64_t serial) {
     wi.semaphoreCount = 1;
     wi.pSemaphores = &g->timeline;
     wi.pValues = &serial;
-    VkResult r = vkWaitSemaphores(g->dev->device(), &wi, UINT64_MAX);
+    VkResult r = VK_SUCCESS;
+    for (;;) {
+        const bool retry_pending = on_render_thread() && g->unsignalled_batched_serial != 0 && serial > g->flushed;
+        r = vkWaitSemaphores(g->dev->device(), &wi, retry_pending ? 10'000'000ull : UINT64_MAX);
+        if (r != VK_TIMEOUT || !retry_pending) break;
+        flush_batch();
+    }
     if (r != VK_SUCCESS) {
         diag_vk_note(static_cast<int>(r), "vkWaitSemaphores (nvn blocking)", __FILE__, __LINE__);
         NXLOG_E(kTag, "vkWaitSemaphores failed (%d)", static_cast<int>(r));
