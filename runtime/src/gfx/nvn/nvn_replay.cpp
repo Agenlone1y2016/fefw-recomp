@@ -2126,6 +2126,45 @@ void compute_out_guard(uint64_t addr, uint64_t size, int why) {
     }
 }
 
+// Before opening the render pass: check every texel buffer binding (samplerBuffer / imageBuffer) of a graphics draw
+// against held compute results. If a binding overlaps a held result and cannot be forwarded cleanly to a shadow or
+// mirror VkBufferView, flush the held result back to the pool now (outside the render pass).
+bool prepare_texel_buffers(const ProgLayout& pl) {
+    if (pl.texel_buf_bindings.empty() || !out_any()) return false;
+    const VkDeviceSize ta = device().properties().limits.minTexelBufferOffsetAlignment;
+    bool flushed = false;
+    for (uint16_t bi : pl.texel_buf_bindings) {
+        const BindingDesc& d = pl.bindings[bi];
+        const DescriptorBinding& b = d.shader->refl.bindings[d.index];
+        const bool storage = d.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        const VkFormat shader_fmt = storage ? image_format_vk(b.image.format) : VK_FORMAT_UNDEFINED;
+        const int component = storage ? 0 : b.image.component == ScalarType::Float ? 1 : b.image.component == ScalarType::Sint ? 2
+                              : b.image.component == ScalarType::Uint ? 3 : 0;
+        TexResolved r_tmp;
+        const TexResolved& r = storage ? resolve_image_ref(d, r_tmp) : resolve_texture_ref(d, r_tmp);
+        uint64_t addr = 0, bytes = 0;
+        VkFormat vfmt = VK_FORMAT_UNDEFINED;
+        VkBufferView v = r.tex ? tex_buffer_view(r.tex, r.has_view ? &r.view : nullptr, component, shader_fmt, storage, &addr, &bytes, &vfmt) : VK_NULL_HANDLE;
+        if (!v || !bytes || !out_overlaps(addr, bytes)) continue;
+        bool can_forward = false;
+        if (out_lazy()) {
+            VkBuffer sb = VK_NULL_HANDLE;
+            VkDeviceSize so = 0, sav = 0;
+            if (out_shadow_span(addr, bytes, &sb, &so, &sav, ta, storage)) {
+                can_forward = make_buffer_view(sb, so, bytes, vfmt) != VK_NULL_HANDLE;
+            } else if (out_servable(addr, bytes, ta, storage)) {
+                const MirrorSpan ms = mirror_span(addr, bytes);
+                if (ms.buf) can_forward = make_buffer_view(ms.buf, ms.offset, bytes, vfmt) != VK_NULL_HANDLE;
+            }
+        }
+        if (!can_forward) {
+            compute_out_guard(addr, bytes, storage ? kOutStorageXfb : kOutDrawBuffer);
+            flushed = true;
+        }
+    }
+    return flushed;
+}
+
 // Ops after which the pending results may stay in the pool copy: state that touches no memory, barriers (the copies carry their own),
 // dispatches (they check their own ranges) and calls of other lists (their ops are checked one by one). Anything else may read the pool.
 bool compute_out_may_wait(Op op) {
@@ -2689,8 +2728,13 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
     }
     if (!out_lazy()) compute_out_guard(addr, size, kOutDispatch);
     if (size > kShadowMax) { compute_out_guard(addr, size, kOutDispatch); return use_host(); }
-    const MirrorSpan ms = mirror_span(addr, size);    // pages holding a compute result count as current there (compute_out_lazy)
+    MirrorSpan ms = mirror_span(addr, size);    // pages holding a compute result count as current there (compute_out_lazy)
     if (ms.buf && compute_direct_on()) {
+        // If a newly-available mirror chunk overlaps any held shadow (page-granular), flush those shadows to the pool
+        // first so mirror_fill never copies stale host bytes (or uses m.tv over guarded shadow pages).
+        if (out_has_shadows() && out_flush_shadows(F->cb, addr, size, kOutDispatch)) {
+            ms = mirror_span(addr, size);
+        }
         bool ok = ms.valid;
         if (!ok) {
             uint64_t filled = 0;
@@ -3324,6 +3368,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         skip_shadow = sh.buffer;
                     }
             }
+            bool did_gpu_wrote = false;
             if (v && !g_shadowing && out_lazy() && out_overlaps(addr, bytes)) {   // a draw reads a held compute result as texels: from a shadow or the pool copy
                 const VkDeviceSize ta = device().properties().limits.minTexelBufferOffsetAlignment;
                 VkBuffer sb = VK_NULL_HANDLE;
@@ -3336,18 +3381,23 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
                         VkDeviceSize eo = 0;
                         bool is_sh = false, has_watch = false;
                         const bool exact = out_exact(addr, bytes, &eb, &eo, &is_sh, &has_watch);
-                        skip_shadow = sb;
+                        gpu_wrote(addr, bytes, kWriteStorage, sb);
                         out_add(addr, bytes, sb, so, resolve_buffer(addr, bytes), true, exact && has_watch);
+                        did_gpu_wrote = true;
                     }
-                }
-                if (!mv) {
-                    const MirrorSpan ms = out_servable(addr, bytes, ta, storage) ? mirror_span(addr, bytes) : MirrorSpan{};
+                } else if (out_servable(addr, bytes, ta, storage)) {
+                    const MirrorSpan ms = mirror_span(addr, bytes);
                     mv = ms.buf ? make_buffer_view(ms.buf, ms.offset, bytes, vfmt) : VK_NULL_HANDLE;
+                    if (mv && storage) {
+                        gpu_wrote(addr, bytes, kWriteStorage);
+                        out_add(addr, bytes, ms.buf, ms.offset, resolve_buffer(addr, bytes));
+                        did_gpu_wrote = true;
+                    }
                 }
                 if (mv) v = mv;
                 else NVN_LOG_ONCE("out-texel", "a draw reads a compute result held in the pool copy as a texel buffer the copy cannot serve: it reads the pool");
             }
-            if (v && storage) gpu_wrote(addr, bytes, kWriteStorage, skip_shadow);      // an image buffer may be written by the shader
+            if (v && storage && !did_gpu_wrote) gpu_wrote(addr, bytes, kWriteStorage, skip_shadow);      // an image buffer may be written by the shader
             if (!v) {
                 if (r.tex && first_time_id(3, d.shader, static_cast<uint64_t>(d.index), r.tex->id))
                     NXLOG_W(kTag, "texel buffer: texture %u (%s, target %d, %dx%dx%d, storage %llu bytes at %p) has no buffer view: shader %s binding %s (NVN slot %d, set %u binding %u)",
@@ -4183,6 +4233,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         fg_hudless_capture(*F, S.color_tex[0].get());
     }
     if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
+    if (!pl->texel_buf_bindings.empty() && out_any() && prepare_texel_buffers(*pl)) {
+        ubo_fast = false;
+        g_dirty |= kDesc;
+    }
     rs_mark(kRsFb);
     if (!ensure_pass(depth_ro_for_draw(), g_prog_writes)) {
         // which draw, and what its targets are (the first of each vertex/fragment shader pair)

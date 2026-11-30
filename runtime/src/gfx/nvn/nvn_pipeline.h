@@ -60,6 +60,7 @@ struct ProgLayout {
     bool has_3d_sampler = false;
     std::vector<uint16_t> sampled_tex_bindings;  // COMBINED_IMAGE_SAMPLER with SamplerBinding / HandleInUniform / ImageBinding
     std::vector<uint16_t> storage_img_bindings;  // STORAGE_IMAGE
+    std::vector<uint16_t> texel_buf_bindings;    // UNIFORM_TEXEL_BUFFER / STORAGE_TEXEL_BUFFER
 };
 
 // [nvn] push_uniforms (default true): programs whose set 0 fits the device's push descriptor limit push it (ProgLayout::push_set0). False when the

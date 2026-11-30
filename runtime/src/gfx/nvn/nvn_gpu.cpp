@@ -127,6 +127,7 @@ struct Gpu {
     std::atomic<uint64_t> completed{0};
     uint64_t submitted = 0;               // render thread: last serial recorded (handed to vkQueueSubmit2, or waiting in `batch`)
     uint64_t flushed = 0;                 // render thread: last serial handed to vkQueueSubmit2
+    uint64_t unsignalled_batched_serial = 0;  // render thread: serial left unsignalled because fallback copy-back failed
     // [nvn] submit_batch: recorded submissions wait here and go to the GPU in one vkQueueSubmit2 (flush_batch). Render thread.
     std::vector<Slot*> batch;
     uint32_t batch_max = 1;
@@ -417,10 +418,29 @@ VkCommandBuffer record_batch_out_flush(Slot& s, bool* oom_fallback = nullptr) {
 // (Proton, RADV) the multi-gigabyte host-memory pool imports are user pages the kernel looks up again on each one, about 2 ms a
 // submission on a Legion Go S, so 11 submissions a frame took 20 of its 25 ms. Render thread.
 void flush_batch() {
-    if (g->batch.empty()) return;
+    if (g->batch.empty()) {
+        if (g->unsignalled_batched_serial) {
+            const uint64_t pending_serial = g->unsignalled_batched_serial;
+            uint64_t bytes = 0;
+            const bool ok = !out_has_batched() ||
+                            g->dev->submit_once([&](VkCommandBuffer ocb) { out_record_batched(ocb, &bytes); });
+            if (ok) {
+                out_commit_batched(bytes);
+                VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+                ssi.semaphore = g->timeline;
+                ssi.value = pending_serial;
+                vkSignalSemaphore(g->dev->device(), &ssi);
+                g->unsignalled_batched_serial = 0;
+                g->flushed = std::max(g->flushed, pending_serial);
+                g->flushed_pub.store(g->flushed);
+            }
+        }
+        return;
+    }
     const uint64_t serial = g->batch.back()->serial;
     bool oom_flush = false;
     VkCommandBuffer fcb = record_batch_out_flush(*g->batch.back(), &oom_flush);
+    const bool need_fallback = oom_flush && out_has_batched();
     std::vector<VkCommandBufferSubmitInfo> cbi;
     cbi.reserve(g->batch.size() + (fcb ? 1 : 0));
     for (Slot* s : g->batch) {
@@ -440,8 +460,12 @@ void flush_batch() {
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     si.commandBufferInfoCount = static_cast<uint32_t>(cbi.size());
     si.pCommandBufferInfos = cbi.data();
-    si.signalSemaphoreInfoCount = 1;
-    si.pSignalSemaphoreInfos = &sig;
+    // When recording the trailing flush CB failed, withhold the timeline signal until the submit_once copy-back completes
+    // so no CPU thread waiting on `serial` can observe or reuse host pool memory before batched shadow writes land.
+    if (!need_fallback) {
+        si.signalSemaphoreInfoCount = 1;
+        si.pSignalSemaphoreInfos = &sig;
+    }
     VkResult r;
     {
         nxrt::HitchTimer ht(nxrt::kHpRenderSubmit);
@@ -450,6 +474,8 @@ void flush_batch() {
         nxrt::hitch_phase_add(nxrt::kHpRenderLockWait, nxrt::hitch_ticks() - tl);
         r = vkQueueSubmit2(g->dev->queue(), 1, &si, VK_NULL_HANDLE);
     }
+    g->batch.clear();
+    g->ctr.submits.fetch_add(1);
     if (r != VK_SUCCESS) {
         diag_vk_note(static_cast<int>(r), "vkQueueSubmit2 (nvn batch)", __FILE__, __LINE__);
         NXLOG_E(kTag, "vkQueueSubmit2 failed (%d): the device is lost or out of memory", static_cast<int>(r));
@@ -458,17 +484,32 @@ void flush_batch() {
         ssi.semaphore = g->timeline;
         ssi.value = serial;
         vkSignalSemaphore(g->dev->device(), &ssi);
+        g->unsignalled_batched_serial = 0;
+        g->flushed = serial;
+        g->flushed_pub.store(serial);
+        return;
     }
-    g->flushed = serial;
-    g->flushed_pub.store(serial);
-    g->batch.clear();
-    g->ctr.submits.fetch_add(1);
-    if (r == VK_SUCCESS && oom_flush && out_has_batched()) {
+    if (need_fallback) {
         uint64_t bytes = 0;
         if (g->dev->submit_once([&](VkCommandBuffer ocb) { out_record_batched(ocb, &bytes); })) {
             out_commit_batched(bytes);
+            VkSemaphoreSignalInfo ssi = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+            ssi.semaphore = g->timeline;
+            ssi.value = serial;
+            vkSignalSemaphore(g->dev->device(), &ssi);
+            g->unsignalled_batched_serial = 0;
+            g->flushed = serial;
+            g->flushed_pub.store(serial);
+        } else {
+            g->unsignalled_batched_serial = std::max(g->unsignalled_batched_serial, serial);
+            NXLOG_E(kTag, "batched compute shadow copy-back fallback failed for serial %llu: leaving serial unsignalled",
+                    static_cast<unsigned long long>(serial));
         }
+        return;
     }
+    g->unsignalled_batched_serial = 0;
+    g->flushed = serial;
+    g->flushed_pub.store(serial);
 }
 
 std::atomic<uint64_t> g_splits{0};
@@ -1279,6 +1320,7 @@ void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {
         ssi.value = p.value;
         vkSignalSemaphore(g->dev->device(), &ssi);
     }
+    g->unsignalled_batched_serial = 0;
     g->flushed = p.value;
     g->flushed_pub.store(p.value);
     g->batch.clear();

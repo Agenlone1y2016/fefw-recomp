@@ -1321,6 +1321,7 @@ inline bool page_valid(const Mirror& m, uint64_t p) {
 }
 void out_register(Mirror* m);
 bool new_servable(const Mirror& m, uint64_t first, uint64_t last);
+bool out_shadow_overlaps_range(uint64_t addr, uint64_t size);
 
 inline bool range_all_valid_inline(const Mirror& m, uint64_t first, uint64_t count) {
     if (!m.valid_bits || !count || first >= m.npages || count > m.npages - first) return false;
@@ -1475,7 +1476,9 @@ void absorb_writes(Mirror& m, uint32_t now) {
 bool new_get(const Mirror& m, uint64_t p) { return (m.gpu_new[static_cast<size_t>(p >> 6)].load(std::memory_order_acquire) >> (p & 63)) & 1; }
 
 bool copyable(const Mirror& m, uint64_t i, uint32_t now) {
-    return bit_get(m.want, i) && !page_valid(m, i) && !new_get(m, i) && m.hot_until[static_cast<size_t>(i)] <= now && !mem::ww::page_banned(m.ww, i);
+    if (!bit_get(m.want, i) || page_valid(m, i) || new_get(m, i) || m.hot_until[static_cast<size_t>(i)] > now || mem::ww::page_banned(m.ww, i))
+        return false;
+    return !out_shadow_overlaps_range(reinterpret_cast<uint64_t>(m.pg->base) + i * kPageBytes, kPageBytes);
 }
 
 void log_summary(uint32_t now) {
@@ -2359,11 +2362,14 @@ void mirror_begin_submit(Frame& f, bool on) {
             cand.clear();
             constexpr uint32_t kSigAge = 600;   // presents not hot before a page leaves the hot-copy list
             size_t keep = 0;
+            const uint64_t m_base = reinterpret_cast<uint64_t>(m.pg->base);
             for (uint32_t p : m.sig_pages) {
                 if (!m.sig[p]) continue;
                 if (m.hot_until[p] <= now && now - m.hot_until[p] > kSigAge) { m.sig[p] = 0; continue; }
                 m.sig_pages[keep++] = p;
-                if (!(m.sig[p] & sb) || page_valid(m, p) || new_get(m, p) || m.hot_until[p] <= now || mem::ww::page_banned(m.ww, p)) continue;
+                if (!(m.sig[p] & sb) || page_valid(m, p) || new_get(m, p) || m.hot_until[p] <= now || mem::ww::page_banned(m.ww, p) ||
+                    out_shadow_overlaps_range(m_base + static_cast<uint64_t>(p) * kPageBytes, kPageBytes))
+                    continue;
                 cand.push_back(p);
             }
             m.sig_pages.resize(keep);
@@ -2724,6 +2730,7 @@ bool out_lazy() {
 }
 
 bool out_any() { return g_out_n.load(std::memory_order_acquire) != 0; }
+bool out_has_shadows() { return g_out_shadow_n.load(std::memory_order_acquire) != 0; }
 bool out_has_batched() { return g_out_batched_n.load(std::memory_order_acquire) != 0; }
 bool out_uses_buffer_live(VkBuffer buf) { return out_uses_mirror_buffer(buf); }
 
@@ -2904,6 +2911,16 @@ const OutOverlapSnap& out_cache_snap() {
     thread_local OutOverlapCache oc;
     return out_cache_snap_fill(oc);
 }
+bool out_shadow_overlaps_range(uint64_t addr, uint64_t size) {
+    if (!size || !g_out_shadow_n.load(std::memory_order_acquire)) return false;
+    out_cache_snap_fill(g_out_rt_cache);
+    if (!g_out_rt_cache.has_shadows) return false;
+    if (addr >= g_out_rt_cache.sh_hi) return false;
+    if (size < UINT64_MAX - addr && addr + size <= g_out_rt_cache.sh_lo) return false;
+    for (const OutLiveSpan& s : g_out_rt_cache.live)
+        if (s.is_shadow && shadow_bytes_overlap(s.addr, s.size, addr, size)) return true;
+    return false;
+}
 }  // namespace
 
 const OutOverlapSnap* out_overlap_snap() {
@@ -2970,6 +2987,8 @@ bool out_servable(uint64_t addr, uint64_t size, VkDeviceSize align, bool require
     if (!size) return false;
     if (out_shadow_span(addr, size, nullptr, nullptr, nullptr, align, require_exact_shadow)) return true;
     if (!out_lazy() || !g_mirror_on) return false;
+    // A mirror chunk cannot serve a range that overlaps an unflushed held shadow (out_shadow_span already failed above).
+    if (out_shadow_overlaps_range(addr, size)) return false;
     MemoryPool* mp = nullptr;
     PoolGpu* pg = nullptr;
     uint64_t poff = 0;
@@ -2984,23 +3003,58 @@ bool out_servable(uint64_t addr, uint64_t size, VkDeviceSize align, bool require
 }
 
 namespace {
-uint64_t out_flush_impl(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why, bool skip_shadow) {
+void mirror_invalidate_allocated_chunks(uint64_t gpu_address, uint64_t size) {
+    if (!g_mirror_on || !size) return;
+    MemoryPool* mp = nullptr;
+    PoolGpu* pg = nullptr;
+    uint64_t poff = 0;
+    const BufRef out = resolve_in_pool(gpu_address, size, &mp, &pg, &poff);
+    if (!out.ok || !pg || !pg->mirror || pg->mirror->watch_only) return;
+    Mirror& m = *pg->mirror;
+    const uint64_t first = poff / kPageBytes;
+    const uint64_t last = std::min<uint64_t>((poff + size - 1) / kPageBytes, m.npages - 1);
+    if (first > last) return;
+    const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+    const size_t c0 = static_cast<size_t>(first / chunk_pages);
+    const size_t c1 = static_cast<size_t>(last / chunk_pages);
+    for (size_t ci = c0; ci <= c1 && ci < m.chunks.size(); ++ci) {
+        if (!m.chunks[ci].buffer) continue;
+        const uint64_t p0 = std::max(first, static_cast<uint64_t>(ci) * chunk_pages);
+        const uint64_t p1 = std::min(last, (static_cast<uint64_t>(ci) + 1) * chunk_pages - 1);
+        if (p0 > p1) continue;
+        mem::ww::invalidate(m.ww, p0, p1 - p0 + 1);
+        for (uint64_t p = p0; p <= p1;) {
+            const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (p1 + 1 - p));
+            const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
+            m.tv[static_cast<size_t>(p >> 6)] &= ~mask;
+            p += hi - lo;
+        }
+    }
+}
+
+enum class OutFilter { All, NonShadowOnly, ShadowsOnly };
+
+uint64_t out_flush_impl(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why, OutFilter filter) {
     if (!out_any()) return 0;
+    if (filter == OutFilter::ShadowsOnly && !g_out_shadow_n.load(std::memory_order_acquire)) return 0;
     const uint64_t lo = size == UINT64_MAX ? 0 : addr & ~(kPageBytes - 1);
     const uint64_t hi = size == UINT64_MAX || size >= UINT64_MAX - addr ? UINT64_MAX : (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
     const uint64_t cur = current_serial();
-    std::vector<std::pair<uint64_t, uint64_t>> rearm, shadow_rearm;
+    std::vector<std::pair<uint64_t, uint64_t>> rearm, shadow_rearm, shadow_flushed;
     uint64_t bytes = 0;
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
         std::vector<size_t> idx, gone;
         for (size_t i = 0; i < g_out.size(); ++i) {
             const OutEntry& e = g_out[i];
-            if (skip_shadow && e.is_shadow) continue;
+            if (filter == OutFilter::NonShadowOnly && e.is_shadow) continue;
+            if (filter == OutFilter::ShadowsOnly && !e.is_shadow) continue;
             if (e.flushed && !e.pending) continue;          // copied back already in this submission, nothing newer since
             const bool hit = size == UINT64_MAX
                 ? true
-                : (e.is_shadow ? shadow_bytes_overlap(e.addr, e.size, addr, size) : overlaps(e, lo, hi));
+                : ((e.is_shadow && filter != OutFilter::ShadowsOnly)
+                       ? shadow_bytes_overlap(e.addr, e.size, addr, size)
+                       : overlaps(e, lo, hi));
             if (hit) idx.push_back(i);
         }
         if (idx.empty()) return 0;
@@ -3008,6 +3062,7 @@ uint64_t out_flush_impl(VkCommandBuffer cb, uint64_t addr, uint64_t size, int wh
         bytes = record_copies(cb, idx);
         for (size_t i : idx) {
             OutEntry& e = g_out[i];
+            if (e.is_shadow && g_mirror_on) shadow_flushed.emplace_back(e.addr, e.size);
             if (e.guarded || e.batched) {                   // guarded: keep until retired; batched: keep e.batched in case flush_batch() fires mid-submission
                 e.pending = false;                          // the copy stays as current as the pool for it (gpu_new kept until retired)
                 e.flushed = cur;
@@ -3020,6 +3075,7 @@ uint64_t out_flush_impl(VkCommandBuffer cb, uint64_t addr, uint64_t size, int wh
         remove_entries(gone);
         if (gone.empty()) recompute_bounds();
     }
+    for (const auto& r : shadow_flushed) mirror_invalidate_allocated_chunks(r.first, r.second);
     for (const auto& r : rearm) mirror_span_written(r.first, r.second);
     for (const auto& r : shadow_rearm) shadow_span_written(r.first, r.second);
     (why == kOutSubmitEnd ? g_ob_end : g_ob_gpu).fetch_add(bytes, std::memory_order_relaxed);
@@ -3032,22 +3088,33 @@ uint64_t out_flush_impl(VkCommandBuffer cb, uint64_t addr, uint64_t size, int wh
 }  // namespace
 
 uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
-    return out_flush_impl(cb, addr, size, why, false);
+    return out_flush_impl(cb, addr, size, why, OutFilter::All);
+}
+
+uint64_t out_flush_shadows(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why) {
+    return out_flush_impl(cb, addr, size, why, OutFilter::ShadowsOnly);
 }
 
 void out_flush_non_shadow(VkCommandBuffer cb, int why) {
-    out_flush_impl(cb, 0, UINT64_MAX, why, true);
+    out_flush_impl(cb, 0, UINT64_MAX, why, OutFilter::NonShadowOnly);
 }
 
 void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer) {
     if (!out_any()) return;
-    std::vector<std::pair<uint64_t, uint64_t>> rearm, shadow_rearm;
+    std::vector<std::pair<uint64_t, uint64_t>> rearm, shadow_rearm, shadow_flushed;
     const uint32_t now = presents_now();
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
         const OutChanged changed;
+        // Reserve upfront before mutating any OutEntry so std::bad_alloc cannot abort mid-loop leaving mutated state.
+        const size_t n = g_out.size();
         std::vector<size_t> eager, gone;
-        for (size_t i = 0; i < g_out.size(); ++i) {
+        eager.reserve(n);
+        gone.reserve(n);
+        rearm.reserve(n);
+        shadow_rearm.reserve(n);
+        if (g_mirror_on) shadow_flushed.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
             OutEntry& e = g_out[i];
             if (!e.pending) {
                 if (e.batched) {
@@ -3106,6 +3173,7 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer)
         for (size_t i : eager) {
             OutEntry& e = g_out[i];
             e.pending = false;
+            if (e.is_shadow && g_mirror_on) shadow_flushed.emplace_back(e.addr, e.size);
             if (e.guarded) { e.flushed = serial; e.serial = serial; }   // guarded from before: the guard goes when this submission is done
             else {
                 if (e.is_shadow) { if (e.m) shadow_rearm.emplace_back(e.addr, e.size); }
@@ -3116,6 +3184,7 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer)
         remove_entries(gone);
         if (gone.empty()) recompute_bounds();
     }
+    for (const auto& r : shadow_flushed) mirror_invalidate_allocated_chunks(r.first, r.second);
     for (const auto& r : rearm) mirror_span_written(r.first, r.second);
     for (const auto& r : shadow_rearm) shadow_span_written(r.first, r.second);
 }
@@ -3163,7 +3232,11 @@ void out_abort_serial(uint64_t serial) {
     std::vector<size_t> gone;
     for (size_t i = 0; i < g_out.size(); ++i) {
         OutEntry& e = g_out[i];
-        if (e.first_serial == serial && !e.guarded && !e.batched) {
+        if (e.first_serial == serial) {
+            // Remove unconditionally even if out_end_submit already transitioned this newly-created entry
+            // to guarded or batched before throwing; remove_entries() settles and unguards its pages.
+            e.guarded = false;
+            e.batched = false;
             gone.push_back(i);
         } else {
             if (e.pending) e.pending = false;

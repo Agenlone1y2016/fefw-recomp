@@ -227,6 +227,8 @@ bool out_shadow_span(uint64_t addr, uint64_t size, VkBuffer* buf, VkDeviceSize* 
                      VkDeviceSize align = 1, bool require_exact = false);
 // True if any live OutEntry currently references `buf` as its device-side buffer (prevents sweeping/evicting live shadow buffers).
 bool out_uses_buffer_live(VkBuffer buf);
+// True if any live non-stale shadow OutEntry is currently held in g_out.
+bool out_has_shadows();
 // True if any OutEntry is deferred awaiting flush_batch() / take_batch_for_present().
 bool out_has_batched();
 // Drops newly-added shadow OutEntrys from an aborted submission (replay_abort_submit).
@@ -298,6 +300,9 @@ enum OutWhy {
 // Records into cb (outside any pass) the copy-back of every result sharing a page with [addr, +size) (size UINT64_MAX: all), with the
 // barriers around it. Returns the bytes.
 uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why);
+// Records into cb the copy-back of held shadow entries sharing a 4 KiB page with [addr, +size), invalidating any overlapping
+// allocated mirror chunk pages so a subsequent mirror_span/mirror_fill reads the flushed pool bytes. Returns the bytes copied.
+uint64_t out_flush_shadows(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why);
 // The end of a submission's recording (serial): each result written in it is held (guarded), batch-deferred (if allow_batch_defer), or copied back.
 void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer = false);
 // Two-phase flush of batch-deferred shadow entries (e.batched) right before g->batch is handed to Vulkan
