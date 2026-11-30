@@ -371,15 +371,65 @@ VkDescriptorPool new_dpool() {
     return p;
 }
 
+// Records a trailing command buffer on `s` to flush any batch-deferred unguarded compute shadows
+// right before `g->batch` is handed to Vulkan. Returns VK_NULL_HANDLE when nothing is deferred
+// (or on OOM allocation failure, in which case *oom_fallback is set true so the caller can flush via submit_once).
+VkCommandBuffer record_batch_out_flush(Slot& s, bool* oom_fallback = nullptr) {
+    if (oom_fallback) *oom_fallback = false;
+    if (!out_has_batched()) return VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (!s.split_free.empty()) {
+        cb = s.split_free.back();
+        s.split_free.pop_back();
+    } else {
+        VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ai.commandPool = s.pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        if (vkAllocateCommandBuffers(g->dev->device(), &ai, &cb) != VK_SUCCESS) {
+            if (oom_fallback) *oom_fallback = true;
+            return VK_NULL_HANDLE;
+        }
+        vk_gauge_command_buffers().add(1);
+    }
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
+        s.split_free.push_back(cb);
+        if (oom_fallback) *oom_fallback = true;
+        return VK_NULL_HANDLE;
+    }
+    out_flush_batched(cb, s.serial);
+    if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
+        s.split_free.push_back(cb);
+        if (oom_fallback) *oom_fallback = true;
+        return VK_NULL_HANDLE;
+    }
+    s.split_used.push_back(cb);
+    return cb;
+}
+
 // Hands the recorded submissions of the batch to the GPU in one vkQueueSubmit2, in recording order, signalling the timeline with the last
 // serial (the earlier ones of the batch complete with it). Every kernel submission costs a pass over all memory the device holds: on Linux
 // (Proton, RADV) the multi-gigabyte host-memory pool imports are user pages the kernel looks up again on each one, about 2 ms a
 // submission on a Legion Go S, so 11 submissions a frame took 20 of its 25 ms. Render thread.
 void flush_batch() {
     if (g->batch.empty()) return;
-    std::vector<VkCommandBufferSubmitInfo> cbi(g->batch.size(), VkCommandBufferSubmitInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO});
-    for (size_t i = 0; i < g->batch.size(); i++) cbi[i].commandBuffer = g->batch[i]->cb;
     const uint64_t serial = g->batch.back()->serial;
+    bool oom_flush = false;
+    VkCommandBuffer fcb = record_batch_out_flush(*g->batch.back(), &oom_flush);
+    std::vector<VkCommandBufferSubmitInfo> cbi;
+    cbi.reserve(g->batch.size() + (fcb ? 1 : 0));
+    for (Slot* s : g->batch) {
+        VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        info.commandBuffer = s->cb;
+        cbi.push_back(info);
+    }
+    if (fcb) {
+        VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+        info.commandBuffer = fcb;
+        cbi.push_back(info);
+    }
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     sig.semaphore = g->timeline;
     sig.value = serial;
@@ -410,6 +460,9 @@ void flush_batch() {
     g->flushed_pub.store(serial);
     g->batch.clear();
     g->ctr.submits.fetch_add(1);
+    if (oom_flush && out_has_batched()) {
+        g->dev->submit_once([&](VkCommandBuffer ocb) { out_flush_batched(ocb, serial); });
+    }
 }
 
 std::atomic<uint64_t> g_splits{0};
@@ -1192,13 +1245,25 @@ bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::S
         submit_recorded();
         return false;
     }
+    bool oom_flush = false;
+    VkCommandBuffer fcb = record_batch_out_flush(*g->batch.back(), &oom_flush);
+    if (oom_flush && out_has_batched()) {
+        submit_recorded();
+        return false;
+    }
     cmds->clear();
     for (Slot* s : g->batch) cmds->push_back(s->cb);
+    if (fcb) cmds->push_back(fcb);
     p->cmds = cmds->data();
     p->count = static_cast<uint32_t>(cmds->size());
     p->timeline = g->timeline;
     p->value = g->batch.back()->serial;
     return true;
+}
+
+bool batch_defer_ok(const Frame& f) {
+    return g && g->frame_batch && f.split_ok && !pool_copy_pending() &&
+           (g->batch.size() + 1 < g->batch_max) && !batch_flush_wanted();
 }
 
 void present_batch_done(const gfx::Renderer::SubmitPrefix& p) {

@@ -57,6 +57,9 @@ void submit_recorded();
 // submitted already (submit_recorded), call end_frame without a prefix.
 bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::SubmitPrefix* p);
 void present_batch_done(const gfx::Renderer::SubmitPrefix& p);
+// True when the current submission will stay in the frame batch after vkEndCommandBuffer (submit_batch = frame and not flushing immediately),
+// so unguarded compute shadows can defer copy-back until the batch submits. Render thread.
+bool batch_defer_ok(const struct Frame& f);
 // Runs fn on the render thread and waits for it. From the render thread itself it just calls fn.
 void run_on_render_thread(const std::function<void()>& fn);
 // Test and one-shot hook: runs fn(Frame&) on the render thread with a fresh command buffer, submits it and waits for the GPU.
@@ -185,7 +188,19 @@ bool mirror_span_written(uint64_t gpu_address, uint64_t size);
 // before the copies only when at least one copy is actually emitted (avoiding wasted barriers on hot/banned pages). True when every page of
 // the range is valid in the copy afterwards; false (nothing or only part of it copied) when a page is hot, banned or cannot be tracked, or
 // the range has no copy. *bytes (optional) receives the bytes copied.
-bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes, bool* barrier_done = nullptr);
+bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64_t* bytes,
+                 bool* barrier_done = nullptr, bool allow_hot_tv = false);
+// Persistent write-watched compute shadow helpers (nvn_gpu_pool.cpp): tracks CPU writes on `viewed` pools without allocating 64 MiB mirror
+// chunks (watch-only Mirror when pool_mirror is off, or existing Mirror when its chunk is unallocated). Plans minimal clamped dirty-page
+// copies from `host_offset` into a shadow buffer, arming trackable pages and skipping arming on hot/banned pages. Returns false when the
+// pool cannot be watched (e.g., unviewed Linux amdgpu direct import or an existing chunked mirror covering the range).
+bool shadow_watch_prepare(uint64_t gpu_address, VkDeviceSize size, VkDeviceSize host_offset, std::vector<uint64_t>& copied_pages,
+                          std::vector<VkBufferCopy>& out_copies, uint64_t* out_pool_base, uint64_t* out_first_page,
+                          uint64_t* out_page_count, bool* out_all_armed);
+// Callbacks into nvn_replay.cpp's compute shadow cache (render thread).
+void shadows_on_cpu_writes(uint64_t pool_base, const std::vector<uint64_t>& pages);
+void shadows_on_pool_destroy(uint64_t pool_base, uint64_t pool_size);
+void shadows_on_out_rearm(uint64_t addr, uint64_t size, uint64_t pool_base, uint64_t first_whole, uint64_t end_whole);
 bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use);
 void mirror_begin_submit(Frame& f, bool on);
 void mirror_destroy(PoolGpu* p);
@@ -200,10 +215,20 @@ void mirror_destroy(PoolGpu* p);
 // Render thread unless noted.
 bool out_lazy();
 bool out_any();                                                    // any thread (a hint)
-// The direct binding [addr, +size) at (mbuf, moff) of the copy was written (host: the pool's buffer). True: the same range was out already.
-bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff, const BufRef& host);
+// The binding [addr, +size) at (mbuf, moff) was written (host: the pool's buffer). is_shadow: mbuf is a g_shadows buffer covering exactly
+// [addr, +size); allow_watch: when is_shadow is true, whether its pool pages were armed for lazy PAGE_NOACCESS holding. True: already out.
+bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff, const BufRef& host, bool is_shadow = false, bool allow_watch = true);
 // The same range is out: its place in the copy.
-bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* off);
+bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* off, bool* is_shadow = nullptr, bool* has_watch = nullptr);
+// Fast lock-free (render thread) lookup of a held shadow entry covering [addr, +size) with relative offset aligned to `align`.
+bool out_shadow_span(uint64_t addr, uint64_t size, VkBuffer* buf, VkDeviceSize* off, VkDeviceSize* avail,
+                     VkDeviceSize align = 1, bool require_exact = false);
+// True if any live OutEntry currently references `buf` as its device-side buffer (prevents sweeping/evicting live shadow buffers).
+bool out_uses_buffer_live(VkBuffer buf);
+// True if any OutEntry is deferred awaiting flush_batch() / take_batch_for_present().
+bool out_has_batched();
+// Drops newly-added shadow OutEntrys from an aborted submission (replay_abort_submit).
+void out_abort_serial(uint64_t serial);
 // Some page of [addr, +size) holds a result that is newer in the copy than in the pool.
 bool out_overlaps(uint64_t addr, uint64_t size);
 // Read-only snapshot of the render thread's out_overlaps index for `out_gen()`, so a draw checks all its slots inline without TLS/atomic/call overhead.
@@ -220,33 +245,38 @@ const OutOverlapSnap* out_overlap_snap();
 inline bool out_snap_overlaps(const OutOverlapSnap& s, uint64_t addr, uint64_t size) {
     if (!size || !s.count) return false;
     constexpr uint64_t kPg = 4096;
-    const uint64_t lo = addr & ~(kPg - 1);
-    const uint64_t hi = size >= UINT64_MAX - addr ? UINT64_MAX : (addr + size + kPg - 1) & ~(kPg - 1);
-    if (hi <= s.lo || lo >= s.hi) return false;
+    const uint64_t b_lo = addr;
+    const uint64_t b_hi = size >= UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    if (b_hi <= s.lo || b_lo >= s.hi) return false;
     if (s.bloom_valid) {
-        if (hi - lo == kPg) {
-            const size_t h = static_cast<size_t>(((lo >> 12) * 0x9e3779b97f4a7c15ull) >> 49);
+        const uint64_t p_lo = b_lo & ~(kPg - 1);
+        const uint64_t p_hi = b_hi >= UINT64_MAX - (kPg - 1) ? UINT64_MAX : (b_hi + kPg - 1) & ~(kPg - 1);
+        if (p_hi - p_lo == kPg) {
+            const size_t h = static_cast<size_t>(((p_lo >> 12) * 0x9e3779b97f4a7c15ull) >> 49);
             if (!((s.bloom[h >> 6] >> (h & 63)) & 1)) return false;
-        } else if (hi - lo <= 16 * kPg) {
+        } else if (p_hi - p_lo <= 16 * kPg) {
             bool any = false;
-            for (uint64_t pa = lo; pa < hi && !any; pa += kPg) {
+            for (uint64_t pa = p_lo; pa < p_hi && !any; pa += kPg) {
                 const size_t h = static_cast<size_t>(((pa >> 12) * 0x9e3779b97f4a7c15ull) >> 49);
                 any = (s.bloom[h >> 6] >> (h & 63)) & 1;
             }
             if (!any) return false;
         }
     }
-    const uint64_t* it = std::lower_bound(s.a0, s.a0 + s.count, hi);
+    // Mirror-chunk intervals in s.a0/s.a1max are 4 KiB page-aligned (so byte-range test [b_lo, b_hi) is mathematically
+    // identical to page-granular overlap), while shadow intervals are exact byte ranges (so disjoint adjacent shadows
+    // or host buffers sharing a 4 KiB boundary page do not spuriously conflict).
+    const uint64_t* it = std::lower_bound(s.a0, s.a0 + s.count, b_hi);
     const size_t k = static_cast<size_t>(it - s.a0);
-    return k > 0 && s.a1max[k - 1] > lo;
+    return k > 0 && s.a1max[k - 1] > b_lo;
 }
 // Moves whenever the held results change: out_overlaps' answer for a range is the same while it stays (rt agent, notes/rt.md).
 uint64_t out_gen();
 // No result held now in [addr, +size) was added since out_gen() was `gen`, given none was there then (false when the log of additions does
 // not reach back to `gen`). Render thread.
 bool out_clear_since(uint64_t addr, uint64_t size, uint64_t gen);
-// resolve_read would bind the copy for [addr, +size) (every page current there).
-bool out_servable(uint64_t addr, uint64_t size);
+// resolve_read / held_or_pool would bind the copy (or a held shadow) for [addr, +size).
+bool out_servable(uint64_t addr, uint64_t size, VkDeviceSize align = 1, bool require_exact_shadow = false);
 // Why results went back (the stats line): the end of a submission, or the GPU reader of the pool that needed them.
 enum OutWhy {
     kOutGpuReader = 0,      // unspecified reader
@@ -266,8 +296,10 @@ enum OutWhy {
 // Records into cb (outside any pass) the copy-back of every result sharing a page with [addr, +size) (size UINT64_MAX: all), with the
 // barriers around it. Returns the bytes.
 uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why);
-// The end of a submission's recording (serial): each result written in it is held (guarded) or copied back.
-void out_end_submit(VkCommandBuffer cb, uint64_t serial);
+// The end of a submission's recording (serial): each result written in it is held (guarded), batch-deferred (if allow_batch_defer), or copied back.
+void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer = false);
+// Flushes ONLY batch-deferred shadow entries (e.batched) right before g->batch is handed to Vulkan (never touches a mid-recording submission's e.pending).
+void out_flush_batched(VkCommandBuffer cb, uint64_t serial);
 // Any thread: the CPU will read [addr, +size) (nvnMemoryPool/BufferInvalidateMappedRange; a guard fault calls it too): results held
 // there are copied back now (waiting for the GPU), and later results there go back at the end of their submission.
 void out_fetch(uint64_t addr, uint64_t size, bool by_fault);
