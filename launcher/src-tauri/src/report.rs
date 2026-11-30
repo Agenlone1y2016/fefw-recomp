@@ -156,7 +156,9 @@ struct RateState {
 struct PingState {
     seen_builds: Vec<String>,
     last_day: BTreeMap<String, String>,
+    last_server_day: BTreeMap<String, String>,
     last_week: BTreeMap<String, String>,
+    last_server_week: BTreeMap<String, String>,
 }
 
 const MAX_SEEN_BUILDS: usize = 64;
@@ -311,8 +313,10 @@ fn prepare_exit_at(opts: &Options, game_dir: &Path, exit: Exit, files: &[ReportF
 
 fn build_ping_payload(state: &RateState, build_id: &str, gpu_vendor: &str, day: &str, week: &str) -> Option<(Vec<u8>, bool, bool, bool)> {
     let new_build = !state.ping.seen_builds.iter().any(|b| b == build_id);
-    let new_day = state.ping.last_day.get(build_id).map(String::as_str) != Some(day);
-    let new_week = state.ping.last_week.get(build_id).map(String::as_str) != Some(week);
+    let new_day = state.ping.last_day.get(build_id).map(String::as_str) != Some(day)
+        && state.ping.last_server_day.get(build_id).map(String::as_str) != Some(day);
+    let new_week = state.ping.last_week.get(build_id).map(String::as_str) != Some(week)
+        && state.ping.last_server_week.get(build_id).map(String::as_str) != Some(week);
     if !(new_build || new_day || new_week) {
         return None;
     }
@@ -533,9 +537,16 @@ fn send_ping_locked_at<F: FnOnce(&str, &[u8]) -> Option<Option<String>>>(p: Prep
     let Some(server_day) = poster(&url, &json_bytes) else {
         return false;
     };
-    let agreed_day = server_day.filter(|d| parse_ymd(d).is_some()).unwrap_or(day);
-    let agreed_week = iso_week_from_ymd(&agreed_day).unwrap_or(week);
-    record_ping_sent(&p.config_dir, now, &p.build_id, new_build, new_day.then_some(agreed_day.as_str()), new_week.then_some(agreed_week.as_str()));
+    let agreed_day = server_day.filter(|d| parse_ymd(d).is_some()).unwrap_or_else(|| day.clone());
+    let agreed_week = iso_week_from_ymd(&agreed_day).unwrap_or_else(|| week.clone());
+    record_ping_sent(
+        &p.config_dir,
+        now,
+        &p.build_id,
+        new_build,
+        new_day.then_some((day.as_str(), agreed_day.as_str())),
+        new_week.then_some((week.as_str(), agreed_week.as_str())),
+    );
     true
 }
 
@@ -1111,7 +1122,7 @@ fn record_sent(config_dir: &Path, now: u64, trigger: &str, build_id: &str, sig: 
     save_rate_state(config_dir, &st);
 }
 
-fn record_ping_sent(config_dir: &Path, now: u64, build_id: &str, new_build: bool, day: Option<&str>, week: Option<&str>) {
+fn record_ping_sent(config_dir: &Path, now: u64, build_id: &str, new_build: bool, day: Option<(&str, &str)>, week: Option<(&str, &str)>) {
     let mut st = load_rate_state(config_dir, now);
     if new_build && !st.ping.seen_builds.iter().any(|b| b == build_id) {
         st.ping.seen_builds.push(build_id.to_string());
@@ -1120,13 +1131,17 @@ fn record_ping_sent(config_dir: &Path, now: u64, build_id: &str, new_build: bool
             st.ping.seen_builds.drain(0..excess);
         }
     }
-    if let Some(d) = day {
-        st.ping.last_day.insert(build_id.to_string(), d.to_string());
-        st.ping.last_day.retain(|_, v| v == d);
+    if let Some((local_day, server_day)) = day {
+        st.ping.last_day.insert(build_id.to_string(), local_day.to_string());
+        st.ping.last_day.retain(|_, v| v == local_day);
+        st.ping.last_server_day.insert(build_id.to_string(), server_day.to_string());
+        st.ping.last_server_day.retain(|_, v| v == server_day);
     }
-    if let Some(w) = week {
-        st.ping.last_week.insert(build_id.to_string(), w.to_string());
-        st.ping.last_week.retain(|_, v| v == w);
+    if let Some((local_week, server_week)) = week {
+        st.ping.last_week.insert(build_id.to_string(), local_week.to_string());
+        st.ping.last_week.retain(|_, v| v == local_week);
+        st.ping.last_server_week.insert(build_id.to_string(), server_week.to_string());
+        st.ping.last_server_week.retain(|_, v| v == server_week);
     }
     save_rate_state(config_dir, &st);
 }
@@ -1648,12 +1663,15 @@ mod tests {
         assert_eq!(v3["new_week"], false);
         assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, wed + 60).ping.is_none());
 
-        // If the Worker clamps a skewed client clock to its own day, the client records the Worker's day.
-        let skewed_thu = wed + DAY_SECS; // 2026-12-03 locally, Worker clamps to 2026-12-04
+        // If the Worker clamps a skewed client clock to its own day, the client records both its local day
+        // and the Worker's day so neither repeat runs on the skewed clock nor fixing the clock mid-day double-count.
+        let skewed_thu = (days_from_civil(2020, 1, 1) as u64) * DAY_SECS + 3600; // 2020-01-01 locally, Worker clamps to 2026-12-04
         let p_skew = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, skewed_thu).ping.expect("skewed day ping");
         let v_skew = send_capture(p_skew, skewed_thu, Some("2026-12-04")).expect("skewed ping sends");
-        assert_eq!(v_skew["day"], "2026-12-03");
-        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, skewed_thu + DAY_SECS).ping.is_none());
+        assert_eq!(v_skew["day"], "2020-01-01");
+        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, skewed_thu + 300).ping.is_none());
+        let fixed_fri = (days_from_civil(2026, 12, 4) as u64) * DAY_SECS + 7200; // clock fixed to 2026-12-04 same day
+        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, fixed_fri).ping.is_none());
 
         // Next Monday (new ISO week) on 0.6.1: new_day and new_week are true, new_build stays false.
         let p4 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon).ping.expect("next week ping");
