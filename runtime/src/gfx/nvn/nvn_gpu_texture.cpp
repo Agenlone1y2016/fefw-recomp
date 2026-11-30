@@ -4309,51 +4309,80 @@ void mark_texture_cpu_dirty(Texture* t) {
 void texture_bound(Texture* t) { texprep::on_bound(t); }
 void texture_registered(Texture* t) { texprep::on_registered(t); }
 
-// Copies every level of a render target back into the game's storage (block-linear, tiled with tegra::tile). Only when the GPU
-// image holds the newest data: it exists, it was written by the GPU (or uploaded) and the CPU did not write since. Pitch-linear,
-// transcoded, depth and format-fallback textures are not read back.
+// Copies every present level of a GPU-written image back into the game's storage (block-linear, tiled with tegra::tile /
+// tegra::tile_level). Only when the GPU image holds newer data than the CPU storage: it exists, the GPU wrote to it, and the
+// CPU did not write since. Pitch-linear, transcoded, depth and format-fallback textures are not read back. When the image drops
+// top mip levels (g->drop > 0, e.g. [gfx] texture_detail = half, pressure_detail, or residency demotion), only the present levels
+// are read back and tiled into their storage slots, preserving the original CPU bytes of the omitted top levels.
 bool download_texture(Texture* t) {
     if (!t || !active() || !t->mem || !t->fmt || !t->block_linear) return false;
     if (t->cpu_dirty.load()) return false;
     const TexLayout L = compute_texture_layout(t->b);
-    if (!L.valid || !L.block_linear) return false;
-    const uint64_t size = L.layout.linear_size;
+    if (!L.valid || !L.block_linear || L.layout.levels.size() < L.levels) return false;
+    if (t->storage_size && t->storage_size < L.layout.tiled_size) return false;
 
     finish();   // earlier submissions must be done before the copy reads the image
     gfx::Buffer rb;
+    uint32_t first_level = 0, end_level = 0;
+    uint64_t base_off = 0, rb_size = 0;
     run_frame_sync([&](Frame& f) {
         // The image's state (made again, rescaled, its layout) belongs to the render thread: it is looked at here, in the job.
         TexGpu* g = t->gpu;
         if (!g || g->failed || g->depth || g->transcoded || g->sparse || g->format != t->fmt->vk) return;
+        const nxrt::nvn::TextureReadbackRange range = nxrt::nvn::texture_readback_range(g->gpu_written, L.levels, g->levels, g->drop);
+        if (!range.run) return;
         if (g->scale != 1.0f) {
             static int logged = 0;
             if (logged++ < 10) NXLOG_W(kTag, "texture %u: a scaled render target is not read back into game memory", t->id);
             return;
         }
+        if (g->layers != L.desc.layers) return;
         if (!(g->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || g->layout == VK_IMAGE_LAYOUT_UNDEFINED) return;
-        if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture readback") != VK_SUCCESS)
-            return;
-        const VkImageLayout prev = g->layout;
-        move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        const uint64_t lo = L.layout.levels[range.first_level].linear_offset;
+        const uint64_t hi = (range.end_level < L.layout.levels.size()) ? L.layout.levels[range.end_level].linear_offset : L.layout.linear_size;
+        if (hi <= lo) return;
         std::vector<VkBufferImageCopy> regions;
-        for (uint32_t l = 0; l < L.levels; ++l) {
+        regions.reserve(range.end_level - range.first_level);
+        for (uint32_t l = range.first_level; l < range.end_level; ++l) {
+            const uint32_t img_mip = l - range.first_level;
             const tegra::LevelLayout& lv = L.layout.levels[l];
+            const VkExtent3D ie = level_extent(g->base, img_mip);
+            if (lv.width != ie.width || lv.height != ie.height || lv.depth != ie.depth) return;
             VkBufferImageCopy r = {};
-            r.bufferOffset = lv.linear_offset;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, g->layers};
+            r.bufferOffset = lv.linear_offset - lo;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, img_mip, 0, g->layers};
             r.imageExtent = {lv.width, lv.height, lv.depth};
             regions.push_back(r);
         }
+        if (device().create_buffer(hi - lo, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture readback") != VK_SUCCESS)
+            return;
+        first_level = range.first_level;
+        end_level = range.end_level;
+        base_off = lo;
+        rb_size = hi - lo;
+        const VkImageLayout prev = g->layout;
+        move_layout(f, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         vkCmdCopyImageToBuffer(f.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, static_cast<uint32_t>(regions.size()),
                                regions.data());
         move_layout(f, *g, prev);
     });
     if (!rb) return false;
     device().invalidate_buffer(rb);
-    std::vector<uint8_t> lin(static_cast<size_t>(size));
-    std::memcpy(lin.data(), rb.mapped, static_cast<size_t>(size));
+    std::vector<uint8_t> lin(static_cast<size_t>(rb_size));
+    std::memcpy(lin.data(), rb.mapped, static_cast<size_t>(rb_size));
     device().destroy_buffer(rb);
-    tegra::tile(L.desc, L.layout, lin.data(), t->mem);
+    if (first_level == 0 && end_level == L.levels) {
+        tegra::tile(L.desc, L.layout, lin.data(), t->mem);
+    } else {
+        for (uint32_t l = first_level; l < end_level; ++l) {
+            const tegra::LevelLayout& lv = L.layout.levels[l];
+            for (uint32_t layer = 0; layer < L.desc.layers; ++layer) {
+                uint8_t* dst_tile = t->mem + layer * L.layout.tiled_layer_stride + lv.tiled_offset;
+                std::memset(dst_tile, 0, static_cast<size_t>(lv.tiled_size));
+                tegra::tile_level(L.desc, lv, lin.data() + (lv.linear_offset - base_off) + layer * lv.linear_slice_size, dst_tile);
+            }
+        }
+    }
     return true;
 }
 

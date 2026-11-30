@@ -2,8 +2,10 @@
 // Unit tests for vendor / iGPU policy helpers (src/gfx/nvn/nvn_vendor_policy.h).
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "nvn_vendor_policy.h"
+#include "tegra_tiling.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(gfx_nvn_vendor_policy)
@@ -16,6 +18,7 @@ using nxrt::nvn::lean_barriers_vendor_name;
 using nxrt::nvn::lean_barriers_vendor_supported;
 using nxrt::nvn::pick_host_import_memory_type;
 using nxrt::nvn::should_drop_top_mip;
+using nxrt::nvn::texture_readback_range;
 
 namespace {
 
@@ -134,4 +137,84 @@ NXTEST(gpl_cold_auto_disabled_on_igpus) {
     CHECK(!gpl_cold_auto_enabled(12, true));
     CHECK(!gpl_cold_auto_enabled(16, true));
     CHECK(!gpl_cold_auto_enabled(24, true));
+}
+
+NXTEST(texture_readback_range_skips_unwritten_and_clamps_dropped_mips) {
+    // CPU-uploaded texture never written by GPU: skip readback so CPU storage stays untouched.
+    CHECK(!texture_readback_range(false, 10, 10, 0).run);
+    CHECK(!texture_readback_range(false, 10, 9, 1).run);
+
+    // Full-resolution GPU-written texture: read back all levels [0, 10).
+    const auto full = texture_readback_range(true, 10, 10, 0);
+    CHECK(full.run);
+    CHECK_EQ(full.first_level, 0u);
+    CHECK_EQ(full.end_level, 10u);
+
+    // Reduced texture (top mip dropped via texture_detail = half / pressure_detail): read back [1, 10).
+    const auto half = texture_readback_range(true, 10, 9, 1);
+    CHECK(half.run);
+    CHECK_EQ(half.first_level, 1u);
+    CHECK_EQ(half.end_level, 10u);
+
+    // Residency-demoted texture (3 mips dropped): read back [3, 10).
+    const auto demoted = texture_readback_range(true, 10, 7, 3);
+    CHECK(demoted.run);
+    CHECK_EQ(demoted.first_level, 3u);
+    CHECK_EQ(demoted.end_level, 10u);
+
+    // Defensive edge cases: drop past layout, zero levels, img_levels exceeding remaining layout levels (no overflow).
+    CHECK(!texture_readback_range(true, 10, 1, 10).run);
+    CHECK(!texture_readback_range(true, 10, 0, 1).run);
+    CHECK(!texture_readback_range(true, 0, 1, 0).run);
+    const auto clamped = texture_readback_range(true, 10, UINT32_MAX, 2);
+    CHECK(clamped.run);
+    CHECK_EQ(clamped.first_level, 2u);
+    CHECK_EQ(clamped.end_level, 10u);
+}
+
+NXTEST(partial_readback_tiling_preserves_dropped_top_mip) {
+    // 512x512, 2-layer, 10-level ASTC 8x8 block-linear texture (16 bytes/block).
+    tegra::TextureDesc d{};
+    d.width = 512;
+    d.height = 512;
+    d.depth = 1;
+    d.levels = 10;
+    d.layers = 2;
+    d.block_w = 8;
+    d.block_h = 8;
+    d.bytes_per_block = 16;
+    d.gob_blocks_y = 4;
+    d.gob_blocks_z = 1;
+    d.linear_stride_align = 1;
+    const tegra::Layout lay = tegra::compute_layout(d);
+    REQUIRE(lay.valid);
+    REQUIRE(lay.levels.size() == 10u);
+
+    std::vector<uint8_t> orig_lin(static_cast<size_t>(lay.linear_size));
+    for (size_t i = 0; i < orig_lin.size(); ++i) orig_lin[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xffu);
+    std::vector<uint8_t> tiled(static_cast<size_t>(lay.tiled_size), 0);
+    REQUIRE(tegra::tile(d, lay, orig_lin.data(), tiled.data()));
+
+    // Simulate a reduced image (drop = 1, 9 present levels) read back with updated bytes for levels 1..9.
+    const auto range = texture_readback_range(true, d.levels, d.levels - 1, 1);
+    REQUIRE(range.run);
+    const uint64_t base_off = lay.levels[range.first_level].linear_offset;
+    const uint64_t rb_size = lay.linear_size - base_off;
+    std::vector<uint8_t> rb_lin(static_cast<size_t>(rb_size));
+    for (size_t i = 0; i < rb_lin.size(); ++i) rb_lin[i] = static_cast<uint8_t>((i * 13u + 0xa5u) & 0xffu);
+
+    for (uint32_t l = range.first_level; l < range.end_level; ++l) {
+        const tegra::LevelLayout& lv = lay.levels[l];
+        for (uint32_t layer = 0; layer < d.layers; ++layer) {
+            uint8_t* dst_tile = tiled.data() + layer * lay.tiled_layer_stride + lv.tiled_offset;
+            std::memset(dst_tile, 0, static_cast<size_t>(lv.tiled_size));
+            tegra::tile_level(d, lv, rb_lin.data() + (lv.linear_offset - base_off) + layer * lv.linear_slice_size, dst_tile);
+        }
+    }
+
+    // Untile full storage and verify level 0 is preserved bit-for-bit while levels 1..9 match rb_lin.
+    std::vector<uint8_t> after_lin(static_cast<size_t>(lay.linear_size), 0);
+    REQUIRE(tegra::untile(d, lay, tiled.data(), after_lin.data()));
+    CHECK(std::memcmp(after_lin.data(), orig_lin.data(), static_cast<size_t>(base_off)) == 0);
+    CHECK(std::memcmp(after_lin.data() + base_off, rb_lin.data(), static_cast<size_t>(rb_size)) == 0);
 }

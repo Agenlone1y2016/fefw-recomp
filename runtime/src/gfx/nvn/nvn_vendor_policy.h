@@ -83,4 +83,22 @@ inline bool gpl_cold_auto_enabled(unsigned hw_threads, bool integrated_gpu) {
     return hw_threads > 8 && !integrated_gpu;
 }
 
+struct TextureReadbackRange {
+    bool run = false;
+    uint32_t first_level = 0;
+    uint32_t end_level = 0;
+};
+
+// Selects which NVN mip levels download_texture() should copy back from a GPU image into CPU storage.
+// When the GPU has not written to the image since the CPU filled it, CPU storage already holds full-resolution data.
+// When top mips were omitted (drop > 0, e.g. texture_detail = half, pressure_detail, or residency demotion), only the
+// present levels [drop, drop + min(img_levels, layout_levels - drop)) are read back so VkBufferImageCopy stays in bounds
+// and omitted top levels in CPU storage remain intact.
+inline TextureReadbackRange texture_readback_range(bool gpu_written, uint32_t layout_levels, uint32_t img_levels, uint32_t drop) {
+    if (!gpu_written || !layout_levels || !img_levels || drop >= layout_levels) return {};
+    const uint32_t rem = layout_levels - drop;
+    const uint32_t count = img_levels < rem ? img_levels : rem;
+    return {true, drop, drop + count};
+}
+
 }  // namespace nxrt::nvn
