@@ -774,7 +774,9 @@ def main(argv: list[str] | None = None) -> None:
     # Windows consoles are not always UTF-8, and report text may hold anything.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
-    all_reports = load_reports(args, allow_empty=(args.cmd == "players"))
+    all_reports = load_reports(args, allow_empty=(args.cmd in ("players", "summary")))
+    if args.cmd == "summary" and not all_reports and not load_stats(Path(args.reports)):
+        sys.exit(f"error: no reports under {Path(args.reports)} (run tools/fetch_reports.py sync, or pass --reports)")
     if args.cmd == "show":
         cmd_show(all_reports, args)
         return

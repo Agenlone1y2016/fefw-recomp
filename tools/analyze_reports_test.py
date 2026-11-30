@@ -226,7 +226,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(players_json["groups"][0]["group"], {"version": "0.6.0", "gpu_vendor": "nvidia"})
         self.assertEqual(players_json["groups"][0]["crashes"], 1)
 
-        # Zero-report folder with only stats.json should still work in `players`.
+        # Zero-report folder with only stats.json should still work in both `players` and `summary`.
         with tempfile.TemporaryDirectory() as empty_dir:
             (Path(empty_dir) / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
             out = io.StringIO()
@@ -235,6 +235,14 @@ class ReportTest(unittest.TestCase):
             only_stats = json.loads(out.getvalue())
             self.assertEqual(only_stats["groups"][0]["new_players"], 25)
             self.assertEqual(only_stats["groups"][0]["reports"], 0)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                a.main(["summary", "--version", "0.6.1", "--json", "--reports", empty_dir])
+            only_stats_summary = json.loads(out.getvalue())
+            self.assertEqual(only_stats_summary["reports"], 0)
+            self.assertEqual(only_stats_summary["players"][0]["new_players"], 25)
+            self.assertAlmostEqual(only_stats_summary["players"][0]["crashes_per_100_player_days"], 0.0)
 
         # Sub-day --since widens both reports and check-ins to the same whole UTC day for rates.
         self.add(
