@@ -25,10 +25,12 @@ mappings, and handheld SSH details.
 
 ## Hard Safety Rules
 
-1. **Ask before every game run or benchmark** (`AGENTS.md`): present the exact target
-   device, variant matrix, routes, run count, and estimated duration, then **wait for an
-   explicit yes** before launching `fefw.exe`, `ab_run.py`, `remote_ab.py` (without
-   `--preflight`/`--dry-run`), or starting any local benchmark queue.
+1. **Ask once up front before launching any game runs** (`AGENTS.md`): present the target
+   device(s), planned variant matrix, routes, run count, and estimated duration, then
+   **wait for a yes** so runs never unexpectedly take over the screen. Once the user
+   approves the test session, execute the full matrix—plus any retries or diagnostic
+   follow-up runs needed on the approved target(s)—without asking for permission again
+   until the session ends or the user says otherwise.
 2. **Always disable Switch 2 mouse controls and mouse capture**:
    `NXRT_INPUT_JC2_MOUSE=off NXRT_PLAY_CAPTURE_MOUSE=false`.
 3. **Never touch protected personal installs** (check user-local notes such as
@@ -155,7 +157,7 @@ mappings, and handheld SSH details.
    - `CONTROLS_VSYNC`: if `1` while testing frame generation (`fg-fsr3`), note that vsync
      can cap or pause FG; ask whether to test with a temporary `controls.ini` copy
      (`NXRT_PLAY_CONTROLS`) with `vsync = 0` or keep current settings.
-2. **Present the benchmark plan and WAIT for a yes**:
+2. **Present the benchmark plan and WAIT for a single session approval**:
    - Target device(s) and hardware/display mode
    - Base (`<base_tag>`) vs Candidate (`<head_ref>`)
    - Exact matrix: each variant, env overrides (`--a`/`--b`), routes, `--runs N` (typically
@@ -163,6 +165,9 @@ mappings, and handheld SSH details.
    - Total game launches (`2 * runs` per route/variant) and estimated wall-clock time
      (typical single run: `dagsion` ~70 s, `battle` ~65 s, `leda_intro_short` ~95 s,
      `fefw_map` ~60 s; add ~15–30 s cooldown/overhead per run).
+   - Once the user says yes, run all approved variants, retries, and follow-up diagnostic
+     runs on the approved target(s) uninterrupted until the session finishes or the user
+     says stop (only re-ask if adding a different target device).
 
 ---
 

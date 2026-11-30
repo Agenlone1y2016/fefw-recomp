@@ -13,9 +13,11 @@ Shared instructions for coding agents (Antigravity, Claude Code and others). The
 
 ## Running the game and A/B benchmarks
 
-- **Ask before every game run** (`fefw.exe`, `tools/perf/ab_run.py`, routes, background batches): say how many runs and roughly how
-  long, then wait for a yes. A run approved earlier does not cover the next one. Runs open windows, share the GPU and CPU, and can
-  spoil other measurements.
+- **Ask before starting game runs** (`fefw.exe`, `tools/perf/ab_run.py`, routes, background batches): say which target, roughly how
+  many runs, and how long, then wait for a yes so runs never unexpectedly take over the screen or spoil other measurements. For
+  ad-hoc one-off runs, ask before each new run; when the user approves a testing session (such as `pre-release-test` or an
+  iterative benchmark session), that single yes covers all planned variants, retries, and follow-up runs on the approved target(s)
+  until the session finishes or the user says otherwise.
 - While the person is running tests of their own, ask before heavy builds and Wine test runs too.
 - **Always disable Switch 2 mouse controls and mouse capture**, so the game never grabs the cursor or injects mouse input into
   scripted routes:
