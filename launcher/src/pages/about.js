@@ -79,7 +79,9 @@ function updateCard(cfg) {
     const r = c.latest;
     body = `<p><strong>${esc(t('about.available', { version: r.version }))}</strong> <span class="faint">${esc(t('about.availableMeta', { current: c.current, size: mib(r.size) }))}</span></p>
       ${r.notes ? `<div class="notes">${notesHtml(r.notes)}</div>` : ''}
-      ${r.page ? `<p class="faint">${esc(t('about.fullNotes'))}${esc(r.page)}</p>` : ''}
+      ${r.page ? `<p class="faint">${esc(t('about.fullNotes'))}${/^https:\/\//i.test(r.page.trim())
+        ? `<a href="#" class="notes-link" id="release-page-link" data-url="${esc(r.page.trim())}">${esc(r.page.trim())}</a>`
+        : esc(r.page)}</p>` : ''}
       ${s.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div>${esc(updMessage(s.message))}</div></div>` : ''}
       ${r.asset_url
         ? `<p class="faint">${esc(t('about.downloadHint'))}</p>
@@ -155,6 +157,11 @@ export async function render(el, ctx) {
     );
     el.querySelector('#cancel')?.addEventListener('click', () => api('cancel_update'));
     el.querySelector('#restart')?.addEventListener('click', () => api('restart_launcher').catch((e) => toast(errText(e), 'error')));
+    el.querySelector('#release-page-link')?.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      const url = ev.currentTarget.dataset.url;
+      if (url) api('open_external_url', { url }).catch((e) => toast(errText(e), 'error'));
+    });
   }
 
   // redraw on update events while this page is shown
