@@ -282,7 +282,12 @@ def _has_report_only_filters(args: argparse.Namespace) -> bool:
 
 
 def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[str]) -> list[dict]:
-    """Combines daily check-in counters with report counts grouped by `keys` (subset of version, os, gpu_vendor, day)."""
+    """Combines daily check-in counters with report counts grouped by `keys` (subset of version, os, gpu_vendor, day).
+
+    Totals (`reports`, `crashes`, `perf`) include all matching downloaded reports in the group; rates (`rep/100pd`,
+    `crash/100pd`) only count reports uploaded on days that have recorded check-ins for that group so archived reports
+    from outside the check-in period never inflate rates.
+    """
     buckets: dict[tuple[str, ...], dict] = {}
 
     def bucket(g: tuple[str, ...]) -> dict:
@@ -294,6 +299,8 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
             "reports": 0,
             "crashes": 0,
             "perf": 0,
+            "rate_reports": 0,
+            "rate_crashes": 0,
         })
 
     for row in stats_rows:
@@ -308,10 +315,16 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
         g = tuple(rep.field(k) for k in keys)
         b = bucket(g)
         b["reports"] += 1
-        if rep.trigger in _CRASH_TRIGGERS:
+        is_crash = rep.trigger in _CRASH_TRIGGERS
+        if is_crash:
             b["crashes"] += 1
         elif rep.trigger in _PERF_TRIGGERS:
             b["perf"] += 1
+        rep_day = rep.created[:10] if rep.created else ""
+        if rep_day and rep_day in b["by_day"]:
+            b["rate_reports"] += 1
+            if is_crash:
+                b["rate_crashes"] += 1
 
     out = []
     for g, b in buckets.items():
@@ -326,8 +339,11 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
             "reports": b["reports"],
             "crashes": b["crashes"],
             "perf": b["perf"],
-            "reports_per_100_player_days": round(b["reports"] * 100.0 / pdays, 2) if pdays else None,
-            "crashes_per_100_player_days": round(b["crashes"] * 100.0 / pdays, 2) if pdays else None,
+            "rate_reports": b["rate_reports"],
+            "rate_crashes": b["rate_crashes"],
+            "excluded_from_rate": b["reports"] - b["rate_reports"] if pdays else 0,
+            "reports_per_100_player_days": round(b["rate_reports"] * 100.0 / pdays, 2) if pdays else None,
+            "crashes_per_100_player_days": round(b["rate_crashes"] * 100.0 / pdays, 2) if pdays else None,
         })
 
     if keys and keys[0] == "day":
@@ -532,6 +548,9 @@ def cmd_summary(
         print("\n== opted-in players & report rates by version (from anonymous check-ins)")
         if rate_since_day:
             print(f"  note: check-ins are daily (UTC), so player counts and rates use full UTC days from {clean(rate_since_day, 10)} onward (ignoring the time in --since).")
+        excluded = sum(r["excluded_from_rate"] for r in player_rows)
+        if excluded:
+            print(f"  note: {excluded} report(s) outside recorded check-in days (or undated) are counted in totals but excluded from rep/100pd and crash/100pd.")
         if _has_report_only_filters(args):
             print("  note: report counts reflect active --trigger/--gpu/--set filters; player counts are all opted-in players matching version/os/gpu_vendor/since.")
         _print_players_table(player_rows[: args.top], ["version"])
@@ -578,6 +597,9 @@ def cmd_players(
         print("rep/100pd and crash/100pd: reports/crashes per 100 active player-days (matching the 1/day per-issue cap).")
     if rate_since_day:
         print(f"Note: check-ins are daily (UTC), so player counts and rates use full UTC days from {clean(rate_since_day, 10)} onward (ignoring the time in --since).")
+    excluded = sum(r["excluded_from_rate"] for r in rows)
+    if excluded:
+        print(f"Note: {excluded} report(s) outside recorded check-in days (or undated) are counted in totals but excluded from rep/100pd and crash/100pd.")
     if _has_report_only_filters(args):
         print("Note: report counts reflect active --trigger/--gpu/--set filters; player counts are all opted-in players matching version/os/gpu_vendor/since.")
     print()

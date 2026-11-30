@@ -259,6 +259,24 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(subday_players["groups"][0]["crashes"], 2)
         self.assertIn("full UTC days from 2026-11-30 onward", self.run_tool("players", "--version", "0.6.0", "--since", "2026-11-30T12:00:00Z"))
 
+        # Archived reports from days without check-in data stay in totals but do not inflate rates.
+        self.add(
+            "eeee",
+            created="2026-11-25T10:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.6.0 (v0.6.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        archived_players = json.loads(self.run_tool("players", "--version", "0.6.0", "--json"))
+        row60 = archived_players["groups"][0]
+        self.assertEqual(row60["crashes"], 3)  # all-time total includes Nov 25 archived crash
+        self.assertEqual(row60["rate_crashes"], 2)  # only Nov 30 crashes matched recorded check-in days
+        self.assertEqual(row60["excluded_from_rate"], 1)
+        self.assertAlmostEqual(row60["crashes_per_100_player_days"], 2.0)  # 2 / 100 player-days, not 3 / 100
+        self.assertIn("1 report(s) outside recorded check-in days", self.run_tool("players", "--version", "0.6.0"))
+
 
 if __name__ == "__main__":
     unittest.main()

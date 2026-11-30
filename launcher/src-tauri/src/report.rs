@@ -719,21 +719,24 @@ fn extract_semver(s: &str) -> Option<String> {
     None
 }
 
-/// Stable build identifier for aggregate check-ins so short/pre-log runs and full runs on the same release map to one key.
+/// Stable version key for aggregate check-ins matching `tools/analyze_reports.py`'s `Report.version`,
+/// so short/pre-log runs, full runs, and fork `FEFW_BUILD_ID` tags all join the same report group.
 fn ping_build_id(log_build_id: &str, compile_build_id: Option<&str>, launcher_version: &str) -> String {
-    if let Some(b) = compile_build_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return b.chars().take(64).collect();
-    }
-    if let Some(v) = extract_semver(log_build_id).or_else(|| extract_semver(launcher_version)) {
+    if let Some(v) = extract_semver(log_build_id).or_else(|| compile_build_id.and_then(extract_semver)).or_else(|| extract_semver(launcher_version)) {
         return v;
     }
-    let fallback = if !log_build_id.trim().is_empty() {
-        log_build_id.trim()
-    } else if !launcher_version.trim().is_empty() {
-        launcher_version.trim()
-    } else {
-        "unknown"
-    };
+    let fallback = compile_build_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let b = log_build_id.trim();
+            (!b.is_empty()).then_some(b)
+        })
+        .or_else(|| {
+            let v = launcher_version.trim();
+            (!v.is_empty()).then_some(v)
+        })
+        .unwrap_or("unknown");
     fallback.chars().take(64).collect()
 }
 
@@ -1503,7 +1506,9 @@ mod tests {
         assert_eq!(ping_build_id("fefw 0.6.0 (v0.5.3-42-gabcdef0)", None, "0.6.0"), "0.6.0");
         assert_eq!(ping_build_id("", None, "0.6.0"), "0.6.0");
         assert_eq!(ping_build_id("fefw 0.6.1 (v0.6.1)", None, "0.6.0"), "0.6.1");
-        assert_eq!(ping_build_id("fefw 0.6.0 (abc1234)", Some("fork-abc1234"), "0.6.0"), "fork-abc1234");
+        assert_eq!(ping_build_id("fefw 0.6.0 (fork-abc1234)", Some("fork-abc1234"), "0.6.0"), "0.6.0");
+        assert_eq!(ping_build_id("", Some("fork-abc1234"), "0.6.0"), "0.6.0");
+        assert_eq!(ping_build_id("", Some("fork-abc1234"), "dev"), "fork-abc1234");
     }
 
     #[test]
