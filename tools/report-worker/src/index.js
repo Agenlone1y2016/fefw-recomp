@@ -325,6 +325,22 @@ async function handleDeleteOne(id, env) {
   return json({ ok: true, id });
 }
 
+function resolvePingDay(rawDay, serverDay) {
+  if (typeof rawDay !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rawDay)) {
+    return serverDay;
+  }
+  const [y, m, d] = rawDay.split('-').map(Number);
+  const parsed = new Date(Date.UTC(y, m - 1, d));
+  if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== rawDay) {
+    return serverDay;
+  }
+  const [sy, sm, sd] = serverDay.split('-').map(Number);
+  const serverMs = Date.UTC(sy, sm - 1, sd);
+  // Accept client UTC day within +/-1 day of server UTC so uploads straddling midnight stay aligned
+  // with the client's local activity flags while rejecting broken/forged historical or future dates.
+  return Math.abs(parsed.getTime() - serverMs) <= 86_400_000 ? rawDay : serverDay;
+}
+
 async function handlePing(request, env) {
   const contentLen = Number(request.headers.get('content-length') || '0');
   if (contentLen > MAX_PING_BYTES) {
@@ -366,9 +382,11 @@ async function handlePing(request, env) {
   const rawGpuVendor = cleanStr(payload.gpu_vendor, 32).toLowerCase();
   const gpuVendor = ALLOWED_GPU_VENDORS.has(rawGpuVendor) ? rawGpuVendor : 'unknown';
 
-  const day = new Date().toISOString().slice(0, 10);
-  const limitErr = await checkAndConsumePingLimits(request, env, day);
+  const serverDay = new Date().toISOString().slice(0, 10);
+  const limitErr = await checkAndConsumePingLimits(request, env, serverDay);
   if (limitErr) return limitErr;
+
+  const usageDay = resolvePingDay(payload.day, serverDay);
 
   await env.REPORTS_DB.prepare(
     `INSERT INTO usage_daily (
@@ -379,10 +397,10 @@ async function handlePing(request, env) {
        daily_active = daily_active + excluded.daily_active,
        weekly_active = weekly_active + excluded.weekly_active`
   )
-    .bind(day, buildId, os, gpuVendor, newPlayers, dailyActive, weeklyActive)
+    .bind(usageDay, buildId, os, gpuVendor, newPlayers, dailyActive, weeklyActive)
     .run();
 
-  return json({ ok: true }, 202);
+  return json({ ok: true, day: usageDay }, 202);
 }
 
 async function handleStats(request, env) {

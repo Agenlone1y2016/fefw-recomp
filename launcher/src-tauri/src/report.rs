@@ -133,9 +133,15 @@ struct PingPayload<'a> {
     build_id: &'a str,
     os: &'a str,
     gpu_vendor: &'a str,
+    day: &'a str,
     new_build: bool,
     new_day: bool,
     new_week: bool,
+}
+
+#[derive(Deserialize)]
+struct PingResponse {
+    day: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -209,9 +215,6 @@ impl Prepared {
 pub struct PreparedPing {
     config_dir: PathBuf,
     base_url: String,
-    now: u64,
-    day: String,
-    week: String,
     build_id: String,
     gpu_vendor: &'static str,
 }
@@ -306,15 +309,16 @@ fn prepare_exit_at(opts: &Options, game_dir: &Path, exit: Exit, files: &[ReportF
     PreparedExit { report, ping }
 }
 
-fn build_ping_payload(state: &RateState, build_id: &str, gpu_vendor: &str, day: &str, week: &str) -> Option<Vec<u8>> {
+fn build_ping_payload(state: &RateState, build_id: &str, gpu_vendor: &str, day: &str, week: &str) -> Option<(Vec<u8>, bool, bool, bool)> {
     let new_build = !state.ping.seen_builds.iter().any(|b| b == build_id);
     let new_day = state.ping.last_day.get(build_id).map(String::as_str) != Some(day);
     let new_week = state.ping.last_week.get(build_id).map(String::as_str) != Some(week);
     if !(new_build || new_day || new_week) {
         return None;
     }
-    let payload = PingPayload { build_id, os: std::env::consts::OS, gpu_vendor, new_build, new_day, new_week };
-    serde_json::to_vec(&payload).ok()
+    let payload = PingPayload { build_id, os: std::env::consts::OS, gpu_vendor, day, new_build, new_day, new_week };
+    let bytes = serde_json::to_vec(&payload).ok()?;
+    Some((bytes, new_build, new_day, new_week))
 }
 
 fn prepare_ping(
@@ -332,10 +336,10 @@ fn prepare_ping(
     let gpu_name = if metrics.gpu.is_empty() { found.values().find_map(|t| gpu_in_report(t)).unwrap_or_default() } else { metrics.gpu.clone() };
     let gpu_vendor = classify_gpu_vendor(vendor_id, &gpu_name);
     // Fast pre-check so repeat runs on the same day do not even spawn a background thread;
-    // send_ping re-checks under UploadGuard before uploading.
+    // send_ping_locked_at re-evaluates the UTC day and saved state under UploadGuard right before sending.
     build_ping_payload(state, &build_id, gpu_vendor, &day, &week)?;
 
-    Some(PreparedPing { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), now, day, week, build_id, gpu_vendor })
+    Some(PreparedPing { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), build_id, gpu_vendor })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -432,15 +436,16 @@ fn prepare_report(
     Some(Prepared { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), now, trigger, build_id, sig, json_bytes, meta_b64 })
 }
 
-/// Uploads any prepared issue report and/or anonymous check-in under a cross-process lock, re-checking saved state before
-/// sending so rapid restarts cannot double-count players or race on `report_state.json`. Returns `(report_sent, ping_sent)`.
+/// Uploads any prepared anonymous check-in and/or issue report under a cross-process lock, re-checking saved state before
+/// sending so rapid restarts cannot double-count players or race on `report_state.json`. The tiny check-in runs first so a
+/// large issue report upload cannot delay it across UTC midnight. Returns `(report_sent, ping_sent)`.
 pub fn send_exit(work: PreparedExit) -> (bool, bool) {
-    let Some(cfg_dir) = work.report.as_ref().map(|r| r.config_dir.clone()).or_else(|| work.ping.as_ref().map(|p| p.config_dir.clone())) else {
+    let Some(cfg_dir) = work.ping.as_ref().map(|p| p.config_dir.clone()).or_else(|| work.report.as_ref().map(|r| r.config_dir.clone())) else {
         return (false, false);
     };
     let _guard = UploadGuard::acquire(&cfg_dir);
+    let ping_sent = work.ping.is_some_and(|p| send_ping_locked_at(p, now_unix_s(), post_ping_stdin));
     let report_sent = work.report.is_some_and(send_locked);
-    let ping_sent = work.ping.is_some_and(|p| send_ping_locked(p, |url, body| post_stdin(url, "application/json", None, "10", body)));
     (report_sent, ping_sent)
 }
 
@@ -463,6 +468,29 @@ fn post_stdin(url: &str, content_type: &str, extra_header: Option<&str>, max_tim
         }
     }
     child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+/// POSTs a small JSON check-in over stdin and returns `Some(server_day)` on HTTP 2xx (`None` on failure).
+fn post_ping_stdin(url: &str, body: &[u8]) -> Option<Option<String>> {
+    let mut cmd = crate::update::curl();
+    cmd.args(["--max-time", "10", "--request", "POST", "--header", "Content-Type: application/json", "--data-binary", "@-", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(body).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let server_day = serde_json::from_slice::<PingResponse>(&out.stdout).ok().and_then(|r| r.day).filter(|d| parse_ymd(d).is_some());
+    Some(server_day)
 }
 
 /// Compresses and uploads a previously snapshotted report (caller holds `UploadGuard`).
@@ -490,21 +518,25 @@ fn send_locked(p: Prepared) -> bool {
     ok
 }
 
-/// Re-checks saved opt-in and ping state under `UploadGuard`, builds the fresh payload, and uploads it via `poster`.
-fn send_ping_locked<F: FnOnce(&str, &[u8]) -> bool>(p: PreparedPing, poster: F) -> bool {
+/// Re-checks saved opt-in and ping state under `UploadGuard` at send time `now`, sends the check-in with its UTC `day`,
+/// and persists the Worker-agreed day/week so midnight transitions and clock skew never double-count a day.
+fn send_ping_locked_at<F: FnOnce(&str, &[u8]) -> Option<Option<String>>>(p: PreparedPing, now: u64, poster: F) -> bool {
     if !is_enabled_on_disk(&p.config_dir) {
         return false;
     }
-    let state = load_rate_state(&p.config_dir, p.now);
-    let Some(json_bytes) = build_ping_payload(&state, &p.build_id, p.gpu_vendor, &p.day, &p.week) else {
+    let (day, week) = utc_day_and_week(now);
+    let state = load_rate_state(&p.config_dir, now);
+    let Some((json_bytes, new_build, new_day, new_week)) = build_ping_payload(&state, &p.build_id, p.gpu_vendor, &day, &week) else {
         return false;
     };
     let url = format!("{}/v1/ping", p.base_url);
-    let ok = poster(&url, &json_bytes);
-    if ok {
-        record_ping_sent(&p.config_dir, p.now, &p.build_id, &p.day, &p.week);
-    }
-    ok
+    let Some(server_day) = poster(&url, &json_bytes) else {
+        return false;
+    };
+    let agreed_day = server_day.filter(|d| parse_ymd(d).is_some()).unwrap_or(day);
+    let agreed_week = iso_week_from_ymd(&agreed_day).unwrap_or(week);
+    record_ping_sent(&p.config_dir, now, &p.build_id, new_build, new_day.then_some(agreed_day.as_str()), new_week.then_some(agreed_week.as_str()));
+    true
 }
 
 fn now_unix_s() -> u64 {
@@ -770,13 +802,37 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 fn utc_day_and_week(unix_secs: u64) -> (String, String) {
     let days = (unix_secs / DAY_SECS) as i64;
     let (y, m, d) = civil_from_days(days);
+    (format!("{y:04}-{m:02}-{d:02}"), iso_week_from_days(days))
+}
+
+fn iso_week_from_days(days: i64) -> String {
     // 1970-01-01 was Thursday (ISO weekday 3 with Monday = 0).
     let dow = (days + 3).rem_euclid(7);
     let thursday = days + (3 - dow);
     let (iso_y, _, _) = civil_from_days(thursday);
     let jan1 = days_from_civil(iso_y, 1, 1);
     let iso_w = (thursday - jan1) / 7 + 1;
-    (format!("{y:04}-{m:02}-{d:02}"), format!("{iso_y:04}-W{iso_w:02}"))
+    format!("{iso_y:04}-W{iso_w:02}")
+}
+
+fn parse_ymd(s: &str) -> Option<(i64, u32, u32)> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    (civil_from_days(days) == (y, m, d)).then_some((y, m, d))
+}
+
+fn iso_week_from_ymd(s: &str) -> Option<String> {
+    let (y, m, d) = parse_ymd(s)?;
+    Some(iso_week_from_days(days_from_civil(y, m, d)))
 }
 
 /// A log line's time in seconds: "[  12.345678 I t1 name] ...".
@@ -1055,19 +1111,23 @@ fn record_sent(config_dir: &Path, now: u64, trigger: &str, build_id: &str, sig: 
     save_rate_state(config_dir, &st);
 }
 
-fn record_ping_sent(config_dir: &Path, now: u64, build_id: &str, day: &str, week: &str) {
+fn record_ping_sent(config_dir: &Path, now: u64, build_id: &str, new_build: bool, day: Option<&str>, week: Option<&str>) {
     let mut st = load_rate_state(config_dir, now);
-    if !st.ping.seen_builds.iter().any(|b| b == build_id) {
+    if new_build && !st.ping.seen_builds.iter().any(|b| b == build_id) {
         st.ping.seen_builds.push(build_id.to_string());
         if st.ping.seen_builds.len() > MAX_SEEN_BUILDS {
             let excess = st.ping.seen_builds.len() - MAX_SEEN_BUILDS;
             st.ping.seen_builds.drain(0..excess);
         }
     }
-    st.ping.last_day.insert(build_id.to_string(), day.to_string());
-    st.ping.last_day.retain(|_, v| v == day);
-    st.ping.last_week.insert(build_id.to_string(), week.to_string());
-    st.ping.last_week.retain(|_, v| v == week);
+    if let Some(d) = day {
+        st.ping.last_day.insert(build_id.to_string(), d.to_string());
+        st.ping.last_day.retain(|_, v| v == d);
+    }
+    if let Some(w) = week {
+        st.ping.last_week.insert(build_id.to_string(), w.to_string());
+        st.ping.last_week.retain(|_, v| v == w);
+    }
     save_rate_state(config_dir, &st);
 }
 
@@ -1531,12 +1591,13 @@ mod tests {
         fs::write(game_dir.join("fefw.log"), log_v1).unwrap();
         let files = [ReportFile { name: "fefw.log".into(), fresh: true }];
 
-        let send_capture = |p: PreparedPing| -> Option<serde_json::Value> {
+        let send_capture = |p: PreparedPing, at: u64, server_day: Option<&str>| -> Option<serde_json::Value> {
             let _guard = UploadGuard::acquire(&p.config_dir);
             let mut captured = None;
-            let sent = send_ping_locked(p, |_, body| {
+            let reply = server_day.map(str::to_string);
+            let sent = send_ping_locked_at(p, at, |_, body| {
                 captured = serde_json::from_slice(body).ok();
-                true
+                Some(reply)
             });
             assert_eq!(sent, captured.is_some());
             captured
@@ -1544,19 +1605,21 @@ mod tests {
 
         let mon = (days_from_civil(2026, 11, 30) as u64) * DAY_SECS + 3600; // 2026-11-30, 2026-W49
         let tue = mon + DAY_SECS; // 2026-12-01, 2026-W49
+        let wed = tue + DAY_SECS; // 2026-12-02, 2026-W49
         let next_mon = mon + 7 * DAY_SECS; // 2026-12-07, 2026-W50
 
         // Simulate two rapid startup crashes preparing before either finishes uploading:
-        // only the first send_ping_locked must actually POST; the second must skip after re-reading state.
+        // only the first send_ping_locked_at must actually POST; the second must skip after re-reading state.
         let p1 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(1)), &files, None, mon).ping.expect("first ping");
         let p1_retry = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(1)), &files, None, mon + 5).ping.expect("overlapping retry ping");
-        let v1 = send_capture(p1).expect("first ping sends");
+        let v1 = send_capture(p1, mon + 1, Some("2026-11-30")).expect("first ping sends");
         assert_eq!(v1["build_id"], "0.6.0");
         assert_eq!(v1["gpu_vendor"], "nvidia");
+        assert_eq!(v1["day"], "2026-11-30");
         assert_eq!(v1["new_build"], true);
         assert_eq!(v1["new_day"], true);
         assert_eq!(v1["new_week"], true);
-        assert!(send_capture(p1_retry).is_none(), "overlapping retry must not double-count");
+        assert!(send_capture(p1_retry, mon + 6, Some("2026-11-30")).is_none(), "overlapping retry must not double-count");
 
         // Second run on 0.6.0 later on Monday: no ping prepared at all.
         assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon + 600).ping.is_none());
@@ -1569,28 +1632,41 @@ mod tests {
         fs::write(game_dir.join("fefw.log"), log_v2).unwrap();
         let p2 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon + 1200).ping.expect("new build ping");
         let p3_overlap = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, tue).ping.expect("overlapping next day ping");
-        let v2 = send_capture(p2).expect("new build sends");
+        let v2 = send_capture(p2, mon + 1201, Some("2026-11-30")).expect("new build sends");
         assert_eq!(v2["build_id"], "0.6.1");
+        assert_eq!(v2["day"], "2026-11-30");
         assert_eq!(v2["new_build"], true);
         assert_eq!(v2["new_day"], true);
         assert_eq!(v2["new_week"], true);
 
-        let v3 = send_capture(p3_overlap).expect("next day sends with recomputed flags");
+        // Prepared just before midnight on Tuesday, sent after UTC midnight into Wednesday:
+        // send_ping_locked_at uses send time (Wednesday) and persists the Worker-agreed day so Wednesday is not double-counted.
+        let v3 = send_capture(p3_overlap, wed, Some("2026-12-02")).expect("cross-midnight send uses send-time day");
+        assert_eq!(v3["day"], "2026-12-02");
         assert_eq!(v3["new_build"], false);
         assert_eq!(v3["new_day"], true);
         assert_eq!(v3["new_week"], false);
+        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, wed + 60).ping.is_none());
+
+        // If the Worker clamps a skewed client clock to its own day, the client records the Worker's day.
+        let skewed_thu = wed + DAY_SECS; // 2026-12-03 locally, Worker clamps to 2026-12-04
+        let p_skew = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, skewed_thu).ping.expect("skewed day ping");
+        let v_skew = send_capture(p_skew, skewed_thu, Some("2026-12-04")).expect("skewed ping sends");
+        assert_eq!(v_skew["day"], "2026-12-03");
+        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, skewed_thu + DAY_SECS).ping.is_none());
 
         // Next Monday (new ISO week) on 0.6.1: new_day and new_week are true, new_build stays false.
         let p4 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon).ping.expect("next week ping");
         let p4_optout = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon + 10).ping.expect("prepared before opt-out");
-        let v4 = send_capture(p4).expect("next week sends");
+        let v4 = send_capture(p4, next_mon, Some("2026-12-07")).expect("next week sends");
+        assert_eq!(v4["day"], "2026-12-07");
         assert_eq!(v4["new_build"], false);
         assert_eq!(v4["new_day"], true);
         assert_eq!(v4["new_week"], true);
 
         // Opting out stops both new prepares and any already-prepared ping before upload.
         fs::write(cfg_dir.join("launcher.json"), r#"{"send_reports": false}"#).unwrap();
-        assert!(send_capture(p4_optout).is_none());
+        assert!(send_capture(p4_optout, next_mon + 15, Some("2026-12-07")).is_none());
         assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon + DAY_SECS).is_empty());
 
         let _ = fs::remove_dir_all(&root);

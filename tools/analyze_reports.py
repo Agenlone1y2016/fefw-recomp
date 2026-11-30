@@ -285,10 +285,11 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
     """Combines daily check-in counters with report counts grouped by `keys` (subset of version, os, gpu_vendor, day).
 
     Totals (`reports`, `crashes`, `perf`) include all matching downloaded reports in the group; rates (`rep/100pd`,
-    `crash/100pd`) only count reports uploaded on days that have recorded check-ins for that group so archived reports
-    from outside the check-in period never inflate rates.
+    `crash/100pd`) only count reports whose exact `(day, version, os, gpu_vendor)` cell has recorded check-in data,
+    checked before merging into display groups so older versions or days without check-ins never inflate rates.
     """
     buckets: dict[tuple[str, ...], dict] = {}
+    covered_cells: set[tuple[str, str, str, str]] = set()
 
     def bucket(g: tuple[str, ...]) -> dict:
         return buckets.setdefault(g, {
@@ -304,6 +305,8 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
         })
 
     for row in stats_rows:
+        if row["daily_active"] > 0:
+            covered_cells.add((row["day"], row["version"], row["os"], row["gpu_vendor"]))
         g = tuple(row[k] for k in keys)
         b = bucket(g)
         b["new_players"] += row["new_players"]
@@ -321,7 +324,7 @@ def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[
         elif rep.trigger in _PERF_TRIGGERS:
             b["perf"] += 1
         rep_day = rep.created[:10] if rep.created else ""
-        if rep_day and rep_day in b["by_day"]:
+        if rep_day and (rep_day, rep.version, rep.os.lower(), rep.gpu_vendor.lower()) in covered_cells:
             b["rate_reports"] += 1
             if is_crash:
                 b["rate_crashes"] += 1

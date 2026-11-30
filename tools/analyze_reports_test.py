@@ -285,6 +285,23 @@ class ReportTest(unittest.TestCase):
         self.assertAlmostEqual(row60["crashes_per_100_player_days"], 2.0)  # 2 / 100 player-days, not 3 / 100
         self.assertIn("1 report(s) outside recorded check-in days", self.run_tool("players", "--version", "0.6.0"))
 
+        # Grouping by OS must NOT let a same-day crash from an older version without check-ins inflate rates.
+        self.add(
+            "ffff",
+            created="2026-11-30T11:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.5.0 (v0.5.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        by_os = json.loads(self.run_tool("players", "--by", "os", "--os", "windows", "--json"))
+        win_row = by_os["groups"][0]
+        self.assertEqual(win_row["crashes"], 4)  # 3 on 0.6.0 + 1 on 0.5.0
+        self.assertEqual(win_row["rate_crashes"], 2)  # only the 2 covered (2026-11-30, 0.6.0, windows, nvidia) crashes
+        self.assertEqual(win_row["excluded_from_rate"], 2)
+        self.assertAlmostEqual(win_row["crashes_per_100_player_days"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
