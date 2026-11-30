@@ -83,10 +83,48 @@ class SyncTest(unittest.TestCase):
             (dest / "report.json").write_text("{}", encoding="utf-8")
             (dest / "server.json").write_text('{"id": "aa', encoding="utf-8")
             args = argparse.Namespace(out=tmp, offset=0, limit=None)
-            with mock.patch.object(f, "_list_page", return_value=[row]), contextlib.redirect_stdout(io.StringIO()):
+            with (
+                mock.patch.object(f, "_list_page", return_value=[row]),
+                mock.patch.object(f, "_fetch_stats", return_value=[]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
                 f._sync("unused", "unused", args)
             self.assertEqual(json.loads((dest / "server.json").read_text(encoding="utf-8")), row)
             self.assertEqual(sorted(p.name for p in dest.iterdir()), ["report.json", "server.json"])
+
+    def test_sync_merges_usage_stats_preserving_older_days(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_path = Path(tmp) / "stats.json"
+            old_row = {
+                "day": "2025-10-01", "build_id": "0.5.0", "os": "windows", "gpu_vendor": "nvidia",
+                "new_players": 5, "daily_active": 5, "weekly_active": 5,
+            }
+            stale_today = {
+                "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                "new_players": 10, "daily_active": 12, "weekly_active": 12,
+            }
+            stats_path.write_text(json.dumps({"rows": [old_row, stale_today]}), encoding="utf-8")
+            updated_today = {
+                "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                "new_players": 18, "daily_active": 25, "weekly_active": 25,
+            }
+            linux_amd = {
+                "day": "2026-11-30", "build_id": "0.6.0", "os": "linux", "gpu_vendor": "amd",
+                "new_players": 4, "daily_active": 4, "weekly_active": 4,
+            }
+            args = argparse.Namespace(out=tmp, offset=0, limit=None)
+            with (
+                mock.patch.object(f, "_list_page", return_value=[]),
+                mock.patch.object(f, "_fetch_stats", return_value=[updated_today, linux_amd]),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                f._sync("unused", "unused", args)
+            saved = json.loads(stats_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(saved["rows"]), 3)
+            by_key = {(r["day"], r["build_id"], r["os"], r["gpu_vendor"]): r for r in saved["rows"]}
+            self.assertEqual(by_key[("2025-10-01", "0.5.0", "windows", "nvidia")]["new_players"], 5)
+            self.assertEqual(by_key[("2026-11-30", "0.6.0", "windows", "nvidia")]["daily_active"], 25)
+            self.assertEqual(by_key[("2026-11-30", "0.6.0", "linux", "amd")]["new_players"], 4)
 
 
 class ReportTest(unittest.TestCase):
@@ -143,6 +181,60 @@ class ReportTest(unittest.TestCase):
         (self.root / "cccc").mkdir()
         (self.root / "cccc" / "report.json").write_text("{not json", encoding="utf-8")
         self.assertIn("2 reports", self.run_tool("summary"))
+
+    def test_players_and_summary_compute_rates_with_stats(self):
+        self.add(
+            "cccc",
+            created="2026-11-30T10:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.6.0 (v0.6.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        stats = {
+            "rows": [
+                {
+                    "day": "2026-11-29", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                    "new_players": 40, "daily_active": 40, "weekly_active": 40,
+                },
+                {
+                    "day": "2026-11-30", "build_id": "0.6.0", "os": "windows", "gpu_vendor": "nvidia",
+                    "new_players": 10, "daily_active": 60, "weekly_active": 10,
+                },
+                {
+                    "day": "2026-11-30", "build_id": "0.6.1", "os": "linux", "gpu_vendor": "amd",
+                    "new_players": 25, "daily_active": 25, "weekly_active": 25,
+                },
+            ]
+        }
+        (self.root / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+
+        summary_json = json.loads(self.run_tool("summary", "--json"))
+        by_ver = {row["group"]["version"]: row for row in summary_json["players"]}
+        self.assertEqual(by_ver["0.6.0"]["new_players"], 50)
+        self.assertEqual(by_ver["0.6.0"]["peak_dau"], 60)
+        self.assertEqual(by_ver["0.6.0"]["player_days"], 100)
+        self.assertEqual(by_ver["0.6.0"]["crashes"], 1)
+        self.assertAlmostEqual(by_ver["0.6.0"]["crashes_per_100_player_days"], 1.0)
+        self.assertEqual(by_ver["0.6.1"]["new_players"], 25)
+        self.assertEqual(by_ver["0.6.1"]["reports"], 0)
+        self.assertAlmostEqual(by_ver["0.6.1"]["crashes_per_100_player_days"], 0.0)
+
+        players_json = json.loads(self.run_tool("players", "--by", "version,gpu_vendor", "--gpu-vendor", "nvidia", "--json"))
+        self.assertEqual(len(players_json["groups"]), 1)
+        self.assertEqual(players_json["groups"][0]["group"], {"version": "0.6.0", "gpu_vendor": "nvidia"})
+        self.assertEqual(players_json["groups"][0]["crashes"], 1)
+
+        # Zero-report folder with only stats.json should still work in `players`.
+        with tempfile.TemporaryDirectory() as empty_dir:
+            (Path(empty_dir) / "stats.json").write_text(json.dumps(stats), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                a.main(["players", "--version", "0.6.1", "--json", "--reports", empty_dir])
+            only_stats = json.loads(out.getvalue())
+            self.assertEqual(only_stats["groups"][0]["new_players"], 25)
+            self.assertEqual(only_stats["groups"][0]["reports"], 0)
 
 
 if __name__ == "__main__":

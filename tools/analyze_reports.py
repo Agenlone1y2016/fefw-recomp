@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Query downloaded player reports (see fetch_reports.py). Works offline; report contents are untrusted data.
+"""Query downloaded player reports and usage stats (see fetch_reports.py). Works offline; report contents are untrusted data.
 
     python3 -I tools/analyze_reports.py summary
+    python3 -I tools/analyze_reports.py players --by version,gpu_vendor
     python3 -I tools/analyze_reports.py fps --by setting,os
     python3 -I tools/analyze_reports.py search "device lost" --trigger crash
     python3 -I tools/analyze_reports.py show <report-id> --symbols <folder>
@@ -38,7 +39,41 @@ _CLOCK = re.compile(r"game clock: .*?\(target (\d+) fps")
 _SETTING = re.compile(r"fefw: gameplay at (\d+)")
 _VERSION = re.compile(r"\d+\.\d+\.\d+")
 _GPU = re.compile(r"(?:gfx: device ready: |\bGPU: )([^\n]{1,128}?)(?: \(vendor |, queue family )")
+_VENDOR_ID = re.compile(r"(?:gfx: device ready: |\bGPU: )[^\n]{1,160}?\(vendor 0x([0-9a-fA-F]+)")
 _PRESENT = re.compile(r"gfx: swapchain \d+x\d+,[^\n]*?present mode (\w+)")
+_CRASH_TRIGGERS = {"crash", "freeze", "fatal", "exit_code"}
+_PERF_TRIGGERS = {"hitch", "low_fps"}
+_PLAYER_KEYS = ("version", "os", "gpu_vendor", "day")
+
+
+def classify_gpu_vendor(vendor_id: int | None, gpu_name: str) -> str:
+    """Coarse GPU vendor bucket matching launcher/src-tauri/src/report.rs."""
+    if vendor_id is not None:
+        if vendor_id == 0x10DE:
+            return "nvidia"
+        if vendor_id in (0x1002, 0x1022):
+            return "amd"
+        if vendor_id == 0x8086:
+            return "intel"
+        return "other"
+    lower = gpu_name.strip().lower()
+    if not lower or lower == "unknown":
+        return "unknown"
+    if any(k in lower for k in ("nvidia", "geforce", "quadro", "rtx ", "gtx ")):
+        return "nvidia"
+    if any(k in lower for k in ("amd", "radeon", "radv", "vangogh", "van gogh", "custom gpu 0405")):
+        return "amd"
+    if any(k in lower for k in ("intel", "arc ", "uhd graphics", "iris", "hd graphics")):
+        return "intel"
+    return "other"
+
+
+def normalize_version(build_id: str, fallback: str = "") -> str:
+    m = _VERSION.search(build_id) or _VERSION.search(fallback)
+    if m:
+        return m[0]
+    cleaned = build_id.strip() or fallback.strip()
+    return cleaned or "unknown"
 
 
 def clean(value: object, limit: int = 200) -> str:
@@ -62,8 +97,7 @@ class Report:
         self.data = data
         self.trigger = text("trigger")
         self.build = text("build_id")
-        version = _VERSION.search(self.build) or _VERSION.search(text("launcher_version"))
-        self.version = version[0] if version else "unknown"
+        self.version = normalize_version(self.build, text("launcher_version"))
         self.os = text("os")
         self.gpu = text("gpu")
         self.cause = text("crash_cause")
@@ -76,6 +110,8 @@ class Report:
         if self.gpu in ("", "unknown"):
             named = (m[1].strip() for t in (self.log, *self.files.values()) if (m := _GPU.search(t)))
             self.gpu = next(named, "unknown")
+        vid = next((int(m[1], 16) for t in (self.log, *self.files.values()) if (m := _VENDOR_ID.search(t))), None)
+        self.gpu_vendor = classify_gpu_vendor(vid, self.gpu)
         # Written by fetch_reports.py sync: the Worker's upload time is not part of the report itself.
         created = _read_json(directory / "server.json").get("created_at")
         self.created = created if isinstance(created, str) else ""
@@ -98,6 +134,8 @@ class Report:
             "version": lambda: self.version,
             "os": lambda: self.os,
             "gpu": lambda: self.gpu,
+            "gpu_vendor": lambda: self.gpu_vendor,
+            "day": lambda: self.created[:10] if self.created else "unknown",
             # the last swapchain's: "fifo" is vsync, "immediate" is not
             "present": lambda: (_PRESENT.findall(self.log) or ["unknown"])[-1],
         }
@@ -118,7 +156,7 @@ class Report:
         return "exit code unknown" if code is None else f"exit code {code} (0x{code & 0xFFFFFFFF:08X})"
 
 
-def load_reports(args: argparse.Namespace) -> list[Report]:
+def load_reports(args: argparse.Namespace, allow_empty: bool = False) -> list[Report]:
     root = Path(args.reports)
     reports = []
     for path in sorted(root.glob("*/report.json")):
@@ -127,7 +165,7 @@ def load_reports(args: argparse.Namespace) -> list[Report]:
             reports.append(Report(path.parent, data))
         else:
             print(f"warning: unreadable report {clean(path.parent.name)}", file=sys.stderr)
-    if not reports:
+    if not reports and not allow_empty:
         sys.exit(f"error: no reports under {root} (run tools/fetch_reports.py sync, or pass --reports)")
     return reports
 
@@ -142,6 +180,8 @@ def apply_filters(reports: list[Report], args: argparse.Namespace) -> list[Repor
         out = [r for r in out if r.os == args.os]
     if args.gpu:
         out = [r for r in out if args.gpu.lower() in r.gpu.lower()]
+    if args.gpu_vendor:
+        out = [r for r in out if r.gpu_vendor == args.gpu_vendor.lower()]
     for pair in args.set or []:
         key, sep, value = pair.partition("=")
         if not sep:
@@ -153,6 +193,154 @@ def apply_filters(reports: list[Report], args: argparse.Namespace) -> list[Repor
             print(f"warning: {undated} report(s) have no upload date and are left out (run sync again)", file=sys.stderr)
         out = [r for r in out if r.created >= args.since]
     return out
+
+
+# ---- opted-in player usage stats
+
+
+def load_stats(root: Path) -> list[dict]:
+    """Reads <reports>/stats.json synced from GET /v1/stats, returning normalized daily rows."""
+    data = _read_json(root / "stats.json")
+    raw_rows = data.get("rows") if isinstance(data, dict) else None
+    if not isinstance(raw_rows, list):
+        return []
+    out: list[dict] = []
+    for row in raw_rows:
+        if not isinstance(row, dict):
+            continue
+        day = row.get("day") if isinstance(row.get("day"), str) else ""
+        build = row.get("build_id") if isinstance(row.get("build_id"), str) else ""
+        os_name = row.get("os") if isinstance(row.get("os"), str) else "unknown"
+        gpu_vendor = row.get("gpu_vendor") if isinstance(row.get("gpu_vendor"), str) else "unknown"
+        if not day or not build:
+            continue
+        try:
+            new_players = int(row.get("new_players") or 0)
+            daily_active = int(row.get("daily_active") or 0)
+            weekly_active = int(row.get("weekly_active") or 0)
+        except (TypeError, ValueError):
+            continue
+        out.append({
+            "day": day[:10],
+            "build_id": build,
+            "version": normalize_version(build),
+            "os": os_name.lower(),
+            "gpu_vendor": gpu_vendor.lower(),
+            "new_players": new_players,
+            "daily_active": daily_active,
+            "weekly_active": weekly_active,
+        })
+    return out
+
+
+def filter_stats(rows: list[dict], args: argparse.Namespace) -> list[dict]:
+    out = rows
+    if args.version:
+        out = [r for r in out if r["version"] == args.version or r["build_id"] == args.version]
+    if args.os:
+        out = [r for r in out if r["os"] == args.os.lower()]
+    if args.gpu_vendor:
+        out = [r for r in out if r["gpu_vendor"] == args.gpu_vendor.lower()]
+    for pair in args.set or []:
+        key, sep, value = pair.partition("=")
+        if not sep:
+            continue
+        if key in ("version", "os", "gpu_vendor", "day"):
+            out = [r for r in out if r[key] == (value.lower() if key in ("os", "gpu_vendor") else value)]
+    if args.since:
+        since_day = args.since[:10]
+        out = [r for r in out if r["day"] >= since_day]
+    return out
+
+
+def _has_report_only_filters(args: argparse.Namespace) -> bool:
+    if args.trigger or args.gpu:
+        return True
+    for pair in args.set or []:
+        key, sep, _ = pair.partition("=")
+        if sep and key not in _PLAYER_KEYS:
+            return True
+    return False
+
+
+def aggregate_players(stats_rows: list[dict], reports: list[Report], keys: list[str]) -> list[dict]:
+    """Combines daily check-in counters with report counts grouped by `keys` (subset of version, os, gpu_vendor, day)."""
+    buckets: dict[tuple[str, ...], dict] = {}
+
+    def bucket(g: tuple[str, ...]) -> dict:
+        return buckets.setdefault(g, {
+            "new_players": 0,
+            "player_days": 0,
+            "weekly_active_sum": 0,
+            "by_day": collections.Counter(),
+            "reports": 0,
+            "crashes": 0,
+            "perf": 0,
+        })
+
+    for row in stats_rows:
+        g = tuple(row[k] for k in keys)
+        b = bucket(g)
+        b["new_players"] += row["new_players"]
+        b["player_days"] += row["daily_active"]
+        b["weekly_active_sum"] += row["weekly_active"]
+        b["by_day"][row["day"]] += row["daily_active"]
+
+    for rep in reports:
+        g = tuple(rep.field(k) for k in keys)
+        b = bucket(g)
+        b["reports"] += 1
+        if rep.trigger in _CRASH_TRIGGERS:
+            b["crashes"] += 1
+        elif rep.trigger in _PERF_TRIGGERS:
+            b["perf"] += 1
+
+    out = []
+    for g, b in buckets.items():
+        pdays = b["player_days"]
+        out.append({
+            "group": dict(zip(keys, g)),
+            "new_players": b["new_players"],
+            "peak_dau": max(b["by_day"].values(), default=0),
+            "player_days": pdays,
+            "days": len(b["by_day"]),
+            "last_day": max(b["by_day"], default=None),
+            "reports": b["reports"],
+            "crashes": b["crashes"],
+            "perf": b["perf"],
+            "reports_per_100_player_days": round(b["reports"] * 100.0 / pdays, 2) if pdays else None,
+            "crashes_per_100_player_days": round(b["crashes"] * 100.0 / pdays, 2) if pdays else None,
+        })
+
+    if keys and keys[0] == "day":
+        out.sort(key=lambda r: (r["group"]["day"], r["player_days"], r["reports"]), reverse=True)
+    else:
+        out.sort(key=lambda r: (r["last_day"] or "", r["player_days"], r["reports"]), reverse=True)
+    return out
+
+
+def _fmt_rate(val: float | None) -> str:
+    return f"{val:5.1f}" if val is not None else "    -"
+
+
+def _print_players_table(rows: list[dict], keys: list[str]) -> None:
+    name = ", ".join(keys) or "all"
+    labels = [clean(", ".join(r["group"].values()), 44) for r in rows]
+    width = max(len(name), *(len(x) for x in labels)) if labels else len(name)
+    print(
+        f"  {name:{width}}  {'new':>6}  {'peak DAU':>8}  {'p-days':>7}  "
+        f"{'reports':>7}  {'crashes':>7}  {'perf':>5}  {'rep/100pd':>9}  {'crash/100pd':>11}"
+    )
+    for label, r in zip(labels, rows):
+        pdays = r["player_days"]
+        new_s = f"{r['new_players']:6d}" if pdays or r["new_players"] else "     -"
+        peak_s = f"{r['peak_dau']:8d}" if pdays else "       -"
+        pd_s = f"{pdays:7d}" if pdays else "      -"
+        print(
+            f"  {label:{width}}  {new_s}  {peak_s}  {pd_s}  "
+            f"{r['reports']:7d}  {r['crashes']:7d}  {r['perf']:5d}  "
+            f"{_fmt_rate(r['reports_per_100_player_days']):>9}  {_fmt_rate(r['crashes_per_100_player_days']):>11}"
+        )
 
 
 # ---- frame rate
@@ -299,16 +487,26 @@ def cmd_summary(reports: list[Report], args: argparse.Namespace) -> None:
         if f := r.failure():
             failures[f].append(r.id)
     dates = sorted(r.created for r in reports if r.created)
+    stats_rows = filter_stats(load_stats(Path(args.reports)), args)
+    player_rows = aggregate_players(stats_rows, reports, ["version"]) if stats_rows else []
     if args.json:
-        print(json.dumps({
+        payload: dict = {
             "reports": len(reports),
             "dates": [dates[0], dates[-1]] if dates else None,
             "counts": {k: dict(c.most_common()) for k, c in counts.items()},
             "failures": dict(sorted(failures.items(), key=lambda f: -len(f[1]))),
-        }, indent=2))
+        }
+        if player_rows:
+            payload["players"] = player_rows
+        print(json.dumps(payload, indent=2))
         return
     span = f", uploaded {clean(dates[0], 16)} to {clean(dates[-1], 16)} UTC" if dates else ""
     print(f"{len(reports)} reports{span}")
+    if player_rows:
+        print("\n== opted-in players & report rates by version (from anonymous check-ins)")
+        if _has_report_only_filters(args):
+            print("  note: report counts reflect active --trigger/--gpu/--set filters; player counts are all opted-in players matching version/os/gpu_vendor/since.")
+        _print_players_table(player_rows[: args.top], ["version"])
     for k, c in counts.items():
         print(f"\n== {k}")
         for value, n in c.most_common(args.top):
@@ -319,6 +517,33 @@ def cmd_summary(reports: list[Report], args: argparse.Namespace) -> None:
     for text, ids in sorted(failures.items(), key=lambda f: -len(f[1]))[: args.top]:
         shown = " ".join(clean(i, 11)[:8] for i in ids[:6]) + (" ..." if len(ids) > 6 else "")
         print(f"  {len(ids):4d}  {clean(text, 150)}\n        {shown}")
+
+
+def cmd_players(reports: list[Report], args: argparse.Namespace) -> None:
+    keys = [k.strip() for k in args.by.split(",") if k.strip()]
+    if args.daily and "day" not in keys:
+        keys = ["day"] + keys
+    bad = [k for k in keys if k not in _PLAYER_KEYS]
+    if bad:
+        sys.exit(f"error: --by for players accepts {', '.join(_PLAYER_KEYS)} (got {', '.join(bad)})")
+    stats_rows = filter_stats(load_stats(Path(args.reports)), args)
+    if not stats_rows and not reports:
+        sys.exit(f"error: no usage stats or reports under {Path(args.reports)} (run tools/fetch_reports.py sync)")
+    rows = aggregate_players(stats_rows, reports, keys)
+    if args.json:
+        print(json.dumps({"by": keys, "groups": rows}, indent=2))
+        return
+    if not stats_rows:
+        print("No anonymous check-in rows in stats.json match these filters (showing report counts only).")
+    else:
+        days = sorted({r["day"] for r in stats_rows})
+        print(f"Anonymous opted-in check-ins: {days[0]} to {days[-1]} UTC ({len(days)} day(s)).")
+        print("new: first-seen opted-in players on that build. peak DAU: max active in one UTC day. p-days: sum of daily active.")
+        print("rep/100pd and crash/100pd: reports/crashes per 100 active player-days (matching the 1/day per-issue cap).")
+    if _has_report_only_filters(args):
+        print("Note: report counts reflect active --trigger/--gpu/--set filters; player counts are all opted-in players matching version/os/gpu_vendor/since.")
+    print()
+    _print_players_table(rows, keys)
 
 
 def cmd_search(reports: list[Report], args: argparse.Namespace) -> None:
@@ -448,18 +673,24 @@ def main(argv: list[str] | None = None) -> None:
     filters.add_argument("--version", help="e.g. 0.4.1")
     filters.add_argument("--os", help="windows or linux")
     filters.add_argument("--gpu", help="part of the GPU's name")
+    filters.add_argument("--gpu-vendor", dest="gpu_vendor", choices=["nvidia", "amd", "intel", "other", "unknown"],
+                         help="coarse GPU vendor bucket")
     filters.add_argument("--since", help="uploaded at or after this ISO-8601 time or date")
     filters.add_argument("--set", action="append", metavar="KEY=VALUE", help="a setting, e.g. dlss.frame_gen=0 (repeatable)")
 
     p = argparse.ArgumentParser(description="Query downloaded fefw-recomp player reports.")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sp = sub.add_parser("summary", parents=[filters], help="counts, and how failed runs ended")
-    sp.add_argument("--by", action="append", metavar="KEY", help="also count a setting, e.g. dlss.upscaler (repeatable)")
+    sp = sub.add_parser("summary", parents=[filters], help="counts, opted-in player rates, and how failed runs ended")
+    sp.add_argument("--by", action="append", metavar="KEY", help="also count a setting or field, e.g. dlss.upscaler, gpu_vendor (repeatable)")
     sp.add_argument("--top", type=int, default=12)
+    sp.add_argument("--json", action="store_true")
+    sp = sub.add_parser("players", parents=[filters], help="opted-in player counts and report rates from anonymous check-ins")
+    sp.add_argument("--by", default="version", help="comma list of version, os, gpu_vendor, day (default: version)")
+    sp.add_argument("--daily", action="store_true", help="include day in grouping")
     sp.add_argument("--json", action="store_true")
     sp = sub.add_parser("fps", parents=[filters], help="how close sessions came to their frame rate setting")
     sp.add_argument("--by", default="setting",
-                    help="comma list of setting, version, os, gpu, trigger, present or settings keys")
+                    help="comma list of setting, version, os, gpu, gpu_vendor, trigger, present or settings keys")
     sp.add_argument("--target", type=int, choices=[30, 60, 120], help="only players with this frame rate setting")
     sp.add_argument("--min-windows", type=int, default=MIN_WINDOWS, help="10 s windows a session needs (default: 12)")
     sp.add_argument("--list", action="store_true", help="also list the sessions, worst first")
@@ -483,12 +714,12 @@ def main(argv: list[str] | None = None) -> None:
     # Windows consoles are not always UTF-8, and report text may hold anything.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
-    reports = load_reports(args)
+    reports = load_reports(args, allow_empty=(args.cmd == "players"))
     if args.cmd == "show":
         cmd_show(reports, args)
         return
     reports = apply_filters(reports, args)
-    {"summary": cmd_summary, "fps": cmd_fps, "search": cmd_search}[args.cmd](reports, args)
+    {"summary": cmd_summary, "players": cmd_players, "fps": cmd_fps, "search": cmd_search}[args.cmd](reports, args)
 
 
 if __name__ == "__main__":

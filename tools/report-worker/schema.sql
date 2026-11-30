@@ -27,3 +27,16 @@ CREATE TABLE IF NOT EXISTS rate_limits (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rate_limits_day ON rate_limits (day);
+
+CREATE TABLE IF NOT EXISTS usage_daily (
+  day TEXT NOT NULL,
+  build_id TEXT NOT NULL,
+  os TEXT NOT NULL,
+  gpu_vendor TEXT NOT NULL,
+  new_players INTEGER NOT NULL DEFAULT 0,
+  daily_active INTEGER NOT NULL DEFAULT 0,
+  weekly_active INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, build_id, os, gpu_vendor)
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_daily_build ON usage_daily (build_id, day DESC);

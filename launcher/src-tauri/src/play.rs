@@ -470,13 +470,13 @@ pub fn start(
             other_fatal = Some(crate::memory::OUT_OF_MEMORY.to_string());
         }
         let message = exit_message(wait_err.as_deref(), code, other_fatal.as_deref(), cpu_fatal, crate::cpu::build_variant().is_some());
-        // Snapshot the finished run's log and crash files before Play becomes available again, so an immediate restart
-        // cannot truncate or rotate them before the background upload runs.
-        let prepared_report = crate::report::prepare(&report_opts, &dir, code, &files, other_fatal.as_deref());
+        // Snapshot the finished run's log, crash files, and any due anonymous check-in before Play becomes available again,
+        // so an immediate restart cannot truncate or rotate them before the background upload runs.
+        let prepared_exit = crate::report::prepare_exit(&report_opts, &dir, code, &files, other_fatal.as_deref());
         set_status(&app2, Status { state: "exited".into(), code, crashed, files, message });
-        if let Some(prepared) = prepared_report {
+        if !prepared_exit.is_empty() {
             std::thread::spawn(move || {
-                let _ = crate::report::send(prepared);
+                let _ = crate::report::send_exit(prepared_exit);
             });
         }
         if minimize {

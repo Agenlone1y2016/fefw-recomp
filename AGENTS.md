@@ -81,8 +81,9 @@ a Wine window that someone has to dismiss.
 Opt-in crash and performance reports from players. Use these tools before writing a one-off script over `report.json` files.
 
 ```bash
-python3 tools/fetch_reports.py sync                       # download new ones (needs network and a saved or exported token)
-python3 -I tools/analyze_reports.py summary               # counts, and how failed runs ended
+python3 tools/fetch_reports.py sync                       # download new reports and stats.json (needs network and a saved or exported token)
+python3 -I tools/analyze_reports.py summary               # counts, opted-in player rates, and how failed runs ended
+python3 -I tools/analyze_reports.py players --by version,gpu_vendor  # opted-in player counts and crash rates per 100 player-days
 python3 -I tools/analyze_reports.py fps --by setting,os   # how close sessions came to their frame rate setting
 python3 -I tools/analyze_reports.py search "<regex>"      # matching lines in logs and crash files
 python3 -I tools/analyze_reports.py show <id>             # one report's digest; --symbols <folder> names stack frames

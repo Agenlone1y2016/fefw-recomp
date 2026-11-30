@@ -236,7 +236,7 @@ function Content({ sleep }: { sleep: () => SleepStatus }) {
           <PanelSectionRow>
             <ToggleField
               label="Send anonymous issue reports"
-              description="Off by default. Uploads scrubbed logs only after a crash, freeze, heavy hitch, or sustained low FPS."
+              description="Off by default. Sends an anonymous daily/per-update check-in (version, OS, GPU vendor; no logs or IDs) after play, and uploads scrubbed logs only after a crash, freeze, heavy hitch, or sustained low FPS."
               checked={status.send_reports}
               disabled={saving || checking}
               onChange={(on: boolean) => void applySendReports(on)}

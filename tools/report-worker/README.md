@@ -3,7 +3,7 @@
 Minimal serverless receiver for opt-in, anonymized crash and performance reports sent by the launcher.
 
 - **Free tier**: Runs on a free `*.workers.dev` subdomain (no paid domain needed), 10 GB R2 storage, 5 GB D1 SQLite, 100k requests/day.
-- **Privacy**: Client IP addresses are never stored. All user paths, hostnames, and Steam IDs are scrubbed by the launcher before upload.
+- **Privacy**: Client IP addresses are never stored. All user paths, hostnames, and Steam IDs are scrubbed by the launcher before upload. Anonymous version check-ins (`POST /v1/ping`) contain no logs or identifiers and are stored only as aggregate daily counts (`usage_daily`) grouped by `(day, build_id, os, gpu_vendor)`.
 
 ## One-time setup
 
@@ -58,16 +58,18 @@ forget it. `FEFW_REPORT_URL` and `FEFW_REPORT_ADMIN_TOKEN` (or `--url` and `--to
 saved token is only sent to the saved URL.
 
 ```bash
-python3 tools/fetch_reports.py sync                  # every report not yet in work/reports
+python3 tools/fetch_reports.py sync                  # every report not yet in work/reports + usage stats.json
 python3 tools/fetch_reports.py sync --limit 30       # only look at the newest 30
 python3 tools/fetch_reports.py list
 python3 tools/fetch_reports.py list --trigger crash --limit 20
+python3 tools/fetch_reports.py stats                 # opted-in player counts by version (add --daily for daily rows)
 python3 tools/fetch_reports.py get <report-id>
 ```
 
 `sync` pages through the whole index and downloads only the reports that have no `report.json` under `--out`
 (default `work/reports`, relative to the current directory). Local copies stay after the Worker's 90-day retention
-drops them. It also writes each report's index row (upload time) to `server.json` beside it.
+drops them. It also writes each report's index row (upload time) to `server.json` beside it and merges anonymous
+opted-in check-in counts into `stats.json` (preserving older archived days locally).
 
 ## Analysing reports
 
@@ -75,6 +77,7 @@ drops them. It also writes each report's index row (upload time) to `server.json
 
 ```bash
 python3 -I tools/analyze_reports.py summary --since 2026-11-27 --by dlss.upscaler
+python3 -I tools/analyze_reports.py players --by version,gpu_vendor
 python3 -I tools/analyze_reports.py fps --by setting,dlss.frame_gen --list
 python3 -I tools/analyze_reports.py search "device lost" --trigger crash
 python3 -I tools/analyze_reports.py show <report-id> --symbols <unpacked symbols of its version>

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Opt-in, anonymized crash and performance report uploader.
+//! Opt-in, anonymized crash/performance report uploader and daily/per-update version check-in.
 //!
 //! Runs after `fefw.exe` exits when the player has opted in (`Config::send_reports`). Re-reads the saved preference on exit so
-//! opting out while the game runs stops that run's upload. Only fires when an issue is detected (fresh crash/freeze/fatal file,
-//! non-zero exit code, heavy hitches, or sustained low FPS), scrubs local paths (including configured `fefw.ini` paths such as
-//! `fs.save_dir`), usernames, hostnames and Steam IDs, saves the exact scrubbed JSON to `fefw_last_report.json` in the run
-//! folder so the player can inspect it, compresses it with zstd, and POSTs it to the configured Cloudflare Worker.
+//! opting out while the game runs stops any upload for that run.
+//! - **Anonymous check-in (`POST /v1/ping`)**: sent at most once per UTC day per build (and immediately on the first run of a new
+//!   build) with only the build version, OS, GPU vendor, and local first-seen/day/week flags — no logs, no hardware model, and no
+//!   user/device identifier.
+//! - **Issue report (`POST /v1/report`)**: only fires when an issue is detected (fresh crash/freeze/fatal file, non-zero exit code,
+//!   heavy hitches, or sustained low FPS), scrubs local paths (including configured `fefw.ini` paths such as `fs.save_dir`),
+//!   usernames, hostnames and Steam IDs, saves the exact scrubbed JSON to `fefw_last_report.json` in the run folder so the player
+//!   can inspect it, compresses it with zstd, and POSTs it to the configured Cloudflare Worker.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -68,6 +72,7 @@ struct LogMetrics {
     hitch_count: u32,
     build_id: String,
     gpu: String,
+    gpu_vendor_id: Option<u32>,
     play: PlayMetrics,
 }
 
@@ -121,10 +126,32 @@ struct ReportBundle<'a> {
     log: String,
 }
 
+#[derive(Serialize)]
+struct PingPayload<'a> {
+    build_id: &'a str,
+    os: &'a str,
+    gpu_vendor: &'a str,
+    new_build: bool,
+    new_day: bool,
+    new_week: bool,
+}
+
 #[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
 struct RateState {
     sent: Vec<SentEntry>,
+    ping: PingState,
 }
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct PingState {
+    seen_builds: Vec<String>,
+    last_day: BTreeMap<String, String>,
+    last_week: BTreeMap<String, String>,
+}
+
+const MAX_SEEN_BUILDS: usize = 64;
 
 #[derive(Serialize, Deserialize, Clone)]
 struct SentEntry {
@@ -176,27 +203,55 @@ impl Prepared {
     }
 }
 
-/// Checks whether the finished run had a crash or performance issue and, if opted in and within rate limits,
-/// snapshots and scrubs all files into memory (and saves `fefw_last_report.json`) before returning a `Prepared` upload.
-pub fn prepare(opts: &Options, game_dir: &Path, code: Option<i32>, files: &[ReportFile], crash_cause: Option<&str>) -> Option<Prepared> {
-    prepare_for_exit(opts, game_dir, Exit::Known(code), files, crash_cause)
+/// A self-contained snapshot of a finished run's anonymous version check-in.
+pub struct PreparedPing {
+    config_dir: PathBuf,
+    base_url: String,
+    now: u64,
+    day: String,
+    week: String,
+    build_id: String,
+    json_bytes: Vec<u8>,
 }
 
-/// Same as `prepare`, for a run started outside the launcher (such as a Steam shortcut in Game Mode) whose exit code is unknown.
-/// Only fresh files written during that run are inspected; a missing exit code does not trigger an `exit_code` report.
-pub fn prepare_external(opts: &Options, game_dir: &Path, files: &[ReportFile], crash_cause: Option<&str>) -> Option<Prepared> {
-    prepare_for_exit(opts, game_dir, Exit::Unknown, files, crash_cause)
+/// Everything to upload after a finished run: an optional full issue report and/or an optional daily/per-update check-in.
+#[derive(Default)]
+pub struct PreparedExit {
+    pub report: Option<Prepared>,
+    pub ping: Option<PreparedPing>,
 }
 
-fn prepare_for_exit(opts: &Options, game_dir: &Path, exit: Exit, files: &[ReportFile], crash_cause: Option<&str>) -> Option<Prepared> {
-    let cfg_dir = opts.config_dir.as_deref()?;
-    if !is_enabled_on_disk(cfg_dir) {
-        return None;
+impl PreparedExit {
+    pub fn is_empty(&self) -> bool {
+        self.report.is_none() && self.ping.is_none()
     }
-    let base_url = endpoint_url()?;
+}
+
+/// Inspects a finished run launched by the launcher and, if opted in, snapshots any due anonymous daily/per-update
+/// check-in plus any detected crash/performance report (saving `fefw_last_report.json` when a report is prepared).
+pub fn prepare_exit(opts: &Options, game_dir: &Path, code: Option<i32>, files: &[ReportFile], crash_cause: Option<&str>) -> PreparedExit {
+    prepare_exit_at(opts, game_dir, Exit::Known(code), files, crash_cause, now_unix_s())
+}
+
+/// Same as `prepare_exit`, for a run started outside the launcher (such as a Steam shortcut in Game Mode) whose exit code is unknown.
+/// Only fresh files written during that run are inspected; a missing exit code does not trigger an `exit_code` report.
+pub fn prepare_exit_external(opts: &Options, game_dir: &Path, files: &[ReportFile], crash_cause: Option<&str>) -> PreparedExit {
+    prepare_exit_at(opts, game_dir, Exit::Unknown, files, crash_cause, now_unix_s())
+}
+
+fn prepare_exit_at(opts: &Options, game_dir: &Path, exit: Exit, files: &[ReportFile], crash_cause: Option<&str>, now: u64) -> PreparedExit {
+    let Some(cfg_dir) = opts.config_dir.as_deref() else {
+        return PreparedExit::default();
+    };
+    if !is_enabled_on_disk(cfg_dir) {
+        return PreparedExit::default();
+    }
+    let Some(base_url) = endpoint_url() else {
+        return PreparedExit::default();
+    };
 
     if exit == Exit::Unknown && !files.iter().any(|f| f.fresh) {
-        return None;
+        return PreparedExit::default();
     }
 
     let log_raw = if exit == Exit::Unknown && !files.iter().any(|f| f.fresh && f.name == "fefw.log") {
@@ -205,7 +260,6 @@ fn prepare_for_exit(opts: &Options, game_dir: &Path, exit: Exit, files: &[Report
         read_log_bounded(&game_dir.join("fefw.log"))
     };
     let metrics = parse_log_metrics(&log_raw);
-    let trigger = detect_trigger(exit, files, &metrics)?;
 
     // the crash and freeze files of this run: they name the cause and the GPU where the log does not
     let mut found = BTreeMap::new();
@@ -216,11 +270,67 @@ fn prepare_for_exit(opts: &Options, game_dir: &Path, exit: Exit, files: &[Report
             }
         }
     }
+
+    let state = load_rate_state(cfg_dir, now);
+
+    // Anonymous daily / per-update check-in (version, OS, GPU vendor; no logs, no hardware model, no ID).
+    let ping = prepare_ping(cfg_dir, &base_url, now, &state, &metrics, &found, &opts.launcher_version);
+
+    let report = prepare_report(opts, cfg_dir, &base_url, game_dir, exit, files, crash_cause, now, &state, &log_raw, &metrics, found);
+
+    PreparedExit { report, ping }
+}
+
+fn prepare_ping(
+    cfg_dir: &Path,
+    base_url: &str,
+    now: u64,
+    state: &RateState,
+    metrics: &LogMetrics,
+    found: &BTreeMap<String, String>,
+    launcher_version: &str,
+) -> Option<PreparedPing> {
+    let build_id = ping_build_id(&metrics.build_id, crate::update::BUILD_ID, launcher_version);
+    let (day, week) = utc_day_and_week(now);
+    let new_build = !state.ping.seen_builds.iter().any(|b| b == &build_id);
+    let new_day = state.ping.last_day.get(&build_id).map(String::as_str) != Some(day.as_str());
+    let new_week = state.ping.last_week.get(&build_id).map(String::as_str) != Some(week.as_str());
+    if !(new_build || new_day || new_week) {
+        return None;
+    }
+
+    let vendor_id = metrics.gpu_vendor_id.or_else(|| found.values().find_map(|t| vendor_id_in_report(t)));
+    let gpu_name = if metrics.gpu.is_empty() { found.values().find_map(|t| gpu_in_report(t)).unwrap_or_default() } else { metrics.gpu.clone() };
+    let gpu_vendor = classify_gpu_vendor(vendor_id, &gpu_name);
+
+    let payload = PingPayload { build_id: &build_id, os: std::env::consts::OS, gpu_vendor, new_build, new_day, new_week };
+    let json_bytes = serde_json::to_vec(&payload).ok()?;
+
+    Some(PreparedPing { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), now, day, week, build_id, json_bytes })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_report(
+    opts: &Options,
+    cfg_dir: &Path,
+    base_url: &str,
+    game_dir: &Path,
+    exit: Exit,
+    files: &[ReportFile],
+    crash_cause: Option<&str>,
+    now: u64,
+    state: &RateState,
+    log_raw: &str,
+    metrics: &LogMetrics,
+    found: BTreeMap<String, String>,
+) -> Option<Prepared> {
+    let trigger = detect_trigger(exit, files, metrics)?;
+
     let code = match exit {
         Exit::Known(c) => c,
         Exit::Unknown => None,
     };
-    let no_run_log = !has_fresh_log(files, &log_raw);
+    let no_run_log = !has_fresh_log(files, log_raw);
     let crash_cause = crash_cause
         .map(str::to_string)
         .or_else(|| known_cause(code, found.get("fefw_crash.txt").map(String::as_str), std::env::consts::OS, no_run_log));
@@ -228,9 +338,8 @@ fn prepare_for_exit(opts: &Options, game_dir: &Path, exit: Exit, files: &[Report
     let build_id =
         if !metrics.build_id.is_empty() { metrics.build_id.clone() } else { crate::update::BUILD_ID.unwrap_or(&opts.launcher_version).to_string() };
 
-    let now = now_unix_s();
     let sig = crash_cause.as_deref().unwrap_or("").chars().take(80).collect::<String>();
-    if !allow_by_rate_limit(cfg_dir, now, trigger, &build_id, &sig) {
+    if !allow_by_rate_limit(state, trigger, &build_id, &sig) {
         return None;
     }
 
@@ -238,7 +347,7 @@ fn prepare_for_exit(opts: &Options, game_dir: &Path, exit: Exit, files: &[Report
     let ini = Ini::parse(&ini_text);
 
     let scrubber = Scrubber::from_env(game_dir, &opts.dump_dir, &opts.launcher_dir, &ini);
-    let clean_log = scrubber.scrub(&slice_log(&log_raw, MAX_LOG_HEAD, MAX_LOG_TAIL));
+    let clean_log = scrubber.scrub(&slice_log(log_raw, MAX_LOG_HEAD, MAX_LOG_TAIL));
     let gpu = {
         let named = if metrics.gpu.is_empty() { found.values().find_map(|t| gpu_in_report(t)).unwrap_or_default() } else { metrics.gpu.clone() };
         let g = scrubber.scrub(&named);
@@ -291,11 +400,19 @@ fn prepare_for_exit(opts: &Options, game_dir: &Path, exit: Exit, files: &[Report
     let meta_json = serde_json::to_vec(&meta).ok()?;
     let meta_b64 = base64_encode(&meta_json);
 
-    Some(Prepared { config_dir: cfg_dir.to_path_buf(), base_url, now, trigger, build_id, sig, json_bytes, meta_b64 })
+    Some(Prepared { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), now, trigger, build_id, sig, json_bytes, meta_b64 })
+}
+
+/// Uploads any prepared issue report and/or anonymous check-in sequentially so `report_state.json` is never written concurrently.
+/// Returns `(report_sent, ping_sent)`.
+pub fn send_exit(work: PreparedExit) -> (bool, bool) {
+    let report_sent = work.report.is_some_and(send);
+    let ping_sent = work.ping.is_some_and(send_ping);
+    (report_sent, ping_sent)
 }
 
 /// Compresses and uploads a previously snapshotted report. Returns whether the upload succeeded; errors are ignored so reporting never disrupts play.
-pub fn send(p: Prepared) -> bool {
+fn send(p: Prepared) -> bool {
     let Ok(compressed) = zstd::stream::encode_all(p.json_bytes.as_slice(), 9) else {
         return false;
     };
@@ -332,6 +449,39 @@ pub fn send(p: Prepared) -> bool {
 
     if ok {
         record_sent(&p.config_dir, p.now, p.trigger, &p.build_id, &p.sig);
+    }
+    ok
+}
+
+/// Uploads a previously snapshotted anonymous version/activity check-in. Errors are ignored so check-ins never disrupt play.
+fn send_ping(p: PreparedPing) -> bool {
+    let tmp = std::env::temp_dir().join(format!("fefw-ping-{}-{}.json", std::process::id(), p.now));
+    if fs::write(&tmp, &p.json_bytes).is_err() {
+        return false;
+    }
+    let url = format!("{}/v1/ping", p.base_url);
+    let ok = crate::update::curl()
+        .args([
+            "--max-time",
+            "10",
+            "--request",
+            "POST",
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            &format!("@{}", tmp.display()),
+            &url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = fs::remove_file(&tmp);
+
+    if ok {
+        record_ping_sent(&p.config_dir, p.now, &p.build_id, &p.day, &p.week);
     }
     ok
 }
@@ -464,6 +614,147 @@ fn gpu_in_report(report: &str) -> Option<String> {
     report.lines().find_map(|l| device_name(l.trim_start().strip_prefix("GPU: ")?))
 }
 
+/// Parses `(vendor 0xXXXX` from a GPU device description line.
+fn vendor_id_in_text(text: &str) -> Option<u32> {
+    let (_, rest) = text.split_once("(vendor ")?;
+    let hex = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X"))?;
+    let digits: String = hex.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(&digits, 16).ok()
+}
+
+fn vendor_id_in_report(report: &str) -> Option<u32> {
+    report.lines().find_map(|l| vendor_id_in_text(l.trim_start().strip_prefix("GPU: ")?))
+}
+
+/// Maps a PCI vendor ID (preferred) or GPU name string to a coarse vendor bucket (`nvidia`, `amd`, `intel`, `other`, `unknown`).
+fn classify_gpu_vendor(vendor_id: Option<u32>, gpu_name: &str) -> &'static str {
+    if let Some(id) = vendor_id {
+        return match id {
+            0x10de => "nvidia",
+            0x1002 | 0x1022 => "amd",
+            0x8086 => "intel",
+            _ => "other",
+        };
+    }
+    let lower = gpu_name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "unknown" {
+        return "unknown";
+    }
+    if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("quadro") || lower.contains("rtx ") || lower.contains("gtx ") {
+        "nvidia"
+    } else if lower.contains("amd")
+        || lower.contains("radeon")
+        || lower.contains("radv")
+        || lower.contains("vangogh")
+        || lower.contains("van gogh")
+        || lower.contains("custom gpu 0405")
+    {
+        "amd"
+    } else if lower.contains("intel")
+        || lower.contains("arc ")
+        || lower.contains("uhd graphics")
+        || lower.contains("iris")
+        || lower.contains("hd graphics")
+    {
+        "intel"
+    } else {
+        "other"
+    }
+}
+
+/// First `digits.digits.digits` version number in `s` (matching `tools/analyze_reports.py`'s `_VERSION`).
+fn extract_semver(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut dots = 0;
+            let mut part_len = 0;
+            let mut end = i;
+            while end < bytes.len() {
+                if bytes[end].is_ascii_digit() {
+                    part_len += 1;
+                    end += 1;
+                } else if bytes[end] == b'.' && part_len > 0 && dots < 2 {
+                    dots += 1;
+                    part_len = 0;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if dots == 2 && part_len > 0 {
+                return Some(s[start..end].to_string());
+            }
+            i = end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Stable build identifier for aggregate check-ins so short/pre-log runs and full runs on the same release map to one key.
+fn ping_build_id(log_build_id: &str, compile_build_id: Option<&str>, launcher_version: &str) -> String {
+    if let Some(b) = compile_build_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return b.chars().take(64).collect();
+    }
+    if let Some(v) = extract_semver(log_build_id).or_else(|| extract_semver(launcher_version)) {
+        return v;
+    }
+    let fallback = if !log_build_id.trim().is_empty() {
+        log_build_id.trim()
+    } else if !launcher_version.trim().is_empty() {
+        launcher_version.trim()
+    } else {
+        "unknown"
+    };
+    fallback.chars().take(64).collect()
+}
+
+/// Civil `(year, month, day)` from days since 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m as u32, d as u32)
+}
+
+/// Days since 1970-01-01 from civil `(year, month, day)`.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// UTC calendar day (`YYYY-MM-DD`) and ISO-8601 week (`YYYY-Www`) for a Unix timestamp.
+fn utc_day_and_week(unix_secs: u64) -> (String, String) {
+    let days = (unix_secs / DAY_SECS) as i64;
+    let (y, m, d) = civil_from_days(days);
+    // 1970-01-01 was Thursday (ISO weekday 3 with Monday = 0).
+    let dow = (days + 3).rem_euclid(7);
+    let thursday = days + (3 - dow);
+    let (iso_y, _, _) = civil_from_days(thursday);
+    let jan1 = days_from_civil(iso_y, 1, 1);
+    let iso_w = (thursday - jan1) / 7 + 1;
+    (format!("{y:04}-{m:02}-{d:02}"), format!("{iso_y:04}-W{iso_w:02}"))
+}
+
 /// A log line's time in seconds: "[  12.345678 I t1 name] ...".
 fn line_time(line: &str) -> Option<f64> {
     line.strip_prefix('[')?.split_whitespace().next()?.parse().ok()
@@ -583,14 +874,34 @@ fn parse_log_metrics(log: &str) -> LogMetrics {
         // `runtime: session: <app_build>, ABI <N>; gpu <name>; ...`
         if let Some((_, rest)) = line.split_once("runtime: session:") {
             parse_session_stamp(rest, &mut m);
-        } else if m.gpu.is_empty() {
-            // `gfx: device ready: <name> (vendor ...)`: there from the start, the session stamp only after a minute
-            if let Some(name) = line.split_once("gfx: device ready: ").and_then(|(_, rest)| device_name(rest)) {
-                m.gpu = name;
-            } else if let Some((_, rest)) = line.split_once("Vulkan device:") {
-                let g = rest.split([',', ';', '|']).next().unwrap_or("").trim();
-                if !g.is_empty() {
-                    m.gpu = g.chars().take(128).collect();
+        } else {
+            // Startup line (runtime/src/core/runtime.cpp): `runtime: <app_build> starting (ABI ...)`
+            if m.build_id.is_empty() {
+                if let Some((_, rest)) = line.split_once("runtime: ") {
+                    if let Some((head, _)) = rest.split_once(" starting (ABI ") {
+                        let head = head.trim();
+                        if !head.is_empty() && head != "nxrt" {
+                            m.build_id = head.chars().take(64).collect();
+                        }
+                    }
+                }
+            }
+            // `gfx: device ready: <name> (vendor 0xXXXX, ...)`: there from the start, the session stamp only after a minute
+            if let Some((_, rest)) = line.split_once("gfx: device ready: ") {
+                if m.gpu_vendor_id.is_none() {
+                    m.gpu_vendor_id = vendor_id_in_text(rest);
+                }
+                if m.gpu.is_empty() {
+                    if let Some(name) = device_name(rest) {
+                        m.gpu = name;
+                    }
+                }
+            } else if m.gpu.is_empty() {
+                if let Some((_, rest)) = line.split_once("Vulkan device:") {
+                    let g = rest.split([',', ';', '|']).next().unwrap_or("").trim();
+                    if !g.is_empty() {
+                        m.gpu = g.chars().take(128).collect();
+                    }
                 }
             }
         }
@@ -689,8 +1000,7 @@ fn load_rate_state(config_dir: &Path, now: u64) -> RateState {
     st
 }
 
-fn allow_by_rate_limit(config_dir: &Path, now: u64, trigger: &str, build_id: &str, sig: &str) -> bool {
-    let st = load_rate_state(config_dir, now);
+fn allow_by_rate_limit(st: &RateState, trigger: &str, build_id: &str, sig: &str) -> bool {
     let is_perf = matches!(trigger, "hitch" | "low_fps");
     if is_perf {
         !st.sent.iter().any(|e| matches!(e.trigger.as_str(), "hitch" | "low_fps") && e.build_id == build_id)
@@ -703,12 +1013,38 @@ fn allow_by_rate_limit(config_dir: &Path, now: u64, trigger: &str, build_id: &st
     }
 }
 
+fn save_rate_state(config_dir: &Path, st: &RateState) {
+    let Ok(bytes) = serde_json::to_vec_pretty(st) else {
+        return;
+    };
+    let path = rate_state_path(config_dir);
+    let tmp = config_dir.join(format!(".report_state.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() && crate::update::rename_retry(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::write(&path, &bytes);
+    }
+}
+
 fn record_sent(config_dir: &Path, now: u64, trigger: &str, build_id: &str, sig: &str) {
     let mut st = load_rate_state(config_dir, now);
     st.sent.push(SentEntry { ts: now, trigger: trigger.to_string(), build_id: build_id.to_string(), sig: sig.to_string() });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&st) {
-        let _ = fs::write(rate_state_path(config_dir), bytes);
+    save_rate_state(config_dir, &st);
+}
+
+fn record_ping_sent(config_dir: &Path, now: u64, build_id: &str, day: &str, week: &str) {
+    let mut st = load_rate_state(config_dir, now);
+    if !st.ping.seen_builds.iter().any(|b| b == build_id) {
+        st.ping.seen_builds.push(build_id.to_string());
+        if st.ping.seen_builds.len() > MAX_SEEN_BUILDS {
+            let excess = st.ping.seen_builds.len() - MAX_SEEN_BUILDS;
+            st.ping.seen_builds.drain(0..excess);
+        }
     }
+    st.ping.last_day.insert(build_id.to_string(), day.to_string());
+    st.ping.last_day.retain(|_, v| v == day);
+    st.ping.last_week.insert(build_id.to_string(), week.to_string());
+    st.ping.last_week.retain(|_, v| v == week);
+    save_rate_state(config_dir, &st);
 }
 
 struct Scrubber {
@@ -1071,34 +1407,153 @@ mod tests {
         let opts =
             Options { config_dir: Some(cfg_dir.clone()), dump_dir: String::new(), launcher_dir: root.clone(), launcher_version: "0.5.2".into() };
 
-        // Normal run with fresh healthy log: unknown exit code must NOT trigger an exit_code report.
+        // Normal run with fresh healthy log: unknown exit code must NOT trigger an exit_code report,
+        // while the daily/per-update anonymous check-in still prepares (and does not write fefw_last_report.json).
         fs::write(game_dir.join("fefw.log"), log_of(300, 60.0, 55.0, "")).unwrap();
         let fresh_log = [ReportFile { name: "fefw.log".into(), fresh: true }];
-        assert!(prepare_external(&opts, &game_dir, &fresh_log, None).is_none());
+        let healthy = prepare_exit_external(&opts, &game_dir, &fresh_log, None);
+        assert!(healthy.report.is_none());
+        assert!(healthy.ping.is_some());
+        assert!(!game_dir.join("fefw_last_report.json").exists());
 
-        // Stale low-FPS log (not fresh): must not trigger a report.
+        // Stale low-FPS log (not fresh): must trigger neither a report nor a check-in.
         fs::write(game_dir.join("fefw.log"), log_of(600, 20.0, 14.0, "")).unwrap();
         let stale_log = [ReportFile { name: "fefw.log".into(), fresh: false }];
-        assert!(prepare_external(&opts, &game_dir, &stale_log, None).is_none());
+        let stale = prepare_exit_external(&opts, &game_dir, &stale_log, None);
+        assert!(stale.is_empty());
 
         // Fresh low-FPS log: triggers low_fps with exit_code: null.
-        let low = prepare_external(&opts, &game_dir, &fresh_log, None).expect("fresh low_fps should prepare");
+        let low = prepare_exit_external(&opts, &game_dir, &fresh_log, None).report.expect("fresh low_fps should prepare");
         assert_eq!(low.trigger(), "low_fps");
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(game_dir.join("fefw_last_report.json")).unwrap()).unwrap();
         assert_eq!(saved["trigger"], "low_fps");
         assert!(saved["exit_code"].is_null());
 
-        // Fresh crash file with stale fefw.log: triggers crash and omits the unrelated stale log.
+        // Fresh crash file with stale fefw.log: triggers crash, omits the unrelated stale log, and extracts AMD vendor from the crash file.
         fs::write(game_dir.join("fefw_crash.txt"), "GPU DEVICE LOST (reason: VK_ERROR_DEVICE_LOST)\n  GPU: AMD Custom GPU 0405 (vendor 0x1002)\n")
             .unwrap();
         let crash_files = [ReportFile { name: "fefw_crash.txt".into(), fresh: true }, ReportFile { name: "fefw.log".into(), fresh: false }];
-        let crash = prepare_external(&opts, &game_dir, &crash_files, None).expect("fresh crash should prepare");
+        let crash_exit = prepare_exit_external(&opts, &game_dir, &crash_files, None);
+        let crash = crash_exit.report.expect("fresh crash should prepare");
         assert_eq!(crash.trigger(), "crash");
+        let ping_json: serde_json::Value = serde_json::from_slice(&crash_exit.ping.expect("ping").json_bytes).unwrap();
+        assert_eq!(ping_json["gpu_vendor"], "amd");
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(game_dir.join("fefw_last_report.json")).unwrap()).unwrap();
         assert_eq!(saved["trigger"], "crash");
         assert_eq!(saved["gpu"], "AMD Custom GPU 0405");
         assert_eq!(saved["crash_cause"], "GPU device lost");
         assert_eq!(saved["log"], "");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utc_day_and_iso_week_handle_year_boundaries() {
+        let ts = |y, m, d| (days_from_civil(y, m, d) as u64) * DAY_SECS + 12 * 3600;
+        assert_eq!(utc_day_and_week(ts(1970, 1, 1)), ("1970-01-01".into(), "1970-W01".into()));
+        assert_eq!(utc_day_and_week(ts(2020, 12, 31)), ("2020-12-31".into(), "2020-W53".into()));
+        assert_eq!(utc_day_and_week(ts(2021, 1, 1)), ("2021-01-01".into(), "2020-W53".into()));
+        assert_eq!(utc_day_and_week(ts(2021, 1, 4)), ("2021-01-04".into(), "2021-W01".into()));
+        assert_eq!(utc_day_and_week(ts(2024, 12, 30)), ("2024-12-30".into(), "2025-W01".into()));
+        assert_eq!(utc_day_and_week(ts(2026, 11, 30)), ("2026-11-30".into(), "2026-W49".into()));
+    }
+
+    #[test]
+    fn classifies_gpu_vendors_and_parses_startup_build_id() {
+        let log = "\
+[  0.001 I t1 -] runtime: fefw 0.6.0 (v0.5.3-42-gabcdef0) starting (ABI recomp/include/nxrecomp/ctx.h, ABI version 4)\n\
+[  0.281 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786, Vulkan 1.4.303)\n";
+        let m = parse_log_metrics(log);
+        assert_eq!(m.build_id, "fefw 0.6.0 (v0.5.3-42-gabcdef0)");
+        assert_eq!(m.gpu, "NVIDIA GeForce RTX 4070");
+        assert_eq!(m.gpu_vendor_id, Some(0x10de));
+        assert_eq!(classify_gpu_vendor(m.gpu_vendor_id, &m.gpu), "nvidia");
+
+        assert_eq!(classify_gpu_vendor(Some(0x1002), "Anything"), "amd");
+        assert_eq!(classify_gpu_vendor(Some(0x1022), "Anything"), "amd");
+        assert_eq!(classify_gpu_vendor(Some(0x8086), "Anything"), "intel");
+        assert_eq!(classify_gpu_vendor(Some(0x106b), "Apple M3"), "other");
+        assert_eq!(classify_gpu_vendor(None, "AMD Custom GPU 0405"), "amd");
+        assert_eq!(classify_gpu_vendor(None, "Intel(R) Arc(TM) B580"), "intel");
+        assert_eq!(classify_gpu_vendor(None, "NVIDIA GeForce RTX 3050"), "nvidia");
+        assert_eq!(classify_gpu_vendor(None, "llvmpipe"), "other");
+        assert_eq!(classify_gpu_vendor(None, ""), "unknown");
+        assert_eq!(classify_gpu_vendor(None, "unknown"), "unknown");
+
+        assert_eq!(ping_build_id("fefw 0.6.0 (v0.5.3-42-gabcdef0)", None, "0.6.0"), "0.6.0");
+        assert_eq!(ping_build_id("", None, "0.6.0"), "0.6.0");
+        assert_eq!(ping_build_id("fefw 0.6.1 (v0.6.1)", None, "0.6.0"), "0.6.1");
+        assert_eq!(ping_build_id("fefw 0.6.0 (abc1234)", Some("fork-abc1234"), "0.6.0"), "fork-abc1234");
+    }
+
+    #[test]
+    fn ping_flags_deduplicate_per_build_day_and_week() {
+        let root = std::env::temp_dir().join(format!("fefw-report-ping-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg_dir = root.join("cfg");
+        let game_dir = root.join("game");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(cfg_dir.join("launcher.json"), r#"{"send_reports": true}"#).unwrap();
+        // Legacy report_state.json without a "ping" field must still deserialize cleanly.
+        fs::write(cfg_dir.join("report_state.json"), r#"{"sent":[]}"#).unwrap();
+
+        let opts =
+            Options { config_dir: Some(cfg_dir.clone()), dump_dir: String::new(), launcher_dir: root.clone(), launcher_version: "0.6.0".into() };
+        let log_v1 = "\
+[  0.001 I t1 -] runtime: fefw 0.6.0 (v0.6.0) starting (ABI x)\n\
+[  0.200 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n";
+        fs::write(game_dir.join("fefw.log"), log_v1).unwrap();
+        let files = [ReportFile { name: "fefw.log".into(), fresh: true }];
+
+        let mon = (days_from_civil(2026, 11, 30) as u64) * DAY_SECS + 3600; // 2026-11-30, 2026-W49
+        let tue = mon + DAY_SECS; // 2026-12-01, 2026-W49
+        let next_mon = mon + 7 * DAY_SECS; // 2026-12-07, 2026-W50
+
+        // First run on 0.6.0 (Monday): all three flags set.
+        let p1 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon).ping.expect("first ping");
+        let v1: serde_json::Value = serde_json::from_slice(&p1.json_bytes).unwrap();
+        assert_eq!(v1["build_id"], "0.6.0");
+        assert_eq!(v1["gpu_vendor"], "nvidia");
+        assert_eq!(v1["new_build"], true);
+        assert_eq!(v1["new_day"], true);
+        assert_eq!(v1["new_week"], true);
+        record_ping_sent(&cfg_dir, mon, &p1.build_id, &p1.day, &p1.week);
+
+        // Second run on 0.6.0 later on Monday: no ping needed.
+        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon + 600).ping.is_none());
+
+        // Update to 0.6.1 on the same Monday: pings immediately with all three flags set.
+        let log_v2 = "\
+[  0.001 I t1 -] runtime: fefw 0.6.1 (v0.6.1) starting (ABI x)\n\
+[  0.200 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n";
+        fs::write(game_dir.join("fefw.log"), log_v2).unwrap();
+        let p2 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon + 1200).ping.expect("new build ping");
+        let v2: serde_json::Value = serde_json::from_slice(&p2.json_bytes).unwrap();
+        assert_eq!(v2["build_id"], "0.6.1");
+        assert_eq!(v2["new_build"], true);
+        assert_eq!(v2["new_day"], true);
+        assert_eq!(v2["new_week"], true);
+        record_ping_sent(&cfg_dir, mon + 1200, &p2.build_id, &p2.day, &p2.week);
+
+        // Tuesday (same ISO week) on 0.6.1: only new_day is true.
+        let p3 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, tue).ping.expect("next day ping");
+        let v3: serde_json::Value = serde_json::from_slice(&p3.json_bytes).unwrap();
+        assert_eq!(v3["new_build"], false);
+        assert_eq!(v3["new_day"], true);
+        assert_eq!(v3["new_week"], false);
+        record_ping_sent(&cfg_dir, tue, &p3.build_id, &p3.day, &p3.week);
+
+        // Next Monday (new ISO week) on 0.6.1: new_day and new_week are true, new_build stays false.
+        let p4 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon).ping.expect("next week ping");
+        let v4: serde_json::Value = serde_json::from_slice(&p4.json_bytes).unwrap();
+        assert_eq!(v4["new_build"], false);
+        assert_eq!(v4["new_day"], true);
+        assert_eq!(v4["new_week"], true);
+
+        // Opting out stops pings completely.
+        fs::write(cfg_dir.join("launcher.json"), r#"{"send_reports": false}"#).unwrap();
+        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon).is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }
