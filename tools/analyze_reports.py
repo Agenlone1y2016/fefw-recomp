@@ -170,7 +170,23 @@ def load_reports(args: argparse.Namespace, allow_empty: bool = False) -> list[Re
     return reports
 
 
-def apply_filters(reports: list[Report], args: argparse.Namespace) -> list[Report]:
+def _rate_since_day(since: str | None) -> tuple[str | None, bool]:
+    """Whole-day boundary for daily check-in rates, plus whether a sub-day time component was widened."""
+    if not since:
+        return None, False
+    s = since.strip()
+    if len(s) > 10:
+        return s[:10], True
+    return s, False
+
+
+def apply_filters(
+    reports: list[Report],
+    args: argparse.Namespace,
+    *,
+    since_override: str | None = None,
+    warn_undated: bool = True,
+) -> list[Report]:
     out = reports
     if args.trigger:
         out = [r for r in out if r.trigger == args.trigger]
@@ -187,11 +203,13 @@ def apply_filters(reports: list[Report], args: argparse.Namespace) -> list[Repor
         if not sep:
             sys.exit(f"error: --set takes KEY=VALUE, not {pair!r}")
         out = [r for r in out if r.field(key) == value]
-    if args.since:
-        undated = sum(not r.created for r in out)
-        if undated:
-            print(f"warning: {undated} report(s) have no upload date and are left out (run sync again)", file=sys.stderr)
-        out = [r for r in out if r.created >= args.since]
+    since = args.since if since_override is None else since_override
+    if since:
+        if warn_undated:
+            undated = sum(not r.created for r in out)
+            if undated:
+                print(f"warning: {undated} report(s) have no upload date and are left out (run sync again)", file=sys.stderr)
+        out = [r for r in out if r.created >= since]
     return out
 
 
@@ -247,8 +265,8 @@ def filter_stats(rows: list[dict], args: argparse.Namespace) -> list[dict]:
             continue
         if key in ("version", "os", "gpu_vendor", "day"):
             out = [r for r in out if r[key] == (value.lower() if key in ("os", "gpu_vendor") else value)]
-    if args.since:
-        since_day = args.since[:10]
+    since_day, _ = _rate_since_day(args.since)
+    if since_day:
         out = [r for r in out if r["day"] >= since_day]
     return out
 
@@ -479,7 +497,13 @@ def cmd_fps(reports: list[Report], args: argparse.Namespace) -> None:
 # ---- summary, search, show
 
 
-def cmd_summary(reports: list[Report], args: argparse.Namespace) -> None:
+def cmd_summary(
+    reports: list[Report],
+    args: argparse.Namespace,
+    *,
+    rate_reports: list[Report] | None = None,
+    rate_since_day: str | None = None,
+) -> None:
     keys = ["trigger", "version", "os", "setting", "gpu"] + (args.by or [])
     counts = {k: collections.Counter(r.field(k) for r in reports) for k in keys}
     failures: dict[str, list[str]] = collections.defaultdict(list)
@@ -488,7 +512,7 @@ def cmd_summary(reports: list[Report], args: argparse.Namespace) -> None:
             failures[f].append(r.id)
     dates = sorted(r.created for r in reports if r.created)
     stats_rows = filter_stats(load_stats(Path(args.reports)), args)
-    player_rows = aggregate_players(stats_rows, reports, ["version"]) if stats_rows else []
+    player_rows = aggregate_players(stats_rows, reports if rate_reports is None else rate_reports, ["version"]) if stats_rows else []
     if args.json:
         payload: dict = {
             "reports": len(reports),
@@ -498,12 +522,16 @@ def cmd_summary(reports: list[Report], args: argparse.Namespace) -> None:
         }
         if player_rows:
             payload["players"] = player_rows
+            if rate_since_day:
+                payload["rate_since_day"] = rate_since_day
         print(json.dumps(payload, indent=2))
         return
     span = f", uploaded {clean(dates[0], 16)} to {clean(dates[-1], 16)} UTC" if dates else ""
     print(f"{len(reports)} reports{span}")
     if player_rows:
         print("\n== opted-in players & report rates by version (from anonymous check-ins)")
+        if rate_since_day:
+            print(f"  note: check-ins are daily (UTC), so player counts and rates use full UTC days from {clean(rate_since_day, 10)} onward (ignoring the time in --since).")
         if _has_report_only_filters(args):
             print("  note: report counts reflect active --trigger/--gpu/--set filters; player counts are all opted-in players matching version/os/gpu_vendor/since.")
         _print_players_table(player_rows[: args.top], ["version"])
@@ -519,7 +547,12 @@ def cmd_summary(reports: list[Report], args: argparse.Namespace) -> None:
         print(f"  {len(ids):4d}  {clean(text, 150)}\n        {shown}")
 
 
-def cmd_players(reports: list[Report], args: argparse.Namespace) -> None:
+def cmd_players(
+    reports: list[Report],
+    args: argparse.Namespace,
+    *,
+    rate_since_day: str | None = None,
+) -> None:
     keys = [k.strip() for k in args.by.split(",") if k.strip()]
     if args.daily and "day" not in keys:
         keys = ["day"] + keys
@@ -531,7 +564,10 @@ def cmd_players(reports: list[Report], args: argparse.Namespace) -> None:
         sys.exit(f"error: no usage stats or reports under {Path(args.reports)} (run tools/fetch_reports.py sync)")
     rows = aggregate_players(stats_rows, reports, keys)
     if args.json:
-        print(json.dumps({"by": keys, "groups": rows}, indent=2))
+        payload: dict = {"by": keys, "groups": rows}
+        if rate_since_day:
+            payload["rate_since_day"] = rate_since_day
+        print(json.dumps(payload, indent=2))
         return
     if not stats_rows:
         print("No anonymous check-in rows in stats.json match these filters (showing report counts only).")
@@ -540,6 +576,8 @@ def cmd_players(reports: list[Report], args: argparse.Namespace) -> None:
         print(f"Anonymous opted-in check-ins: {days[0]} to {days[-1]} UTC ({len(days)} day(s)).")
         print("new: first-seen opted-in players on that build. peak DAU: max active in one UTC day. p-days: sum of daily active.")
         print("rep/100pd and crash/100pd: reports/crashes per 100 active player-days (matching the 1/day per-issue cap).")
+    if rate_since_day:
+        print(f"Note: check-ins are daily (UTC), so player counts and rates use full UTC days from {clean(rate_since_day, 10)} onward (ignoring the time in --since).")
     if _has_report_only_filters(args):
         print("Note: report counts reflect active --trigger/--gpu/--set filters; player counts are all opted-in players matching version/os/gpu_vendor/since.")
     print()
@@ -714,12 +752,21 @@ def main(argv: list[str] | None = None) -> None:
     # Windows consoles are not always UTF-8, and report text may hold anything.
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
-    reports = load_reports(args, allow_empty=(args.cmd == "players"))
+    all_reports = load_reports(args, allow_empty=(args.cmd == "players"))
     if args.cmd == "show":
-        cmd_show(reports, args)
+        cmd_show(all_reports, args)
         return
-    reports = apply_filters(reports, args)
-    {"summary": cmd_summary, "players": cmd_players, "fps": cmd_fps, "search": cmd_search}[args.cmd](reports, args)
+    since_day, subday = _rate_since_day(args.since)
+    if args.cmd == "players":
+        rate_reports = apply_filters(all_reports, args, since_override=since_day)
+        cmd_players(rate_reports, args, rate_since_day=since_day if subday else None)
+        return
+    reports = apply_filters(all_reports, args)
+    if args.cmd == "summary":
+        rate_reports = apply_filters(all_reports, args, since_override=since_day, warn_undated=False) if subday else reports
+        cmd_summary(reports, args, rate_reports=rate_reports, rate_since_day=since_day if subday else None)
+        return
+    {"fps": cmd_fps, "search": cmd_search}[args.cmd](reports, args)
 
 
 if __name__ == "__main__":

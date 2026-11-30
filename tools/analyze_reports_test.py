@@ -236,6 +236,29 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(only_stats["groups"][0]["new_players"], 25)
             self.assertEqual(only_stats["groups"][0]["reports"], 0)
 
+        # Sub-day --since widens both reports and check-ins to the same whole UTC day for rates.
+        self.add(
+            "dddd",
+            created="2026-11-30T16:00:00Z",
+            trigger="crash",
+            build_id="fefw 0.6.0 (v0.6.0)",
+            os="windows",
+            gpu="NVIDIA GeForce RTX 4070",
+            log="[0.200000 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n",
+        )
+        subday_summary = json.loads(self.run_tool("summary", "--since", "2026-11-30T12:00:00Z", "--json"))
+        self.assertEqual(subday_summary["reports"], 1)  # only afternoon report in summary counts
+        self.assertEqual(subday_summary["rate_since_day"], "2026-11-30")
+        v60_rate = next(r for r in subday_summary["players"] if r["group"]["version"] == "0.6.0")
+        self.assertEqual(v60_rate["player_days"], 60)
+        self.assertEqual(v60_rate["crashes"], 2)  # both morning + afternoon crashes align with the full day's 60 player-days
+        self.assertAlmostEqual(v60_rate["crashes_per_100_player_days"], round(2 * 100.0 / 60, 2))
+
+        subday_players = json.loads(self.run_tool("players", "--version", "0.6.0", "--since", "2026-11-30T12:00:00Z", "--json"))
+        self.assertEqual(subday_players["rate_since_day"], "2026-11-30")
+        self.assertEqual(subday_players["groups"][0]["crashes"], 2)
+        self.assertIn("full UTC days from 2026-11-30 onward", self.run_tool("players", "--version", "0.6.0", "--since", "2026-11-30T12:00:00Z"))
+
 
 if __name__ == "__main__":
     unittest.main()

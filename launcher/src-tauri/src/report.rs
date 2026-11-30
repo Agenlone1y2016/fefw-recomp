@@ -13,9 +13,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ini::Ini;
@@ -211,7 +213,7 @@ pub struct PreparedPing {
     day: String,
     week: String,
     build_id: String,
-    json_bytes: Vec<u8>,
+    gpu_vendor: &'static str,
 }
 
 /// Everything to upload after a finished run: an optional full issue report and/or an optional daily/per-update check-in.
@@ -224,6 +226,29 @@ pub struct PreparedExit {
 impl PreparedExit {
     pub fn is_empty(&self) -> bool {
         self.report.is_none() && self.ping.is_none()
+    }
+}
+
+/// Serializes report/check-in uploads within this process and across launcher processes sharing `config_dir`
+/// (e.g. rapid restarts or Decky `--report-run`), preventing duplicate sends and concurrent writes to `report_state.json`.
+static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
+
+struct UploadGuard {
+    _in_process: MutexGuard<'static, ()>,
+    _file: Option<File>,
+}
+
+impl UploadGuard {
+    fn acquire(config_dir: &Path) -> Self {
+        let in_process = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(config_dir.join("report.lock"))
+            .ok()
+            .and_then(|f| f.lock().ok().map(|()| f));
+        Self { _in_process: in_process, _file: file }
     }
 }
 
@@ -281,6 +306,17 @@ fn prepare_exit_at(opts: &Options, game_dir: &Path, exit: Exit, files: &[ReportF
     PreparedExit { report, ping }
 }
 
+fn build_ping_payload(state: &RateState, build_id: &str, gpu_vendor: &str, day: &str, week: &str) -> Option<Vec<u8>> {
+    let new_build = !state.ping.seen_builds.iter().any(|b| b == build_id);
+    let new_day = state.ping.last_day.get(build_id).map(String::as_str) != Some(day);
+    let new_week = state.ping.last_week.get(build_id).map(String::as_str) != Some(week);
+    if !(new_build || new_day || new_week) {
+        return None;
+    }
+    let payload = PingPayload { build_id, os: std::env::consts::OS, gpu_vendor, new_build, new_day, new_week };
+    serde_json::to_vec(&payload).ok()
+}
+
 fn prepare_ping(
     cfg_dir: &Path,
     base_url: &str,
@@ -292,21 +328,14 @@ fn prepare_ping(
 ) -> Option<PreparedPing> {
     let build_id = ping_build_id(&metrics.build_id, crate::update::BUILD_ID, launcher_version);
     let (day, week) = utc_day_and_week(now);
-    let new_build = !state.ping.seen_builds.iter().any(|b| b == &build_id);
-    let new_day = state.ping.last_day.get(&build_id).map(String::as_str) != Some(day.as_str());
-    let new_week = state.ping.last_week.get(&build_id).map(String::as_str) != Some(week.as_str());
-    if !(new_build || new_day || new_week) {
-        return None;
-    }
-
     let vendor_id = metrics.gpu_vendor_id.or_else(|| found.values().find_map(|t| vendor_id_in_report(t)));
     let gpu_name = if metrics.gpu.is_empty() { found.values().find_map(|t| gpu_in_report(t)).unwrap_or_default() } else { metrics.gpu.clone() };
     let gpu_vendor = classify_gpu_vendor(vendor_id, &gpu_name);
+    // Fast pre-check so repeat runs on the same day do not even spawn a background thread;
+    // send_ping re-checks under UploadGuard before uploading.
+    build_ping_payload(state, &build_id, gpu_vendor, &day, &week)?;
 
-    let payload = PingPayload { build_id: &build_id, os: std::env::consts::OS, gpu_vendor, new_build, new_day, new_week };
-    let json_bytes = serde_json::to_vec(&payload).ok()?;
-
-    Some(PreparedPing { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), now, day, week, build_id, json_bytes })
+    Some(PreparedPing { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), now, day, week, build_id, gpu_vendor })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,16 +432,48 @@ fn prepare_report(
     Some(Prepared { config_dir: cfg_dir.to_path_buf(), base_url: base_url.to_string(), now, trigger, build_id, sig, json_bytes, meta_b64 })
 }
 
-/// Uploads any prepared issue report and/or anonymous check-in sequentially so `report_state.json` is never written concurrently.
-/// Returns `(report_sent, ping_sent)`.
+/// Uploads any prepared issue report and/or anonymous check-in under a cross-process lock, re-checking saved state before
+/// sending so rapid restarts cannot double-count players or race on `report_state.json`. Returns `(report_sent, ping_sent)`.
 pub fn send_exit(work: PreparedExit) -> (bool, bool) {
-    let report_sent = work.report.is_some_and(send);
-    let ping_sent = work.ping.is_some_and(send_ping);
+    let Some(cfg_dir) = work.report.as_ref().map(|r| r.config_dir.clone()).or_else(|| work.ping.as_ref().map(|p| p.config_dir.clone())) else {
+        return (false, false);
+    };
+    let _guard = UploadGuard::acquire(&cfg_dir);
+    let report_sent = work.report.is_some_and(send_locked);
+    let ping_sent = work.ping.is_some_and(|p| send_ping_locked(p, |url, body| post_stdin(url, "application/json", None, "10", body)));
     (report_sent, ping_sent)
 }
 
-/// Compresses and uploads a previously snapshotted report. Returns whether the upload succeeded; errors are ignored so reporting never disrupts play.
-fn send(p: Prepared) -> bool {
+/// POSTs `body` directly to `curl` over stdin (`--data-binary @-`) so no temporary files are created in shared temp folders.
+fn post_stdin(url: &str, content_type: &str, extra_header: Option<&str>, max_time: &str, body: &[u8]) -> bool {
+    let mut cmd = crate::update::curl();
+    cmd.args(["--max-time", max_time, "--request", "POST", "--header", &format!("Content-Type: {content_type}")]);
+    if let Some(h) = extra_header {
+        cmd.args(["--header", h]);
+    }
+    cmd.args(["--data-binary", "@-", url]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(body).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    }
+    child.wait().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Compresses and uploads a previously snapshotted report (caller holds `UploadGuard`).
+fn send_locked(p: Prepared) -> bool {
+    if !is_enabled_on_disk(&p.config_dir) {
+        return false;
+    }
+    let state = load_rate_state(&p.config_dir, p.now);
+    if !allow_by_rate_limit(&state, p.trigger, &p.build_id, &p.sig) {
+        return false;
+    }
     let Ok(compressed) = zstd::stream::encode_all(p.json_bytes.as_slice(), 9) else {
         return false;
     };
@@ -420,66 +481,26 @@ fn send(p: Prepared) -> bool {
         return false;
     }
 
-    let tmp = std::env::temp_dir().join(format!("fefw-report-{}-{}.zst", std::process::id(), p.now));
-    if fs::write(&tmp, &compressed).is_err() {
-        return false;
-    }
     let url = format!("{}/v1/report", p.base_url);
-    let ok = crate::update::curl()
-        .args([
-            "--max-time",
-            "20",
-            "--request",
-            "POST",
-            "--header",
-            "Content-Type: application/zstd",
-            "--header",
-            &format!("X-Report-Meta: {}", p.meta_b64),
-            "--data-binary",
-            &format!("@{}", tmp.display()),
-            &url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let _ = fs::remove_file(&tmp);
-
+    let meta_hdr = format!("X-Report-Meta: {}", p.meta_b64);
+    let ok = post_stdin(&url, "application/zstd", Some(&meta_hdr), "20", &compressed);
     if ok {
         record_sent(&p.config_dir, p.now, p.trigger, &p.build_id, &p.sig);
     }
     ok
 }
 
-/// Uploads a previously snapshotted anonymous version/activity check-in. Errors are ignored so check-ins never disrupt play.
-fn send_ping(p: PreparedPing) -> bool {
-    let tmp = std::env::temp_dir().join(format!("fefw-ping-{}-{}.json", std::process::id(), p.now));
-    if fs::write(&tmp, &p.json_bytes).is_err() {
+/// Re-checks saved opt-in and ping state under `UploadGuard`, builds the fresh payload, and uploads it via `poster`.
+fn send_ping_locked<F: FnOnce(&str, &[u8]) -> bool>(p: PreparedPing, poster: F) -> bool {
+    if !is_enabled_on_disk(&p.config_dir) {
         return false;
     }
+    let state = load_rate_state(&p.config_dir, p.now);
+    let Some(json_bytes) = build_ping_payload(&state, &p.build_id, p.gpu_vendor, &p.day, &p.week) else {
+        return false;
+    };
     let url = format!("{}/v1/ping", p.base_url);
-    let ok = crate::update::curl()
-        .args([
-            "--max-time",
-            "10",
-            "--request",
-            "POST",
-            "--header",
-            "Content-Type: application/json",
-            "--data-binary",
-            &format!("@{}", tmp.display()),
-            &url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    let _ = fs::remove_file(&tmp);
-
+    let ok = poster(&url, &json_bytes);
     if ok {
         record_ping_sent(&p.config_dir, p.now, &p.build_id, &p.day, &p.week);
     }
@@ -1436,8 +1457,7 @@ mod tests {
         let crash_exit = prepare_exit_external(&opts, &game_dir, &crash_files, None);
         let crash = crash_exit.report.expect("fresh crash should prepare");
         assert_eq!(crash.trigger(), "crash");
-        let ping_json: serde_json::Value = serde_json::from_slice(&crash_exit.ping.expect("ping").json_bytes).unwrap();
-        assert_eq!(ping_json["gpu_vendor"], "amd");
+        assert_eq!(crash_exit.ping.expect("ping").gpu_vendor, "amd");
         let saved: serde_json::Value = serde_json::from_slice(&fs::read(game_dir.join("fefw_last_report.json")).unwrap()).unwrap();
         assert_eq!(saved["trigger"], "crash");
         assert_eq!(saved["gpu"], "AMD Custom GPU 0405");
@@ -1487,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn ping_flags_deduplicate_per_build_day_and_week() {
+    fn ping_flags_deduplicate_per_build_day_and_week_and_across_retries() {
         let root = std::env::temp_dir().join(format!("fefw-report-ping-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cfg_dir = root.join("cfg");
@@ -1506,54 +1526,67 @@ mod tests {
         fs::write(game_dir.join("fefw.log"), log_v1).unwrap();
         let files = [ReportFile { name: "fefw.log".into(), fresh: true }];
 
+        let send_capture = |p: PreparedPing| -> Option<serde_json::Value> {
+            let _guard = UploadGuard::acquire(&p.config_dir);
+            let mut captured = None;
+            let sent = send_ping_locked(p, |_, body| {
+                captured = serde_json::from_slice(body).ok();
+                true
+            });
+            assert_eq!(sent, captured.is_some());
+            captured
+        };
+
         let mon = (days_from_civil(2026, 11, 30) as u64) * DAY_SECS + 3600; // 2026-11-30, 2026-W49
         let tue = mon + DAY_SECS; // 2026-12-01, 2026-W49
         let next_mon = mon + 7 * DAY_SECS; // 2026-12-07, 2026-W50
 
-        // First run on 0.6.0 (Monday): all three flags set.
-        let p1 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon).ping.expect("first ping");
-        let v1: serde_json::Value = serde_json::from_slice(&p1.json_bytes).unwrap();
+        // Simulate two rapid startup crashes preparing before either finishes uploading:
+        // only the first send_ping_locked must actually POST; the second must skip after re-reading state.
+        let p1 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(1)), &files, None, mon).ping.expect("first ping");
+        let p1_retry = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(1)), &files, None, mon + 5).ping.expect("overlapping retry ping");
+        let v1 = send_capture(p1).expect("first ping sends");
         assert_eq!(v1["build_id"], "0.6.0");
         assert_eq!(v1["gpu_vendor"], "nvidia");
         assert_eq!(v1["new_build"], true);
         assert_eq!(v1["new_day"], true);
         assert_eq!(v1["new_week"], true);
-        record_ping_sent(&cfg_dir, mon, &p1.build_id, &p1.day, &p1.week);
+        assert!(send_capture(p1_retry).is_none(), "overlapping retry must not double-count");
 
-        // Second run on 0.6.0 later on Monday: no ping needed.
+        // Second run on 0.6.0 later on Monday: no ping prepared at all.
         assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon + 600).ping.is_none());
 
-        // Update to 0.6.1 on the same Monday: pings immediately with all three flags set.
+        // Update to 0.6.1 on Monday, plus an overlapping Tuesday ping prepared before Monday finishes uploading:
+        // Monday counts new_build + new_day + new_week; Tuesday re-checks under the lock and sends only new_day=true.
         let log_v2 = "\
 [  0.001 I t1 -] runtime: fefw 0.6.1 (v0.6.1) starting (ABI x)\n\
 [  0.200 I t1 -] gfx: device ready: NVIDIA GeForce RTX 4070 (vendor 0x10de, device 0x2786)\n";
         fs::write(game_dir.join("fefw.log"), log_v2).unwrap();
         let p2 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, mon + 1200).ping.expect("new build ping");
-        let v2: serde_json::Value = serde_json::from_slice(&p2.json_bytes).unwrap();
+        let p3_overlap = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, tue).ping.expect("overlapping next day ping");
+        let v2 = send_capture(p2).expect("new build sends");
         assert_eq!(v2["build_id"], "0.6.1");
         assert_eq!(v2["new_build"], true);
         assert_eq!(v2["new_day"], true);
         assert_eq!(v2["new_week"], true);
-        record_ping_sent(&cfg_dir, mon + 1200, &p2.build_id, &p2.day, &p2.week);
 
-        // Tuesday (same ISO week) on 0.6.1: only new_day is true.
-        let p3 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, tue).ping.expect("next day ping");
-        let v3: serde_json::Value = serde_json::from_slice(&p3.json_bytes).unwrap();
+        let v3 = send_capture(p3_overlap).expect("next day sends with recomputed flags");
         assert_eq!(v3["new_build"], false);
         assert_eq!(v3["new_day"], true);
         assert_eq!(v3["new_week"], false);
-        record_ping_sent(&cfg_dir, tue, &p3.build_id, &p3.day, &p3.week);
 
         // Next Monday (new ISO week) on 0.6.1: new_day and new_week are true, new_build stays false.
         let p4 = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon).ping.expect("next week ping");
-        let v4: serde_json::Value = serde_json::from_slice(&p4.json_bytes).unwrap();
+        let p4_optout = prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon + 10).ping.expect("prepared before opt-out");
+        let v4 = send_capture(p4).expect("next week sends");
         assert_eq!(v4["new_build"], false);
         assert_eq!(v4["new_day"], true);
         assert_eq!(v4["new_week"], true);
 
-        // Opting out stops pings completely.
+        // Opting out stops both new prepares and any already-prepared ping before upload.
         fs::write(cfg_dir.join("launcher.json"), r#"{"send_reports": false}"#).unwrap();
-        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon).is_empty());
+        assert!(send_capture(p4_optout).is_none());
+        assert!(prepare_exit_at(&opts, &game_dir, Exit::Known(Some(0)), &files, None, next_mon + DAY_SECS).is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }
