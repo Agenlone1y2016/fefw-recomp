@@ -52,7 +52,10 @@ std::recursive_mutex g_module_mu;   // every module cache below; the variant mak
 std::map<LayoutKey, ProgLayout> g_layouts;
 // Descriptor set layouts and the pipeline layout built from them, shared by every program whose descriptors are the same (S24): two programs with
 // the same signature get the same VkPipelineLayout handle, so the shader parts compiled for one are found again for the other.
+// Individual set layouts (sets 0..3) are also deduplicated in g_set_layouts so two pipeline layouts with identically defined set s share
+// the exact same VkDescriptorSetLayout handle (enabling O(1) Vulkan layout compatibility checks and SetCache sharing across programs).
 struct SharedLayout { VkDescriptorSetLayout sets[5] = {}; VkPipelineLayout layout = VK_NULL_HANDLE; };
+std::map<std::string, VkDescriptorSetLayout> g_set_layouts;
 std::map<std::string, SharedLayout> g_shared_layouts;
 std::map<const ProgLayout*, ProgLayout> g_alpha_layouts;   // alpha_layout, under g_layout_mu
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_modules;
@@ -710,7 +713,9 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             }
         }
     }
-    std::stable_sort(pl.bindings.begin(), pl.bindings.end(), [](const BindingDesc& a, const BindingDesc& b) { return a.set < b.set; });
+    std::stable_sort(pl.bindings.begin(), pl.bindings.end(), [](const BindingDesc& a, const BindingDesc& b) {
+        return a.set != b.set ? a.set < b.set : a.binding < b.binding;
+    });
     for (uint32_t s = 0; s < 5; ++s) { pl.set_begin[s] = 0; pl.set_end[s] = 0; }
     for (size_t i = 0; i < pl.bindings.size(); ) {
         const uint32_t s = pl.bindings[i].set;
@@ -723,6 +728,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         i = j;
     }
     std::vector<VkDescriptorSetLayoutBinding> lbs[4];
+    std::string set_sig[4];                            // per-set canonical signature (flags + bindings) for g_set_layouts
     std::string sig;                                   // the descriptors of the program, as bytes: the key of the shared layout
     for (int set = 0; set < 4; ++set) {
         for (uint32_t bi = pl.set_begin[set]; bi < pl.set_end[set]; ++bi) {
@@ -735,8 +741,9 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             lbs[set].push_back(b);
             pl.has_set[set] = true;
             const uint32_t w[4] = {b.binding, static_cast<uint32_t>(b.descriptorType), b.descriptorCount, b.stageFlags};
-            sig.append(reinterpret_cast<const char*>(w), sizeof w);
+            set_sig[set].append(reinterpret_cast<const char*>(w), sizeof w);
         }
+        sig.append(set_sig[set]);
         sig.append("|", 1);
     }
     // set 0 pushed: every binding a single buffer, no more of them than the device pushes in one set
@@ -751,7 +758,10 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                 NXLOG_I(kTag, "a program's uniform set (%zu bindings) is not pushed: more than the device's %u push descriptors, or not only buffers",
                         lbs[0].size(), push_descriptor_max());
         }
-        if (ok) sig.append("push0", 5);
+        if (ok) {
+            set_sig[0].append("push0", 5);
+            sig.append("push0", 5);
+        }
         // a uniform buffer rebind changes nothing outside set 0 unless another set reads a uniform block (a texture handle in one)
         bool ubo_only = ok;
         for (const BindingDesc& d : pl.bindings) {
@@ -791,13 +801,19 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     if (sh == g_shared_layouts.end()) {
         SharedLayout nl;
         for (int set = 0; set < 4; ++set) {
-            VkDescriptorSetLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            if (set == 0 && pl.push_set0) ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-            ci.bindingCount = static_cast<uint32_t>(lbs[set].size());
-            ci.pBindings = lbs[set].data();
-            if (vkCreateDescriptorSetLayout(vkdev(), &ci, nullptr, &nl.sets[set]) != VK_SUCCESS) {
-                NXLOG_E(kTag, "descriptor set layout %d failed", set);
-                return nullptr;
+            auto slit = g_set_layouts.find(set_sig[set]);
+            if (slit != g_set_layouts.end()) {
+                nl.sets[set] = slit->second;
+            } else {
+                VkDescriptorSetLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                if (set == 0 && pl.push_set0) ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+                ci.bindingCount = static_cast<uint32_t>(lbs[set].size());
+                ci.pBindings = lbs[set].data();
+                if (vkCreateDescriptorSetLayout(vkdev(), &ci, nullptr, &nl.sets[set]) != VK_SUCCESS) {
+                    NXLOG_E(kTag, "descriptor set layout %d failed", set);
+                    return nullptr;
+                }
+                g_set_layouts.emplace(set_sig[set], nl.sets[set]);
             }
         }
         nl.sets[kPoolSet] = pool_layout;            // not owned (pool_sets_shutdown destroys it)
@@ -2254,10 +2270,12 @@ void pipeline_shutdown() {
     g_layouts.clear();
     for (auto& [k, l] : g_shared_layouts) {          // the handles in g_layouts were copies of these
         if (l.layout) vkDestroyPipelineLayout(d, l.layout, nullptr);
-        for (int set = 0; set < 4; ++set)            // kPoolSet's is pool_sets_shutdown's
-            if (l.sets[set]) vkDestroyDescriptorSetLayout(d, l.sets[set], nullptr);
     }
     g_shared_layouts.clear();
+    for (auto& [k, sl] : g_set_layouts) {            // individual set layouts (kPoolSet's is pool_sets_shutdown's)
+        if (sl) vkDestroyDescriptorSetLayout(d, sl, nullptr);
+    }
+    g_set_layouts.clear();
     pool_sets_shutdown();
     for (auto& [k, m] : g_modules)
         if (m) vkDestroyShaderModule(d, m, nullptr);

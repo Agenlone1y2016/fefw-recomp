@@ -47,6 +47,10 @@ struct ProgLayout {
     // The alpha-test variant of a program's layout (alpha_layout): the same sets and one more push constant range, FRAGMENT [0, 4) = the
     // reference of the game's alpha test (spirv_alpha_test reads it). Draws that run the alpha-test fragment variant use this layout.
     bool alpha_push = false;
+    // Canonical key for Vulkan push constant range compatibility (identical stageFlags, offset=0, size, count).
+    uint64_t push_compat_key() const {
+        return (static_cast<uint64_t>(push_stages) << 32) | (static_cast<uint64_t>(push_bytes) << 1) | (alpha_push ? 1ull : 0ull);
+    }
     // Set 0 (the uniform buffers) is a push descriptor set ([nvn] push_uniforms): the replay pushes its buffers with each draw that changes
     // them (vkCmdPushDescriptorSetKHR) instead of finding or making a descriptor set for them. Every binding of it is a buffer.
     bool push_set0 = false;

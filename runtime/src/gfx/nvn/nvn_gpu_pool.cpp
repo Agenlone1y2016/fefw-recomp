@@ -630,11 +630,17 @@ BufRef resolve_buffer_imported(uint64_t gpu_address, uint64_t size) {
 namespace {
 struct RtPoolCache {
     struct Entry { uint64_t lo = 0, len = 0; MemoryPool* mp = nullptr; PoolGpu* pg = nullptr; };
-    static constexpr size_t kWays = 1024;   // one MiB of addresses each: a large pool fills many, and 64 left the busy ones evicting each other
+    struct alignas(64) Set { Entry w[2]; };
+    static constexpr size_t kSets = 2048;   // 64 KiB buckets, 2-way (1 cache line/set): avoids sub-MiB and stride collisions
     uint64_t gen = ~0ull;
-    Entry e[kWays];
+    Set s[kSets];
     void clear() { gen = ~0ull; }
+    static size_t index(uint64_t addr) {
+        const uint64_t p = addr >> 16;
+        return static_cast<size_t>((p ^ (p >> 11) ^ (p >> 22)) & (kSets - 1));
+    }
 };
+static_assert(sizeof(RtPoolCache::Set) == 64, "RtPoolCache::Set fits one 64-byte cache line");
 RtPoolCache g_rt_pool_cache;
 uint64_t g_pool_resolves = 0, g_pool_resolve_misses = 0;   // render thread: replay_stats (pool_resolve_counts)
 
@@ -645,12 +651,18 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
     MemoryPool* mp_hit = nullptr;
     PoolGpu* pg = nullptr;
     const uint64_t cur_gen = pool_gen();
-    RtPoolCache::Entry& slot = g_rt_pool_cache.e[(gpu_address >> 20) & (RtPoolCache::kWays - 1)];
+    RtPoolCache::Set& set = g_rt_pool_cache.s[RtPoolCache::index(gpu_address)];
     ++g_pool_resolves;
-    if (g_rt_pool_cache.gen == cur_gen && gpu_address - slot.lo < slot.len && slot.pg) {
-        mp_hit = slot.mp;
-        pg = slot.pg;
-    } else {
+    if (g_rt_pool_cache.gen == cur_gen) {
+        if (gpu_address - set.w[0].lo < set.w[0].len && set.w[0].pg) {
+            mp_hit = set.w[0].mp;
+            pg = set.w[0].pg;
+        } else if (gpu_address - set.w[1].lo < set.w[1].len && set.w[1].pg) {
+            mp_hit = set.w[1].mp;
+            pg = set.w[1].pg;
+        }
+    }
+    if (!pg) {
         ++g_pool_resolve_misses;
         const PoolHit hit = pool_lookup(gpu_address);
         mp_hit = hit.pool;
@@ -673,10 +685,11 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
             pg = mp_hit->gpu;
             if (pg && !pg->failed) {
                 if (g_rt_pool_cache.gen != cur_gen) {
-                    for (auto& x : g_rt_pool_cache.e) x = RtPoolCache::Entry();
+                    std::memset(g_rt_pool_cache.s, 0, sizeof g_rt_pool_cache.s);
                     g_rt_pool_cache.gen = cur_gen;
                 }
-                slot = {mp_hit->gpu_base, mp_hit->size, mp_hit, pg};
+                set.w[1] = set.w[0];
+                set.w[0] = {mp_hit->gpu_base, mp_hit->size, mp_hit, pg};
             }
         }
     }
@@ -1872,7 +1885,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use, bool* from_mir
     if (from_mirror) *from_mirror = false;
     // Fast lock-free check: if a held compute shadow covers [gpu_address, +size), serve it directly from VRAM
     // (even when pool_mirror is off) so draws don't force a PCIe copy-back or read stale host bytes.
-    if (size && out_any()) {
+    if (size && out_has_shadows()) {
         const VkDeviceSize align = (use == kReadUniform)
             ? device().properties().limits.minUniformBufferOffsetAlignment
             : (use == kReadStorage ? device().properties().limits.minStorageBufferOffsetAlignment

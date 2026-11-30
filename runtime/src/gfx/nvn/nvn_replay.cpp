@@ -312,17 +312,37 @@ bool push_uniforms_delta_on() {
     return on;
 }
 // (lean_draws' bound-slot masks are the out_masks ones here: S.vtx_mask / S.ubo_mask / S.ssbo_mask / S.xfb_mask, kept by the BindBuffers op.)
-// What set 0 of the graphics bind point holds from the last push: valid for one command buffer and one pipeline layout, until
-// something else binds graphics state (begin_draw then finds no bound pipeline).
+// What set 0 of the graphics bind point holds from the last push: valid for one command buffer and any pipeline layout
+// compatibly defined for set 0 (identical push constant ranges and identical set 0 VkDescriptorSetLayout), until
+// invalidated by a new command buffer, an incompatible set bind, or external graphics work (mask clear / SDK Direct).
 struct PushedSet0 {
     VkCommandBuffer cb = VK_NULL_HANDLE;
-    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set0_layout = VK_NULL_HANDLE;
+    uint64_t push_key = 0;
     struct W { uint32_t binding = 0, type = 0; VkBuffer buffer = VK_NULL_HANDLE; VkDeviceSize offset = 0, range = 0; };
     std::vector<W> w;
     std::vector<VkWriteDescriptorSet> changed;
 };
 PushedSet0 g_pushed0;
+// Currently bound graphics descriptor sets on F->cb (Vulkan 1.3 section 14.2.2 pipeline layout compatibility):
+// For each bit s set in valid_mask, set s is currently bound to ds[s] (or pushed if s == 0 && ds[0] == null) using a
+// pipeline layout whose push constant ranges match push_key and whose descriptor set layouts for 0..s are set_layout[0..s].
+struct BoundGfxSets {
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    uint64_t push_key = 0;
+    VkDescriptorSetLayout set_layout[kPoolSet + 1] = {};
+    VkDescriptorSet ds[kPoolSet + 1] = {};
+    uint8_t valid_mask = 0;
+};
+BoundGfxSets g_bound_gfx;
+void invalidate_gfx_desc_state() {
+    g_pushed0.cb = VK_NULL_HANDLE;
+    g_bound_gfx = BoundGfxSets{};
+    g_sets_pl = nullptr;
+    g_sets_cb = VK_NULL_HANDLE;
+}
 uint64_t g_lean_push_full = 0, g_lean_push_delta = 0, g_lean_push_none = 0, g_lean_push_writes = 0;
+uint64_t g_desc_sets_bound = 0, g_desc_sets_elided = 0;
 // A command may write [addr, addr + size) of pool memory: device-local copies of those pages are stale, and bindings that point at them are
 // made again (vertex buffers and descriptor sets).
 // The ranges of pool memory the GPU writes, with the serial of the submission that did (a ring). The replay records commands: a range written
@@ -612,8 +632,10 @@ void rs_report() {
             static_cast<double>(g_lean_push_full) * pf, static_cast<double>(g_lean_push_delta) * pf, static_cast<double>(g_lean_push_none) * pf,
             static_cast<double>(g_lean_push_writes) * pf);
     g_lean_push_full = g_lean_push_delta = g_lean_push_none = g_lean_push_writes = 0;
-    NXLOG_I("nvn.rstats", "pool address cache: %.0f lookups/frame, %.1f missed", static_cast<double>(resolves - last_resolves) * pf,
-            static_cast<double>(resolve_misses - last_resolve_misses) * pf);
+    NXLOG_I("nvn.rstats", "pool address cache: %.0f lookups/frame, %.1f missed | gfx set binds/frame: %.0f bound, %.0f elided",
+            static_cast<double>(resolves - last_resolves) * pf, static_cast<double>(resolve_misses - last_resolve_misses) * pf,
+            static_cast<double>(g_desc_sets_bound) * pf, static_cast<double>(g_desc_sets_elided) * pf);
+    g_desc_sets_bound = g_desc_sets_elided = 0;
     last_resolves = resolves;
     last_resolve_misses = resolve_misses;
     NXLOG_I("nvn.rstats", "out_prog_dirty %d: out passes/frame: fast %.0f, full %.0f (program bind or reset %.0f, generation %.0f, unmemoised %.0f) | program binds/frame %.0f, "
@@ -891,6 +913,7 @@ void maybe_split() {
     if (labels) g_dbg_depth = 0;
     if (!split_submission(*F)) return;
     // the new command buffer has no state: everything is bound again
+    invalidate_gfx_desc_state();
     g_bound_pipeline = VK_NULL_HANDLE;
     g_dirty = kAllDirty;
     g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
@@ -1728,7 +1751,9 @@ VkFormat image_format_vk(uint32_t f);   // below
 
 // Makes the textures a draw samples current (uploaded, in their sampled layout) and the storage images it binds writable (GENERAL).
 // Ends the pass when it has to touch images. The depth attachment itself is left to the pass.
-void prepare_textures(const ProgLayout& pl) {
+// When out_depth_ro / out_fb_possible are non-null (graphics draws), computes whether the draw samples the depth attachment or may
+// hit a colour feedback loop in the same single scan over pl.sampled_tex_bindings.
+void prepare_textures(const ProgLayout& pl, bool* out_depth_ro = nullptr, bool* out_fb_possible = nullptr) {
     vol3d_prepare(pl);
     // kept from call to call (render thread; never re-entered): three heap allocations a draw otherwise
     static std::vector<Texture*> need, need_storage, storage_bound;
@@ -1752,11 +1777,17 @@ void prepare_textures(const ProgLayout& pl) {
     }
     Texture* dt = S.depth_tex.get();
     const TexGpu* dg = dt ? dt->gpu : nullptr;
+    bool depth_ro = false;
+    bool fb_possible = false;
     for (uint16_t bi : pl.sampled_tex_bindings) {
         const BindingDesc& d = pl.bindings[bi];
         TexResolved tmp;
         const TexResolved& r = resolve_texture_ref(d, tmp);
         if (!r.tex) continue;
+        if (dt && r.tex == dt) {
+            if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) depth_ro = true;
+            continue;
+        }
         if (!r.tex->gpu) {
             if (tex_first_upload_deferrable(r.tex)) {   // an asset with no image yet: made when its upload runs (it may wait)
                 need.push_back(r.tex);
@@ -1765,8 +1796,15 @@ void prepare_textures(const ProgLayout& pl) {
             if (!tex_gpu(r.tex)) continue;
         }
         // owned by the pass; a compute dispatch runs outside every pass, so the graphics attachments do not own what it samples
-        const bool is_depth = dt && (r.tex == dt || (dg && r.tex->gpu == dg) || (!dg && shares_image(r.tex, dt)));
-        if (is_depth || (d.nvn_stage != kCompute && is_color_feedback(r.tex))) continue;
+        const bool is_depth = dt && ((dg && r.tex->gpu == dg) || (!dg && shares_image(r.tex, dt)));
+        if (is_depth) {
+            if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) depth_ro = true;
+            continue;
+        }
+        if (d.nvn_stage != kCompute && is_color_feedback(r.tex)) {
+            if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) fb_possible = true;
+            continue;
+        }
         if (tex_needs_sampled_prepare(r.tex)) {
             need.push_back(r.tex);
             if (r.tex->cpu_dirty.load() && ft::on()) {
@@ -1775,6 +1813,8 @@ void prepare_textures(const ProgLayout& pl) {
             }
         }
     }
+    if (out_depth_ro) *out_depth_ro = depth_ro;
+    if (out_fb_possible) *out_fb_possible = fb_possible || !need.empty();
     size_t pool_from = need.size();   // need[pool_from..]: textures only needed because the pools hold them
     if (pl.has_set[kPoolSet]) {
         // a shader indexing the pools may sample any registered texture: those not ready, except what the pass renders to (their pool
@@ -2992,7 +3032,7 @@ VkDescriptorSet build_set(const ProgLayout& pl, uint32_t set) {
     static const bool int_nearest = nxrt::config_get_bool("nvn", "int_view_nearest", true);
     uint64_t key = 1469598103934665603ull + set;
     auto mix = [&](uint64_t v) { if (!is_push0) key = (key ^ v) * 1099511628211ull; };
-    if (!is_push0) mix(reinterpret_cast<uint64_t>(pl.layout));
+    if (!is_push0) mix(reinterpret_cast<uint64_t>(pl.sets[set]));
     for (uint32_t bi_idx = b_beg; bi_idx < b_end; ++bi_idx) {
         const BindingDesc& d = pl.bindings[bi_idx];
         const DescriptorBinding& b = d.shader->refl.bindings[d.index];
@@ -3547,11 +3587,12 @@ void support_for_draw(const ProgLayout& pl, bool compute) {
     g_draw_support = u;
 }
 
-// Pushes set 0's writes. [nvn] lean_draws, graphics only: while the command buffer and the pipeline layout are those of the last push,
-// only the writes that differ from it are pushed (a pushed descriptor stays until its binding is pushed again or another layout is
-// bound), and nothing when none differs. Adapted from Hookshot's bind_descriptors (gpu/vk/vk_draw.cpp, GPL-3).
-void push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, std::vector<VkWriteDescriptorSet>& writes) {
-    if (writes.empty()) return;   // a push of no writes is not allowed
+// Pushes set 0's writes. [nvn] lean_draws, graphics only: while the command buffer and set-0 pipeline-layout compatibility
+// (identical push constant ranges and set-0 VkDescriptorSetLayout) match the last push, only the writes that differ from it are
+// pushed (a pushed descriptor stays until its binding is pushed again or an incompatible layout is bound), and nothing when none
+// differs. Returns true when vkCmdPushDescriptorSetKHR was emitted. Adapted from Hookshot's bind_descriptors (gpu/vk/vk_draw.cpp, GPL-3).
+bool push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, std::vector<VkWriteDescriptorSet>& writes) {
+    if (writes.empty()) return false;   // a push of no writes is not allowed
     PushedSet0& ps = g_pushed0;
     bool plain = bp != VK_PIPELINE_BIND_POINT_GRAPHICS || !lean_on() || !push_uniforms_delta_on();
     if (!plain && !pl.push_set0)
@@ -3559,9 +3600,10 @@ void push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, std::vector<VkWrite
     if (plain) {
         if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) ps.cb = VK_NULL_HANDLE;
         vkCmdPushDescriptorSetKHR(F->cb, bp, pl.layout, 0, static_cast<uint32_t>(writes.size()), writes.data());
-        return;
+        return true;
     }
-    const bool same_state = ps.cb == F->cb && ps.layout == pl.layout && ps.w.size() == writes.size();
+    const uint64_t pkey = pl.push_compat_key();
+    const bool same_state = ps.cb == F->cb && ps.set0_layout == pl.sets[0] && ps.push_key == pkey && ps.w.size() == writes.size();
     ps.changed.clear();
     ps.w.resize(writes.size());
     for (size_t i = 0; i < writes.size(); ++i) {
@@ -3573,11 +3615,13 @@ void push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, std::vector<VkWrite
         was = now;
     }
     ps.cb = F->cb;
-    ps.layout = pl.layout;
-    if (ps.changed.empty()) { ++g_lean_push_none; return; }
+    ps.set0_layout = pl.sets[0];
+    ps.push_key = pkey;
+    if (ps.changed.empty()) { ++g_lean_push_none; return false; }
     if (ps.changed.size() == writes.size()) ++g_lean_push_full; else ++g_lean_push_delta;
     g_lean_push_writes += ps.changed.size();
     vkCmdPushDescriptorSetKHR(F->cb, bp, pl.layout, 0, static_cast<uint32_t>(ps.changed.size()), ps.changed.data());
+    return true;
 }
 
 void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
@@ -3586,8 +3630,6 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     PushSet0& push0 = *g_push_stack[g_bind_depth];
     struct Depth { Depth() { ++g_bind_depth; } ~Depth() { --g_bind_depth; } } depth;
     push0.ready = false;
-    // sets bound with another layout may disturb what set 0 holds for the layout of the last push (push_set0)
-    if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS && g_pushed0.layout != pl.layout) g_pushed0.cb = VK_NULL_HANDLE;
     for (uint32_t set = 0; set < 4; ++set) {
         if (!pl.has_set[set]) continue;
         g_push0.ready = false;
@@ -3600,17 +3642,85 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
         }
     }
     if (pl.has_set[kPoolSet]) ds[kPoolSet] = pool_set(S.tpool.get(), S.spool.get(), *F);   // the texture and sampler pools as arrays (nvn_pipeline.cpp)
-    if (push0.ready && !push0.writes.empty()) {   // a push of no writes is not allowed
-        push_set0(bp, pl, push0.writes);
+    if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        if (push0.ready && !push0.writes.empty()) {   // a push of no writes is not allowed
+            push_set0(bp, pl, push0.writes);
+            push0.ready = false;
+        }
+        // consecutive sets in one call (bound sets are command buffer state: the copies build_set may record in between do not touch them)
+        for (uint32_t i = 0; i <= kPoolSet;) {
+            if (!ds[i]) { ++i; continue; }
+            uint32_t j = i + 1;
+            while (j <= kPoolSet && ds[j]) ++j;
+            vkCmdBindDescriptorSets(F->cb, bp, pl.layout, i, j - i, ds + i, 0, nullptr);
+            i = j;
+        }
+        return;
+    }
+    // Graphics bind point: elide redundant vkCmdBindDescriptorSets when a set is already bound on F->cb with a compatible
+    // pipeline layout (same push constant ranges and identical VkDescriptorSetLayouts for sets 0..s; Vulkan 1.3 section 14.2.2).
+    if (g_bound_gfx.cb != F->cb) invalidate_gfx_desc_state();
+    const uint64_t pkey = pl.push_compat_key();
+    uint32_t compat = 0;
+    if (g_bound_gfx.valid_mask != 0 && g_bound_gfx.push_key == pkey) {
+        while (compat <= kPoolSet && g_bound_gfx.set_layout[compat] == pl.sets[compat]) ++compat;
+    }
+    const bool will_push0 = push0.ready && !push0.writes.empty();
+    bool need_bind[kPoolSet + 1] = {};
+    bool any_bind = false;
+    for (uint32_t s = 0; s <= kPoolSet; ++s) {
+        if (!ds[s]) continue;
+        const bool already = s < compat && ((g_bound_gfx.valid_mask >> s) & 1u) && g_bound_gfx.ds[s] == ds[s];
+        if (already) {
+            ++g_desc_sets_elided;
+        } else {
+            need_bind[s] = true;
+            any_bind = true;
+        }
+    }
+    // Conservative Vulkan disturbance rule: binding a set s that was not previously valid may disturb higher sets > s.
+    for (uint32_t s = 0; s <= kPoolSet; ++s) {
+        if (need_bind[s] && !((g_bound_gfx.valid_mask >> s) & 1u)) {
+            for (uint32_t k = s + 1; k <= kPoolSet; ++k) {
+                if (ds[k] && !need_bind[k]) {
+                    need_bind[k] = true;
+                    any_bind = true;
+                    --g_desc_sets_elided;
+                }
+            }
+            if (compat > s) compat = s;
+            break;
+        }
+    }
+    if (compat == 0 && (will_push0 || any_bind)) g_pushed0.cb = VK_NULL_HANDLE;
+    bool pushed = false;
+    if (will_push0) {
+        pushed = push_set0(bp, pl, push0.writes);
         push0.ready = false;
     }
-    // consecutive sets in one call (bound sets are command buffer state: the copies build_set may record in between do not touch them)
-    for (uint32_t i = 0; i <= kPoolSet;) {
-        if (!ds[i]) { ++i; continue; }
-        uint32_t j = i + 1;
-        while (j <= kPoolSet && ds[j]) ++j;
-        vkCmdBindDescriptorSets(F->cb, bp, pl.layout, i, j - i, ds + i, 0, nullptr);
-        i = j;
+    if (pushed || any_bind) {
+        g_bound_gfx.cb = F->cb;
+        g_bound_gfx.push_key = pkey;
+        for (uint32_t s = 0; s <= kPoolSet; ++s) g_bound_gfx.set_layout[s] = pl.sets[s];
+        const uint8_t keep_mask = compat >= 8 ? 0xffu : static_cast<uint8_t>((1u << compat) - 1u);
+        g_bound_gfx.valid_mask &= keep_mask;
+        for (uint32_t s = compat; s <= kPoolSet; ++s) g_bound_gfx.ds[s] = VK_NULL_HANDLE;
+        if (pushed) {
+            g_bound_gfx.valid_mask |= 1u;
+            g_bound_gfx.ds[0] = VK_NULL_HANDLE;
+        }
+        for (uint32_t i = 0; i <= kPoolSet;) {
+            if (!need_bind[i]) { ++i; continue; }
+            uint32_t j = i + 1;
+            while (j <= kPoolSet && need_bind[j]) ++j;
+            vkCmdBindDescriptorSets(F->cb, bp, pl.layout, i, j - i, ds + i, 0, nullptr);
+            g_desc_sets_bound += (j - i);
+            for (uint32_t k = i; k < j; ++k) {
+                g_bound_gfx.valid_mask |= static_cast<uint8_t>(1u << k);
+                g_bound_gfx.ds[k] = ds[k];
+            }
+            i = j;
+        }
     }
 }
 
@@ -3876,6 +3986,7 @@ void temporal_for_draw(const ProgLayout& pl) {
         out = extras::temporal_evaluate(&device(), F->cb, src, dv, tex_sampled_layout(depth), render, VkExtent2D{te.width, te.height},
                                         S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W);
     }
+    invalidate_gfx_desc_state();                                          // external SDKs may bind arbitrary Vulkan state
     g_dirty = kAllDirty;                                                  // the SDKs bind their own compute state
     if (out) {
         g_su_tex = best_r.tex;
@@ -3924,6 +4035,7 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
             up = su->upscale(F->cb, src, VkExtent2D{se.width, se.height}, VkExtent2D{se.width, se.height}, VkExtent2D{te.width, te.height}, true,
                              extras::scene_upscale_prescale(), extras::upscale_sharpness());
         }
+        invalidate_gfx_desc_state();
         if (up) {
             g_su_tex = r.tex;
             g_su_view = up;
@@ -4200,6 +4312,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (extras::temporal_wanted()) temporal_gbuffer_note();
     rs_mark(kRsHead);
+    bool fb_possible = false;
     if (g_dirty & (kDesc | kPipe)) {
         ++g_rs.draws_desc;
         g_prog_writes = pl->writes_storage;   // worked out once per layout (prog_layout), not over every binding per draw
@@ -4209,8 +4322,8 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
                 if (S.color_tex[i] && !S.color_tex[i]->gpu) { need_attach = true; break; }
         }
         if (need_attach) attach_targets(false);
-        g_want_depth_ro = samples_depth_target(*pl);
-        prepare_textures(*pl);
+        prepare_textures(*pl, &g_want_depth_ro, &fb_possible);
+        if (rt_check()) chk(g_want_depth_ro == samples_depth_target(*pl), "prepare_textures depth_ro");
         if (g_trace) {   // [nvn] trace_dump_tex: also the block-compressed level 0 as the GPU holds it, to compare with the prepared data
             static const std::string dump_dir = nxrt::config_get_str("nvn", "trace_dump_tex", "");
             static std::unordered_map<uint32_t, bool> raw_done;
@@ -4230,10 +4343,14 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     rs_mark(kRsPrep);
     if (S.ncolor && fg_hudless_candidate(S.color_tex[0].get(), (S.color.blend_enable_mask & 1u) != 0)) {   // frame generation: the scene before the UI
         end_pass();
-        cmdq::Direct direct;   // frame generation SDKs record through their own entry points
-        fg_hudless_capture(*F, S.color_tex[0].get());
+        {
+            cmdq::Direct direct;   // frame generation SDKs record through their own entry points
+            fg_hudless_capture(*F, S.color_tex[0].get());
+        }
+        invalidate_gfx_desc_state();
     }
-    if (g_fb_seen || (g_dirty & (kDesc | kPipe))) feedback_prepare(*pl);
+    if (g_fb_seen || fb_possible) feedback_prepare(*pl);
+    else if (!g_fb_use.empty()) g_fb_use.clear();
     if (!pl->texel_buf_bindings.empty() && out_any() && prepare_texel_buffers(*pl)) {
         ubo_fast = false;
         g_dirty |= kDesc;
@@ -4384,7 +4501,6 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (g_pipe != g_bound_pipeline) {
         xfb_end_in_pass();     // the pipeline cannot change while feedback is active; the byte counter carries the position over
-        if (!g_bound_pipeline) g_pushed0.cb = VK_NULL_HANDLE;   // something else bound graphics state since: what set 0 holds is not known
         vkCmdBindPipeline(F->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe);
         g_gauge_pipeline_binds.add(1);
         g_bound_pipeline = g_pipe;
@@ -4418,7 +4534,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         g_push0.ready = false;
         build_set(*pl, 0);                    // leaves set 0's writes in g_push0 (push_set0)
         if (F->cb == cb0) {
-            if (g_push0.ready && !g_push0.writes.empty()) push_set0(VK_PIPELINE_BIND_POINT_GRAPHICS, *pl, g_push0.writes);
+            if (g_push0.ready && !g_push0.writes.empty()) {
+                if (push_set0(VK_PIPELINE_BIND_POINT_GRAPHICS, *pl, g_push0.writes) && g_bound_gfx.cb == F->cb)
+                    g_bound_gfx.valid_mask |= 1u;
+            }
             g_push0.ready = false;
         } else {                              // building it started another command buffer: it has none of the sets, bind them all
             g_push0.ready = false;
@@ -5488,6 +5607,7 @@ void do_clear_color(const P_ClearColor& p) {
             static bool noted = false;
             if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearColor with a partial channel mask (first): rt%u mask %x, drawn with that colour write mask", p.target, p.mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
+            invalidate_gfx_desc_state();
             g_bound_pipeline = VK_NULL_HANDLE;
             g_dirty = kAllDirty;
             g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;   // binding a pipeline without these dynamic states invalidates them
@@ -5523,6 +5643,7 @@ void do_clear_depth_stencil(const P_ClearDepthStencil& p) {
             static bool noted = false;
             if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: ClearDepthStencil with a partial stencil mask (first): mask %x, drawn with that stencil write mask", p.stencil_mask); }
             counters().clears.fetch_add(1, std::memory_order_relaxed);
+            invalidate_gfx_desc_state();
             g_bound_pipeline = VK_NULL_HANDLE;
             g_dirty = kAllDirty;
             g_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;   // binding a pipeline without these dynamic states invalidates them
@@ -6600,6 +6721,7 @@ void run_list(const CmdList& list, int depth) {
                     cmdq::Direct direct;   // NGX / Streamline record through their own entry points
                     dlss_replay(*F, r.payload<P_EvaluateDlss>().eval);
                 }
+                invalidate_gfx_desc_state();
                 g_dirty = kAllDirty;
                 gstamp("dlss");
                 break;
@@ -6847,14 +6969,12 @@ void replay_begin_submit(Frame& f) {
     {   // [nvn] lean_draws: the setting (rs_report flips g_lean instead under [nvn] lean_ab)
         static const bool ab = nxrt::config_get_int("nvn", "lean_ab", 0) > 0;
         if (!ab) g_lean = lean_setting();
-        g_pushed0.cb = VK_NULL_HANDLE;
+        invalidate_gfx_desc_state();
     }
     g_bound_pipeline = VK_NULL_HANDLE;
     g_dirty = kAllDirty;
     g_pl = nullptr;
     g_last_draw_pl = nullptr;
-    g_sets_pl = nullptr;
-    g_sets_cb = VK_NULL_HANDLE;
     g_pipe = VK_NULL_HANDLE;
     g_topo = g_pipe_topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     g_restart_valid = false;
@@ -7026,6 +7146,7 @@ void replay_shutdown() {
     g_mask_ready = false;
     dlss_replay_shutdown();
     pipeline_shutdown();
+    invalidate_gfx_desc_state();
     g_pl = nullptr;                // the layouts are gone with the pipelines
     for (LayoutCacheSlot& sl : g_layout_cache) sl = LayoutCacheSlot();
     for (AlphaCacheSlot& sl : g_alpha_cache) sl = AlphaCacheSlot();
