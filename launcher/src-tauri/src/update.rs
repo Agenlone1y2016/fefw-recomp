@@ -108,12 +108,41 @@ pub(crate) fn curl() -> Command {
     c
 }
 
+/// Ensures an update download URL points at a release asset of `repo` on GitHub over HTTPS.
+fn validate_asset_url(url: &str, repo: &str) -> Result<(), String> {
+    let prefix = format!("https://github.com/{repo}/releases/download/");
+    let Some(rest) = url.strip_prefix(&prefix) else {
+        return Err("The release's download URL is not from the expected GitHub repository.".into());
+    };
+    if rest.is_empty() || rest.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'?' | b'#' | b'\\')) {
+        return Err("The release's download URL is not valid.".into());
+    }
+    let segs: Vec<&str> = rest.split('/').collect();
+    if segs.len() < 2 || segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return Err("The release's download URL is not valid.".into());
+    }
+    Ok(())
+}
+
 /// The latest published release of REPO and its package for this platform. A release without one (Linux, while only the Windows
 /// zip is published) comes back with an empty asset: it can be shown, not installed.
 pub fn latest() -> Result<Release, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let out = curl()
-        .args(["--retry", "2", "--retry-all-errors", "--max-time", "30", "--header", "Accept: application/vnd.github+json", &url])
+        .args([
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--retry",
+            "2",
+            "--retry-all-errors",
+            "--max-time",
+            "30",
+            "--header",
+            "Accept: application/vnd.github+json",
+            &url,
+        ])
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run {CURL}: {e}"))?;
@@ -204,6 +233,7 @@ impl Run<'_> {
         if rel.asset_name.contains(['/', '\\']) || rel.asset_name.contains("..") {
             return Err("The release's file name is not usable.".into());
         }
+        validate_asset_url(&rel.asset_url, REPO)?;
         let work = self.install.join(WORK);
         fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
         let zip = self.download(rel, &work)?;
@@ -241,7 +271,7 @@ impl Run<'_> {
         let _ = fs::remove_file(&zip);
         let _ = fs::remove_file(&part);
         let mut child = curl()
-            .args(["--retry", "3", "--speed-limit", "1024", "--speed-time", "60", "--output"]) // a stalled connection fails after a minute instead of hanging
+            .args(["--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--speed-limit", "1024", "--speed-time", "60", "--output"]) // a stalled connection fails after a minute instead of hanging
             .arg(&part)
             .arg(&rel.asset_url)
             .stdin(Stdio::null())
@@ -298,11 +328,8 @@ impl Run<'_> {
         if !out.status.success() && !only_time_errors(&String::from_utf8_lossy(&out.stderr)) {
             return Err(format!("Unpacking failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        let dirs: Vec<PathBuf> = fs::read_dir(stage).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        let top = match dirs.as_slice() {
-            [one] => one.clone(),
-            _ => return Err("The package does not have the expected layout.".into()),
-        };
+        let top = single_top_dir(stage)?;
+        verify_extracted_tree(&top)?;
         for need in PACKAGE.2 {
             if !top.join(need).is_file() {
                 return Err(format!("The package is missing {need}."));
@@ -310,6 +337,68 @@ impl Run<'_> {
         }
         Ok(top)
     }
+}
+
+/// Requires `stage` to contain a single real directory (no stray sibling files or symlinks).
+fn single_top_dir(stage: &Path) -> Result<PathBuf, String> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(stage).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        entries.push((entry.path(), ft));
+    }
+    match entries.as_slice() {
+        [(one, ft)] if ft.is_dir() && !ft.is_symlink() => Ok(one.clone()),
+        _ => Err("The package does not have the expected layout.".into()),
+    }
+}
+
+/// Verifies every entry in an unpacked package stays contained within `top`: only regular files, directories, and
+/// relative symlinks whose targets do not escape `top` are allowed.
+fn verify_extracted_tree(top: &Path) -> Result<(), String> {
+    use std::path::Component;
+    let canon_top = fs::canonicalize(top).map_err(|e| format!("cannot inspect unpacked package: {e}"))?;
+    let mut stack = vec![PathBuf::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = top.join(&rel);
+        for entry in fs::read_dir(&dir).map_err(|e| format!("cannot inspect {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+            let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+            let r = rel.join(entry.file_name());
+            if ft.is_dir() {
+                stack.push(r);
+            } else if ft.is_symlink() {
+                let path = top.join(&r);
+                let target = fs::read_link(&path).map_err(|e| format!("cannot read link {}: {e}", r.display()))?;
+                if target.is_absolute() {
+                    return Err(format!("The package contains an unsafe link: {}", r.display()));
+                }
+                let mut depth = rel.components().count();
+                for comp in target.components() {
+                    match comp {
+                        Component::CurDir => {}
+                        Component::Normal(_) => depth += 1,
+                        Component::ParentDir => {
+                            if depth == 0 {
+                                return Err(format!("The package contains an unsafe link: {}", r.display()));
+                            }
+                            depth -= 1;
+                        }
+                        Component::RootDir | Component::Prefix(_) => {
+                            return Err(format!("The package contains an unsafe link: {}", r.display()));
+                        }
+                    }
+                }
+                let canon = fs::canonicalize(&path).map_err(|_| format!("The package contains an unresolved link: {}", r.display()))?;
+                if !canon.starts_with(&canon_top) {
+                    return Err(format!("The package contains an unsafe link: {}", r.display()));
+                }
+            } else if !ft.is_file() {
+                return Err(format!("The package contains an unsupported entry: {}", r.display()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// True when every line tar printed is a failure to set a file time (the contents were written). The package check after
@@ -500,6 +589,71 @@ pub fn cleanup(install: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_asset_urls() {
+        let repo = "metrist38/fefw-recomp";
+        assert!(validate_asset_url("https://github.com/metrist38/fefw-recomp/releases/download/v0.5.2/fefw-recomp-0.5.2-win64.zip", repo).is_ok());
+        assert!(validate_asset_url(
+            "https://github.com/metrist38/fefw-recomp/releases/download/release/0.5.2/fefw-recomp-0.5.2-linux-x64.tar.gz",
+            repo
+        )
+        .is_ok());
+        assert!(validate_asset_url("http://github.com/metrist38/fefw-recomp/releases/download/v0.5.2/a.zip", repo).is_err());
+        assert!(validate_asset_url("https://evil.example/metrist38/fefw-recomp/releases/download/v0.5.2/a.zip", repo).is_err());
+        assert!(validate_asset_url("https://github.com/other/fefw-recomp/releases/download/v0.5.2/a.zip", repo).is_err());
+        assert!(validate_asset_url("https://github.com/metrist38/fefw-recomp/releases/download/v0.5.2", repo).is_err());
+        assert!(validate_asset_url("https://github.com/metrist38/fefw-recomp/releases/download/v0.5.2/../evil/a.zip", repo).is_err());
+        assert!(validate_asset_url("https://github.com/metrist38/fefw-recomp/releases/download/v0.5.2/a.zip?x=1", repo).is_err());
+        assert!(validate_asset_url("https://github.com/metrist38/fefw-recomp/releases/download/v0.5.2/a.zip#frag", repo).is_err());
+        assert!(validate_asset_url("file:///etc/passwd", repo).is_err());
+    }
+
+    #[test]
+    fn single_top_dir_rejects_stray_entries() {
+        let stage = tmp("std1");
+        put(stage.join("pkg/fefw_rt.dll"), "dll");
+        assert_eq!(single_top_dir(&stage).unwrap(), stage.join("pkg"));
+
+        // Stray sibling file alongside the package directory must be rejected.
+        put(stage.join("stray.txt"), "bad");
+        assert!(single_top_dir(&stage).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_extracted_tree_checks_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let ok_top = tmp("vt-ok");
+        put(ok_top.join("tools/python/bin/python3.12"), "bin");
+        fs::create_dir_all(ok_top.join("tools/python/lib")).unwrap();
+        symlink("python3.12", ok_top.join("tools/python/bin/python3")).unwrap();
+        symlink("../bin/python3.12", ok_top.join("tools/python/lib/python3")).unwrap();
+        assert!(verify_extracted_tree(&ok_top).is_ok());
+
+        let esc_top = tmp("vt-esc");
+        put(esc_top.join("tools/a.py"), "ok");
+        symlink("../../outside", esc_top.join("tools/escape")).unwrap();
+        assert!(verify_extracted_tree(&esc_top).is_err());
+
+        let abs_top = tmp("vt-abs");
+        put(abs_top.join("tools/a.py"), "ok");
+        symlink("/etc/hosts", abs_top.join("tools/abs")).unwrap();
+        assert!(verify_extracted_tree(&abs_top).is_err());
+
+        // Chained link escaping through a `.` alias when the final target does not exist must be rejected.
+        let chain_top = tmp("vt-chain");
+        symlink(".", chain_top.join("a")).unwrap();
+        symlink("a/../outside", chain_top.join("b")).unwrap();
+        assert!(verify_extracted_tree(&chain_top).is_err());
+
+        let stage_sym = tmp("vt-stage-sym");
+        let outside = tmp("vt-outside");
+        put(outside.join("fefw_rt.dll"), "dll");
+        symlink(&outside, stage_sym.join("pkg")).unwrap();
+        assert!(single_top_dir(&stage_sym).is_err());
+    }
 
     #[test]
     fn unpacking_tolerates_only_time_errors() {

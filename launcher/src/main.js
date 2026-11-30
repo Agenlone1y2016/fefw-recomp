@@ -98,7 +98,7 @@ async function go(page, opts = {}) {
   try {
     await PAGES[page].mod.render(view, { ...ctx, onLanguage, onLeave, ...opts });
   } catch (e) {
-    view.innerHTML = `<div class="page"><div class="banner danger">${icon('circle-x')}<div>${errText(e)}</div></div></div>`;
+    view.innerHTML = `<div class="page"><div class="banner danger">${icon('circle-x')}<div>${esc(errText(e))}</div></div></div>`;
     toast(errText(e), 'error');
   }
   refreshIcons();
