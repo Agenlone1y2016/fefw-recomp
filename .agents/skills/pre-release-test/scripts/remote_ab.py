@@ -73,6 +73,15 @@ SYS_ENV="$(systemctl --user show-environment 2>/dev/null || true)"
 WD="$(printf '%s\n' "$SYS_ENV" | awk -F= '$1=="WAYLAND_DISPLAY"{print $2; exit}')"
 DISP="$(printf '%s\n' "$SYS_ENV" | awk -F= '$1=="DISPLAY"{print $2; exit}')"
 DBUS="$(printf '%s\n' "$SYS_ENV" | awk -F= '$1=="DBUS_SESSION_BUS_ADDRESS"{sub(/^[^=]+=/,""); print; exit}')"
+XAUTH="$(printf '%s\n' "$SYS_ENV" | awk -F= '$1=="XAUTHORITY"{sub(/^[^=]+=/,""); print; exit}')"
+if [ -z "$XAUTH" ] && [ -d "$RT_DIR" ]; then
+    for xf in "$RT_DIR"/xauth_* "$HOME/.Xauthority"; do
+        if [ -r "$xf" ]; then
+            XAUTH="$xf"
+            break
+        fi
+    done
+fi
 
 if [ -z "$WD" ] && [ -d "$RT_DIR" ]; then
     for sock in gamescope-0 wayland-0 wayland-1; do
@@ -102,6 +111,7 @@ fi
 echo "XDG_RUNTIME_DIR=$RT_DIR"
 echo "WAYLAND_DISPLAY=$WD"
 echo "DISPLAY=$DISP"
+echo "XAUTHORITY=$XAUTH"
 echo "DBUS_SESSION_BUS_ADDRESS=$DBUS"
 echo "SESSION_MODE=$SESSION_MODE"
 
@@ -383,6 +393,7 @@ def main() -> int:
 
     wd = args.wayland_display if args.wayland_display is not None else info.get("WAYLAND_DISPLAY", "")
     disp = args.display if args.display is not None else info.get("DISPLAY", "")
+    xauth = info.get("XAUTHORITY", "")
     rt_dir = info.get("XDG_RUNTIME_DIR", "")
     dbus = info.get("DBUS_SESSION_BUS_ADDRESS", "")
 
@@ -396,6 +407,8 @@ def main() -> int:
         env_prefix.append(f"WAYLAND_DISPLAY={wd}")
     if disp:
         env_prefix.append(f"DISPLAY={disp}")
+    if xauth:
+        env_prefix.append(f"XAUTHORITY={xauth}")
     if dbus:
         env_prefix.append(f"DBUS_SESSION_BUS_ADDRESS={dbus}")
 
