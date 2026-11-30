@@ -178,7 +178,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use, bool* from_mir
 // The device-local copy of [gpu_address, +size) for the compute shadows (nvn_replay.cpp): its chunk and offset (buf null: no copy for it, or the
 // range spans two chunks), and whether the copy holds the pool's bytes right now. Call it before note_gpu_write invalidates the range.
 struct MirrorSpan { VkBuffer buf = VK_NULL_HANDLE; VkDeviceSize offset = 0; bool valid = false; VkDeviceSize avail = 0; };   // avail: bytes to the chunk's end
-MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size);
+MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size, bool allocate = true);
 // The GPU wrote the same bytes of the range into the pool and into its copy (a shadow's result): the pages wholly inside the range hold the
 // pool's bytes again and are tracked again (unless hot or banned), so the next dispatch reads them from video memory. True when at least one
 // full page was re-armed (callers can skip copying back into the mirror when false).

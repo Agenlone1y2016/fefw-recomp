@@ -127,6 +127,15 @@ struct ShadowEvictItem {
     bool pinned = false;
 };
 
+// True when a compute binding of `size` bytes is allowed to copy-fill missing mirror pages
+// (mirror_fill) or allocate a fallback g_shadows buffer. Non-atomic bindings smaller than
+// `min_bytes` (default 4096) only bind the mirror when its pages are already valid (zero-copy)
+// and otherwise stay on direct host reads, avoiding 4 KiB page-copy + VirtualProtect bursts
+// whenever hot_until expires.
+inline bool shadow_allow_copy_fill(uint64_t size, uint64_t min_bytes, bool atomic) {
+    return atomic || size >= min_bytes;
+}
+
 // Selects oldest-used unpinned shadows to evict so `live_bytes - freed + need_bytes <= cap_bytes`.
 // Returns true if enough room can be freed (or was already available), false if even evicting
 // every unpinned shadow cannot fit `need_bytes` within `cap_bytes`.

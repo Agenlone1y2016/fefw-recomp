@@ -2094,10 +2094,11 @@ bool cs_ssbo_readonly_on() {
     static const bool on = nxrt::config_get_bool("nvn", "cs_ssbo_readonly", true);
     return on;
 }
-// [nvn] compute_shadow_min_bytes (default 4096; 0 = shadow all sizes): non-atomic compute bindings smaller than this skip the
-// per-dispatch g_shadows copy-in/copy-out fallback (which costs 2-3 full pipeline barriers and 2-3 vkCmdCopyBuffer calls per dispatch
-// for ~200 B per-character buffers while still crossing PCIe both ways). Direct pool-mirror bindings (zero-copy) still apply at all sizes,
-// and atomic bindings (e.g. exposure histograms) always shadow regardless of size.
+// [nvn] compute_shadow_min_bytes (default 4096; 0 = shadow all sizes): non-atomic compute bindings smaller than this skip
+// copy-filling mirror pages (mirror_fill) and the g_shadows copy-in/copy-out fallback (which otherwise pay 4 KiB page copies,
+// VirtualProtect write-watch arming bursts when hot_until expires, and extra pipeline barriers for ~200 B per-character buffers).
+// Zero-copy direct pool-mirror bindings (pages already valid in the mirror) still apply at all sizes, and atomic bindings
+// (e.g. exposure histograms) always fill/shadow regardless of size.
 VkDeviceSize compute_shadow_min_bytes() {
     static const VkDeviceSize n = static_cast<VkDeviceSize>(std::max<int64_t>(0, nxrt::config_get_int("nvn", "compute_shadow_min_bytes", 4096)));
     return n;
@@ -2728,18 +2729,18 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
     }
     if (!out_lazy()) compute_out_guard(addr, size, kOutDispatch);
     if (size > kShadowMax) { compute_out_guard(addr, size, kOutDispatch); return use_host(); }
-    MirrorSpan ms = mirror_span(addr, size);    // pages holding a compute result count as current there (compute_out_lazy)
-    if (ms.buf && compute_direct_on()) {
+    const bool allow_fill = shadow_allow_copy_fill(size, compute_shadow_min_bytes(), atomic);
+    MirrorSpan ms = mirror_span(addr, size, allow_fill);    // pages holding a compute result count as current there (compute_out_lazy)
+    if (ms.buf && compute_direct_on() && (ms.valid || allow_fill)) {
         // If a newly-available mirror chunk overlaps any held shadow (page-granular), flush those shadows to the pool
         // first so mirror_fill never copies stale host bytes (or uses m.tv over guarded shadow pages).
         if (out_has_shadows() && out_flush_shadows(F->cb, addr, size, kOutDispatch)) {
-            ms = mirror_span(addr, size);
+            ms = mirror_span(addr, size, allow_fill);
         }
         bool ok = ms.valid;
-        if (!ok) {
+        if (!ok && allow_fill) {
             uint64_t filled = 0;
-            const bool allow_hot_tv = atomic || size >= compute_shadow_min_bytes();
-            ok = mirror_fill(F->cb, addr, size, &filled, &g_sh_barrier, allow_hot_tv);   // barrier only emitted if mirror_fill actually records copies
+            ok = mirror_fill(F->cb, addr, size, &filled, &g_sh_barrier, true);   // barrier only emitted if mirror_fill actually records copies
             if (filled) { g_sh_copied = true; g_sh_bytes_fill += filled; }
             if (ok) ++g_sh_direct_filled;
         }
@@ -2752,7 +2753,7 @@ BufRef shadow_of(uint64_t addr, VkDeviceSize size, const BufRef& host, bool writ
         }
     }
     compute_out_guard(addr, size, kOutDispatch);      // the shadow (or direct host read) reads the pool: held results there go back first
-    if (!atomic && size < compute_shadow_min_bytes()) {
+    if (!allow_fill) {
         ++g_sh_small_skipped;
         return use_host();
     }

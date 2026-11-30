@@ -1961,7 +1961,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use, bool* from_mir
     return out;
 }
 
-MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
+MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size, bool allocate) {
     MirrorSpan s;
     if (!g_mirror_on || !size) return s;
     MemoryPool* mp = nullptr;
@@ -1971,15 +1971,18 @@ MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
     if (!out.ok || !pg) return s;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     if (last - first + 1 > kMaxBindPages) return s;
-    Mirror* m = mirror_for(pg, mp);
+    Mirror* m = allocate ? mirror_for(pg, mp) : (pg->mirror && !pg->mirror->watch_only ? pg->mirror : nullptr);
     if (!m || last >= m->npages) return s;
     const uint64_t chunk_pages = kChunkBytes / kPageBytes;
     if (first / chunk_pages != last / chunk_pages) return s;
-    const VkBuffer cb = mirror_chunk(*m, first);
+    const size_t ci = static_cast<size_t>(first / chunk_pages);
+    const VkBuffer cb = allocate ? mirror_chunk(*m, first)
+                                 : (ci < m->chunks.size() ? m->chunks[ci].buffer : VK_NULL_HANDLE);
     if (!cb) return s;
     s.buf = cb;
     s.offset = poff - (first / chunk_pages) * kChunkBytes;
     s.valid = range_valid(*m, first, last - first + 1) || (out_lazy() && new_servable(*m, first, last));
+    if (!allocate && s.valid) m->chunk_last_ms[ci] = g_mirror_clock_ms;
     s.avail = std::min<uint64_t>(kChunkBytes, m->pool_bytes - (first / chunk_pages) * kChunkBytes) - s.offset;
     return s;
 }
