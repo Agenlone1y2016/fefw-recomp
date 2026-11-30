@@ -2419,7 +2419,11 @@ void mirror_begin_submit(Frame& f, bool on) {
             if (!g_copy_tmp.empty()) {
                 ++g_hotcopy_subs;
                 if (!barrier_done) {
-                    memory_barrier(f.cb);      // earlier GPU writes into the pools, and draws still reading the mirrors, come first
+                    // Earlier GPU writes into the pools, and draws still reading the mirrors, come before COPY.
+                    scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COPY_BIT,
+                                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                     barrier_done = true;
                 }
                 for (size_t i = 0; i < g_copy_tmp.size();) {
@@ -2483,7 +2487,11 @@ void mirror_begin_submit(Frame& f, bool on) {
         else m.in_want_list = false;
         if (g_copy_tmp.empty()) continue;
         if (!barrier_done) {
-            memory_barrier(f.cb);      // earlier GPU writes into the pools, and draws still reading the mirrors, come first
+            // Earlier GPU writes into the pools, and draws still reading the mirrors, come before COPY.
+            scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COPY_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
             barrier_done = true;
         }
         // the source is the pool's own buffer: the copy reads what the CPU and earlier GPU work left in the pages. The runs are in pool
@@ -2505,7 +2513,7 @@ void mirror_begin_submit(Frame& f, bool on) {
         b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
         b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.memoryBarrierCount = 1;
         di.pMemoryBarriers = &b;

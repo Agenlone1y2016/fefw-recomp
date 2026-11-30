@@ -169,6 +169,9 @@ bool narrow_pass_conflicts_on() {
 }
 bool g_tracked = false;         // this submission uses tracked barriers
 bool g_pass_unsafe = false;     // a draw of the open pass may write memory other than its attachments
+bool g_gfx_since_cs = false;    // a safe graphics pass ended without a full barrier since the last graphics->compute barrier
+VkCommandBuffer g_gfx_cs_cb = VK_NULL_HANDLE;
+uint64_t g_gfx_cs_mark = 0;
 bool g_prog_writes = false;     // the bound program has storage buffer or storage image bindings
 bool g_mirror_stale = false;    // a GPU write made pages of a pool copy stale while a draw was being set up: bind again at the next draw
 
@@ -764,6 +767,7 @@ void end_pass(bool to_pass = false) {
         if (!to_pass && !g_pending.empty()) {
             memory_barrier(F->cb);
             g_pending.clear();
+            g_gfx_since_cs = false;
         }
         return;
     }
@@ -789,13 +793,31 @@ void end_pass(bool to_pass = false) {
         };
         for (uint32_t i = 0; i < P.ncolor; ++i) remember(P.color[i].tex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (!P.depth_ro) remember(P.depth.tex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        g_gfx_since_cs = true;
+        g_gfx_cs_cb = F->cb;
+        g_gfx_cs_mark = memory_barrier_count(F->cb);
     } else {
         memory_barrier(F->cb);
         g_pending.clear();
+        g_gfx_since_cs = false;
     }
     g_pass_unsafe = false;
     g_bound_pipeline = VK_NULL_HANDLE;
     g_dirty = kAllDirty;
+}
+
+void pending_flush_transfer_dst() {
+    scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    g_pending.erase(std::remove_if(g_pending.begin(), g_pending.end(),
+                                   [](const PendingWrite& w) { return w.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; }),
+                    g_pending.end());
+}
+
+void pending_add_transfer_dst(Texture* t) {
+    for (const PendingWrite& w : g_pending)
+        if (w.tex.get() == t && w.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
+    g_pending.push_back({Ref<Texture>::share(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
 }
 
 // A pass is about to use `t` as an attachment in `layout`. An earlier pass that ended without a barrier wrote it, and no layout change
@@ -908,10 +930,15 @@ void maybe_split() {
     // record it now. After the switch they would see another command buffer, take it for a full barrier between, and record none.
     cs_close();
     wm_close();
+    if (g_gfx_since_cs && F->cb == g_gfx_cs_cb && memory_barrier_count(F->cb) != g_gfx_cs_mark) g_gfx_since_cs = false;
     const int labels = g_dbg_depth;
     for (int i = 0; i < labels; ++i) vkCmdEndDebugUtilsLabelEXT(F->cb);     // labels cannot outlive their command buffer (later pops close nothing)
     if (labels) g_dbg_depth = 0;
     if (!split_submission(*F)) return;
+    if (g_gfx_since_cs) {
+        g_gfx_cs_cb = F->cb;
+        g_gfx_cs_mark = memory_barrier_count(F->cb);
+    }
     // the new command buffer has no state: everything is bound again
     invalidate_gfx_desc_state();
     g_bound_pipeline = VK_NULL_HANDLE;
@@ -1624,7 +1651,7 @@ void feedback_prepare(const ProgLayout& pl) {
         if (!c) continue;
         uint32_t lv_lo = 0, lv_hi = 0;
         fb_level_range(pl, r.tex, &lv_lo, &lv_hi);
-        end_pass();
+        end_pass(g_tracked);
         tex_ensure_exact(r.tex, *F);                                      // storage the game wrote since the image was made reaches the copy too
         tex_transition(r.tex, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);   // the next pass moves it back to the attachment layout and loads it
         tex_transition(c, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1714,7 +1741,7 @@ void vol3d_prepare(const ProgLayout& pl) {
         const uint64_t serial = F ? F->serial : 0;
         if (e.copied != serial || r.tex->cpu_dirty.load()) {
             out_texture_read(r.tex);
-            end_pass();
+            end_pass(g_tracked);
             tex_ensure_exact(r.tex, *F);
             tex_transition(r.tex, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             tex_transition(c.get(), *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1784,7 +1811,7 @@ void prepare_textures(const ProgLayout& pl, bool* out_depth_ro = nullptr, bool* 
         TexResolved tmp;
         const TexResolved& r = resolve_texture_ref(d, tmp);
         if (!r.tex) continue;
-        if (dt && r.tex == dt) {
+        if (d.nvn_stage != kCompute && dt && r.tex == dt) {
             if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) depth_ro = true;
             continue;
         }
@@ -1796,14 +1823,16 @@ void prepare_textures(const ProgLayout& pl, bool* out_depth_ro = nullptr, bool* 
             if (!tex_gpu(r.tex)) continue;
         }
         // owned by the pass; a compute dispatch runs outside every pass, so the graphics attachments do not own what it samples
-        const bool is_depth = dt && ((dg && r.tex->gpu == dg) || (!dg && shares_image(r.tex, dt)));
-        if (is_depth) {
-            if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) depth_ro = true;
-            continue;
-        }
-        if (d.nvn_stage != kCompute && is_color_feedback(r.tex)) {
-            if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) fb_possible = true;
-            continue;
+        if (d.nvn_stage != kCompute) {
+            const bool is_depth = dt && ((dg && r.tex->gpu == dg) || (!dg && shares_image(r.tex, dt)));
+            if (is_depth) {
+                if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) depth_ro = true;
+                continue;
+            }
+            if (is_color_feedback(r.tex)) {
+                if (d.shader->refl.bindings[d.index].nvn.source != NvnSource::ImageBinding) fb_possible = true;
+                continue;
+            }
         }
         if (tex_needs_sampled_prepare(r.tex)) {
             need.push_back(r.tex);
@@ -1826,7 +1855,7 @@ void prepare_textures(const ProgLayout& pl, bool* out_depth_ro = nullptr, bool* 
         need.erase(std::remove_if(need.begin() + static_cast<std::ptrdiff_t>(from), need.end(),
                                   [&](Texture* t) {
                                       if (!t->gpu && tex_first_upload_deferrable(t)) return false;   // an asset with no image yet: not an attachment
-                                      return shares_image(t, S.depth_tex.get()) || (!compute && is_color_feedback(t));
+                                      return !compute && (shares_image(t, S.depth_tex.get()) || is_color_feedback(t));
                                   }),
                    need.end());
     }
@@ -2147,7 +2176,7 @@ VkDeviceSize compute_shadow_min_bytes() {
 // Every result still only in the pool copy goes back to the pool (in queue order, before what is recorded next).
 void flush_compute_out(int why) {
     if (!out_any()) return;
-    end_pass();
+    end_pass(g_tracked);
     if (out_flush(F->cb, 0, UINT64_MAX, why)) {
         g_dirty |= kVb | kDesc;
         ++g_sh_flushes;
@@ -2159,7 +2188,7 @@ void flush_compute_out(int why) {
 // page with it go back first (a page granular test: the pool copy is filled and tracked by whole pages).
 void compute_out_guard(uint64_t addr, uint64_t size, int why) {
     if (!size || !out_overlaps(addr, size)) return;
-    end_pass();
+    end_pass(g_tracked);
     if (out_flush(F->cb, addr, size, why)) {
         g_dirty |= kVb | kDesc;
         ++g_sh_flushes;
@@ -2902,7 +2931,14 @@ void shadows_after_dispatch() {
             if (out_add(u.addr, u.size, u.buf, u.off, u.host, true, u.allow_watch)) ++g_sh_merged;
             continue;
         }
-        if (!any) { memory_barrier(F->cb); any = true; }
+        if (!any) {
+            if (g_tracked)
+                scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            else
+                memory_barrier(F->cb);
+            any = true;
+        }
         VkBufferCopy c = {0, u.host.offset, u.size};
         vkCmdCopyBuffer(F->cb, u.buf, u.host.buffer, 1, &c);
         g_sh_bytes_out += u.size;
@@ -2911,7 +2947,12 @@ void shadows_after_dispatch() {
             vkCmdCopyBuffer(F->cb, u.buf, u.mirror.buf, 1, &mc);
         }
     }
-    if (any) gstamp("shadow out");
+    if (any) {
+        if (g_tracked)
+            scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        gstamp("shadow out");
+    }
     g_shadow_uses.clear();
     g_shadowing = false;
     static uint64_t last_sweep = 0;
@@ -5265,11 +5306,21 @@ bool cs_conflict(const CsSet& open, const CsSet& n) {
            cs_has(n.img_wr, open.img_wr) || cs_has(n.img_rd, open.img_wr) || (n.pool && !open.img_wr.empty()) || (open.pool && !n.img_wr.empty());
 }
 
-// The open dispatches get their barrier now (unless one was recorded since).
+constexpr VkPipelineStageFlags2 kCsSrc = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+
+// The open dispatches get their barrier now (unless a full barrier was recorded since).
 void cs_close() {
     if (!g_cs_open) return;
     g_cs_open = false;
-    if (F && F->cb == g_cs_cb && memory_barrier_count(F->cb) == g_cs_mark) memory_barrier(F->cb);
+    if (F && F->cb == g_cs_cb && memory_barrier_count(F->cb) == g_cs_mark) {
+        if (g_tracked) {
+            scoped_barrier(F->cb, kCsSrc, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        } else {
+            memory_barrier(F->cb);
+        }
+    }
     g_cs_open_set.clear();
 }
 
@@ -5282,7 +5333,22 @@ void cs_before_dispatch(const ProgLayout& pl, uint64_t indirect) {
         g_cs_open = false;
         g_cs_open_set.clear();
     } else if (!g_cs_known || cs_conflict(g_cs_open_set, g_cs_new)) {
-        memory_barrier(F->cb);
+        if (g_tracked) {
+            if (!cs_draws_on()) {
+                // Only compute (and indirect args if indirect) depends on prior open dispatches here;
+                // non-dispatch work will still hit cs_close() (kCsSrc -> ALL_COMMANDS) before running.
+                const VkPipelineStageFlags2 dst_st = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | (indirect ? VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT : 0);
+                const VkAccessFlags2 dst_ac = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | (indirect ? VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT : 0);
+                scoped_barrier(F->cb, kCsSrc, VK_ACCESS_2_SHADER_WRITE_BIT, dst_st, dst_ac);
+            } else {
+                // tracked_draws clears g_cs_open_set here, so earlier open dispatches must be visible to later draws too.
+                scoped_barrier(F->cb, kCsSrc, VK_ACCESS_2_SHADER_WRITE_BIT,
+                               VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+            }
+        } else {
+            memory_barrier(F->cb);
+        }
         ++g_cs_conflicts;
         g_cs_open = false;
         g_cs_open_set.clear();
@@ -5303,7 +5369,13 @@ void cs_after_dispatch() {
                 static_cast<unsigned long long>(g_cs_draw_conflicts));
     if (!g_cs_known || g_cs_open_set.size() + g_cs_new.size() > 256) {
         if (!g_cs_known) ++g_cs_untracked;
-        memory_barrier(F->cb);
+        if (g_tracked) {
+            scoped_barrier(F->cb, kCsSrc, VK_ACCESS_2_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        } else {
+            memory_barrier(F->cb);
+        }
         g_cs_open = false;
         g_cs_open_set.clear();
         return;
@@ -5333,7 +5405,7 @@ bool cs_keeps_open(Op op) {
     if ((op == Op::DrawArrays || op == Op::DrawElements) && cs_draws_on()) return true;    // begin_draw checks (cs_check_draw)
     switch (op) {
         case Op::Dispatch: case Op::DispatchIndirect: case Op::FenceSync: case Op::WaitSync: case Op::CallCommands: case Op::PushDebugGroup:
-        case Op::PopDebugGroup: case Op::PushConstants: case Op::DiscardColor: case Op::DiscardDepthStencil:
+        case Op::PopDebugGroup: case Op::PushConstants: case Op::DiscardColor: case Op::DiscardDepthStencil: case Op::ResetCounter:
             return true;
         default: return false;
     }
@@ -5368,7 +5440,7 @@ void cs_check_draw(const ProgLayout& pl) {
     }
     if (dep) {
         ++g_cs_draw_conflicts;
-        end_pass();
+        end_pass(g_tracked);
         cs_close();
     } else {
         ++g_cs_draw_overlaps;
@@ -5407,7 +5479,18 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     if (!pl) return;
     MemoScope memo(*pl);
     prepare_textures(*pl);
-    end_pass();
+    end_pass(g_tracked);
+    if (g_tracked && g_gfx_since_cs) {
+        if (F->cb == g_gfx_cs_cb && memory_barrier_count(F->cb) != g_gfx_cs_mark) {
+            g_gfx_since_cs = false;
+        } else {
+            // WAR execution dependency: prior safe graphics passes only wrote attachments (handled by image barriers),
+            // but may still be reading buffers/images that this compute shader writes.
+            scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, 0,
+                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
+            g_gfx_since_cs = false;
+        }
+    }
     if (g_trace) {   // the compute bindings: buffers (source, slot, address), texel buffers and textures, and the first words of each uniform block
         for (const BindingDesc& d : pl->bindings) {
             const DescriptorBinding& b = d.shader->refl.bindings[d.index];
@@ -5672,7 +5755,12 @@ SubRes sub_of(const TextureViewInfo& v, bool has_view) {
 void do_clear_texture(const P_ClearTexture& p) {
     Texture* t = p.tex;
     if (!t || !tex_gpu(t)) return;
-    end_pass();
+    if (g_tracked) {
+        end_pass(true);
+        if (pending_conflict(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) pending_flush_transfer_dst();
+    } else {
+        end_pass();
+    }
     SubRes s = sub_of(p.view, p.has_view);
     tex_ensure_exact(t, *F);
     tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -5692,6 +5780,7 @@ void do_clear_texture(const P_ClearTexture& p) {
         std::memcpy(v.uint32, p.value, 16);
         vkCmdClearColorImage(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &v, 1, &rng);
     }
+    if (g_tracked) pending_add_transfer_dst(t);
     counters().clears.fetch_add(1, std::memory_order_relaxed);
     gstamp("clear texture");
 }
@@ -5710,7 +5799,7 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
         }
     }
     if (!t || !tex_gpu(t)) return;
-    end_pass();
+    end_pass(g_tracked);
     if (tex_scale(t) != 1.0f) {
         static int logged = 0;
         if (logged++ < 10) {
@@ -5746,19 +5835,38 @@ void do_copy_buffer_texture(const P_CopyBufTex& p, bool to_texture) {
     BufRef br = to_texture ? held_or_pool(p.address, buf_bytes, kOutBufferRead, true, 16) : resolve_buffer(p.address, buf_bytes);
     c.bufferOffset = br.offset;
     if (to_texture) {
+        if (g_tracked && pending_conflict(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) pending_flush_transfer_dst();
         tex_ensure_exact(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        if (g_tracked)
+            scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         tev(t, "copy_buffer_to_texture", p.address, p.has_view ? 1 : 0);
         for (uint32_t i = 0; i < c.imageSubresource.layerCount; ++i) tex_sparse_before_copy(t, c.imageSubresource.baseArrayLayer + i, s.level);
         tex_mark_gpu_written(t);
         if (!tex_copy_buffer_promoted(t, *F, br.buffer, c, true)) vkCmdCopyBufferToImage(F->cb, br.buffer, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        if (g_tracked) {
+            pending_add_transfer_dst(t);
+            // WAR execution dependency on br.buffer before later GPU writes overwrite it
+            scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
+        } else {
+            memory_barrier(F->cb);
+        }
     } else {
         tex_ensure_exact(t, *F);
         tex_transition(t, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (g_tracked)
+            scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         if (!tex_copy_buffer_promoted(t, *F, br.buffer, c, false)) vkCmdCopyImageToBuffer(F->cb, tex_image(t), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, br.buffer, 1, &c);
         gpu_wrote(p.address, stride * ((rh + bh - 1) / bh) * rd, kWriteImageCopy);
+        if (g_tracked)
+            scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        else
+            memory_barrier(F->cb);
     }
-    memory_barrier(F->cb);
     counters().copies.fetch_add(1, std::memory_order_relaxed);
     gstamp(to_texture ? "copy buffer->texture" : "copy texture->buffer");
 }
@@ -5770,8 +5878,7 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
     if (g_tracked && !same) {
         end_pass(true);
         if (pending_conflict(s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) || pending_conflict(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) {
-            memory_barrier(F->cb);
-            g_pending.clear();
+            pending_flush_transfer_dst();
         }
     } else {
         end_pass();
@@ -5845,9 +5952,7 @@ void do_copy_texture_texture(const P_CopyTexTex& p) {
         vkCmdBlitImage(F->cb, tex_image(s), sl, tex_image(d), dl, 1, &b, linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     if (g_tracked && !same) {
-        bool already = false;
-        for (const PendingWrite& w : g_pending) if (w.tex.get() == d && w.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) { already = true; break; }
-        if (!already) g_pending.push_back({Ref<Texture>::share(d), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
+        pending_add_transfer_dst(d);
     } else {
         memory_barrier(F->cb);
     }
@@ -5865,8 +5970,7 @@ void do_downsample(const P_Downsample& p) {
     if (g_tracked && s != d) {
         end_pass(true);
         if (pending_conflict(s, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) || pending_conflict(d, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) {
-            memory_barrier(F->cb);
-            g_pending.clear();
+            pending_flush_transfer_dst();
         }
     } else {
         end_pass();
@@ -5883,9 +5987,7 @@ void do_downsample(const P_Downsample& p) {
     rs.extent = {std::min(e.width, es.width), std::min(e.height, es.height), 1};
     vkCmdResolveImage(F->cb, tex_image(s), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(d), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &rs);
     if (g_tracked && s != d) {
-        bool already = false;
-        for (const PendingWrite& w : g_pending) if (w.tex.get() == d && w.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) { already = true; break; }
-        if (!already) g_pending.push_back({Ref<Texture>::share(d), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
+        pending_add_transfer_dst(d);
     } else {
         memory_barrier(F->cb);
     }
@@ -5927,7 +6029,7 @@ void wm_close() {
 bool wm_keeps_open(Op op) {
     if (op < Op::DrawArrays) return true;
     switch (op) {
-        case Op::UpdateUniformBuffer: case Op::ReportCounter: case Op::ReportValue: case Op::SignalEvent:
+        case Op::UpdateUniformBuffer: case Op::ReportCounter: case Op::ReportValue: case Op::ResetCounter: case Op::SignalEvent:
         case Op::FenceSync: case Op::WaitSync: case Op::PushDebugGroup: case Op::PopDebugGroup: case Op::PushConstants:
         case Op::DiscardColor: case Op::DiscardDepthStencil:
             return true;
@@ -5940,17 +6042,30 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool ba
     // a GPU-ordered write of up to 64 KiB into pool memory (UpdateUniformBuffer, counters, events)
     batch = batch && wm_batch_on();
     const uint64_t before = memory_barrier_count(F->cb);
-    end_pass();
-    bool lead = memory_barrier_count(F->cb) == before;     // end_pass recorded none
+    end_pass(g_tracked);
+    const bool full_ended = memory_barrier_count(F->cb) != before;
+    bool lead = !full_ended;                               // end_pass recorded no full barrier
+    if (full_ended) {
+        g_wm_open = false;
+        g_wm_ranges.clear();
+    }
     if (lead && batch && g_wm_open && F->cb == g_wm_cb && g_wm_mark == before) {
-        lead = false;                                       // only other updates since the last full barrier: they do not overlap this one?
+        lead = false;                                       // only other updates since the last barrier: they do not overlap this one?
         for (const auto& r : g_wm_ranges)
             if (gpu_addr < r.second && r.first < gpu_addr + size) { lead = true; break; }
     }
     if (lead) {
-        memory_barrier(F->cb);
-        g_wm_open = false;
-        g_wm_ranges.clear();
+        if (g_tracked) {
+            // Only ALL_TRANSFER waits for prior GPU reads/writes before vkCmdUpdateBuffer.
+            // Keep g_wm_open set if already open so wm_close() still publishes earlier updates to ALL_COMMANDS even if !b.ok.
+            scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            g_wm_ranges.clear();
+        } else {
+            memory_barrier(F->cb);
+            g_wm_open = false;
+            g_wm_ranges.clear();
+        }
     }
     BufRef b = resolve_buffer(gpu_addr, size);
     if (!b.ok) {
@@ -5965,6 +6080,11 @@ void do_write_memory(uint64_t gpu_addr, const void* data, uint32_t size, bool ba
         g_wm_open = true;
         g_wm_cb = F->cb;
         g_wm_mark = memory_barrier_count(F->cb);
+    } else if (g_tracked) {
+        scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        g_wm_open = false;
+        g_wm_ranges.clear();
     } else {
         memory_barrier(F->cb);
         g_wm_open = false;
@@ -6497,25 +6617,45 @@ void run_list(const CmdList& list, int depth) {
             case Op::ClearTexture: do_clear_texture(r.payload<P_ClearTexture>()); break;
             case Op::ClearBuffer: {
                 const auto& p = r.payload<P_ClearBuffer>();
-                end_pass();
+                end_pass(g_tracked);
                 BufRef b = resolve_buffer(p.address, p.size);
-                if (b.ok) vkCmdFillBuffer(F->cb, b.buffer, b.offset, p.size & ~3ull, p.value);
-                if (b.ok) gpu_wrote(p.address, p.size, kWriteFill);
-                memory_barrier(F->cb);
+                if (b.ok) {
+                    if (g_tracked)
+                        scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                    vkCmdFillBuffer(F->cb, b.buffer, b.offset, p.size & ~3ull, p.value);
+                    gpu_wrote(p.address, p.size, kWriteFill);
+                }
+                if (g_tracked) {
+                    if (b.ok)
+                        scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+                } else {
+                    memory_barrier(F->cb);
+                }
                 counters().clears.fetch_add(1);
                 gstamp("fill buffer");
                 break;
             }
             case Op::CopyBufferToBuffer: {
                 const auto& p = r.payload<P_CopyBufferToBuffer>();
-                end_pass();
+                end_pass(g_tracked);
                 BufRef s = held_or_pool(p.src, p.size, kOutBufferRead, true), d = resolve_buffer(p.dst, p.size);
                 if (s.ok && d.ok) {
+                    if (g_tracked)
+                        scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                     VkBufferCopy c = {s.offset, d.offset, p.size};
                     vkCmdCopyBuffer(F->cb, s.buffer, d.buffer, 1, &c);
                     gpu_wrote(p.dst, p.size, kWriteCopy);
                 }
-                memory_barrier(F->cb);
+                if (g_tracked) {
+                    if (s.ok && d.ok)
+                        scoped_barrier(F->cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                       VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+                } else {
+                    memory_barrier(F->cb);
+                }
                 counters().copies.fetch_add(1);
                 gstamp("copy buffer");
                 break;
@@ -6634,6 +6774,7 @@ void run_list(const CmdList& list, int depth) {
             case Op::ResetCounter: {
                 const auto& p = r.payload<P_Counter>();
                 if (p.type == NVN_COUNTER_TYPE_SAMPLES_PASSED && occ_ready()) {
+                    cs_close();
                     wm_close();
                     end_pass();
                     if (g_occ_active >= 0) vkCmdEndQuery(F->cb, g_occ_pool, static_cast<uint32_t>(g_occ_active));
@@ -6646,10 +6787,12 @@ void run_list(const CmdList& list, int depth) {
                     const bool gen = p.type == NVN_COUNTER_TYPE_PRIMITIVES_GENERATED;
                     (gen ? g_prims_generated : g_prims_xfb) = 0;
                     CounterWindow& cw = g_cw[gen ? 0 : 1];
-                    if (cw.active >= 0) { end_pass(); cw_end_query(cw, !gen); cw.active = -1; }   // an unreported window is over
+                    if (cw.active >= 0) { cs_close(); wm_close(); end_pass(); cw_end_query(cw, !gen); cw.active = -1; }   // an unreported window is over
                     if (counter_window_has_gpu_draw(r, p.type) && cw_ready(cw, !gen)) {
                         static bool noted = false;
                         if (!noted) { noted = true; NXLOG_I("nvn.replay", "replay: primitive counter %u counted by a GPU query (first): its window holds an indirect or feedback draw", p.type); }
+                        cs_close();
+                        wm_close();
                         end_pass();
                         const uint32_t slot = cw.next++ % kCounterSlots;
                         vkCmdResetQueryPool(F->cb, cw.pool, slot, 1);
@@ -6954,6 +7097,10 @@ void replay_begin_submit(Frame& f) {
         set_narrow_barriers(g_tracked);
         g_pending.clear();
         g_pass_unsafe = false;
+        if (g_gfx_since_cs) {
+            g_gfx_cs_cb = f.cb;
+            g_gfx_cs_mark = memory_barrier_count(f.cb);
+        }
         g_cs_open = false;
         g_cs_open_set.clear();
         g_wm_open = false;
@@ -7065,12 +7212,43 @@ void replay_end_submit(Frame& f) {
     cs_close();
     wm_close();
     if (out_any()) {         // every compute result is in game memory, held and guarded, or deferred in g->batch before the serial signals
-        end_pass();
+        end_pass(g_tracked);
         const bool batch_defer = compute_shadow_coalesce_on() && batch_defer_ok(f);
         out_end_submit(F->cb, F->serial, batch_defer);
     }
     for (auto& kv : g_shadows) kv.second.sub_valid = false;   // submission-scoped validity ends here (Layer 2 uses copied_pages + ww; batched writes stay in g_out)
-    end_pass();
+    if (g_tracked) {
+        end_pass(true);
+        if (!g_pending.empty()) {
+            // Next submission starts with g_pending cleared; flush only same-layout reuse hazards (layout changes carry their own image_barrier).
+            VkPipelineStageFlags2 src_st = 0, dst_st = 0;
+            VkAccessFlags2 src_ac = 0, dst_ac = 0;
+            for (const PendingWrite& w : g_pending) {
+                if (w.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL && !w.att_done) {
+                    src_st |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    src_ac |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                    dst_st |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    dst_ac |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+                } else if (w.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && !w.att_done) {
+                    constexpr VkPipelineStageFlags2 kDepth = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                    src_st |= kDepth;
+                    src_ac |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                    dst_st |= kDepth;
+                    dst_ac |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                } else if (w.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+                    src_st |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                    src_ac |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    dst_st |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+                    dst_ac |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                }
+            }
+            if (src_st) scoped_barrier(F->cb, src_st, src_ac, dst_st, dst_ac);
+            g_pending.clear();
+        }
+    } else {
+        end_pass();
+    }
+    if (g_gfx_since_cs && F->cb == g_gfx_cs_cb && memory_barrier_count(F->cb) != g_gfx_cs_mark) g_gfx_since_cs = false;
     if ((f.serial & 127) == 0 && !g_fb_clone.empty()) fb_sweep(f.serial);
     if ((f.serial & 127) == 0 && !g_vol3d.empty()) {   // 3D copies of 2D textures no submission used for kFbIdleSubmits are released
         g_vol3d_use.clear();
@@ -7114,6 +7292,7 @@ void replay_abort_submit() {
     }
     g_xfb_began = false;
     g_pending.clear();
+    g_gfx_since_cs = false;
     g_occ_active = -1;
     for (int k = 0; k < 2; ++k) g_cw[k].active = -1;
     g_dbg_depth = 0;
