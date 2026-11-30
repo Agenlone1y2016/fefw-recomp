@@ -6927,7 +6927,16 @@ void replay_abort_submit() {
     g_shadow_uses.clear();
     g_shadowing = false;
     out_abort_serial(current_serial());
-    for (auto& kv : g_shadows) kv.second.sub_valid = false;
+    for (auto& kv : g_shadows) {
+        Shadow& sh = kv.second;
+        sh.sub_valid = false;
+        if (sh.persist_watch || !sh.copied_pages.empty() || sh.page_count) {
+            sh.persist_watch = false;
+            sh.copied_pages.clear();
+            sh.page_count = 0;
+            shadow_watch_invalidate(sh.addr, sh.size);
+        }
+    }
     g_xfb_began = false;
     g_pending.clear();
     g_occ_active = -1;

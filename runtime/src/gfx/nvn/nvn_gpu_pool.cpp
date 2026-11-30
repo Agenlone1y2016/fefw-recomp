@@ -2035,7 +2035,7 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
         uint64_t q = p + 1;
         while (q <= last && !page_ready(q)) ++q;
         if (!allow_hot_tv) {
-            if (!arm_in_budget() || !arm_timed(m.ww, p, q - p)) return false;
+            if (!arm_in_budget() || !arm_timed(m.ww, p, q - p)) break;   // emit any earlier runs already armed before returning false
             for (uint64_t i = p; i < q; ++i) {
                 m.copied_at[static_cast<size_t>(i)] = now ? now : 1;
                 bit_put(m.used, i, true);
@@ -2188,6 +2188,29 @@ bool shadow_watch_prepare(uint64_t gpu_address, VkDeviceSize size, VkDeviceSize 
     }
     if (out_all_armed) *out_all_armed = all_armed;
     return true;
+}
+
+void shadow_watch_invalidate(uint64_t gpu_address, VkDeviceSize size) {
+    if (!size) return;
+    const PoolHit hit = pool_lookup(gpu_address);
+    PoolGpu* pg = hit.pool ? hit.pool->gpu : nullptr;
+    if (!pg || !pg->mirror || !pg->mirror->ww || !pg->base) return;
+    Mirror& m = *pg->mirror;
+    const uint64_t base = reinterpret_cast<uint64_t>(pg->base);
+    if (gpu_address < base || gpu_address - base >= pg->size) return;
+    const uint64_t poff = gpu_address - base;
+    const uint64_t clamped = std::min<uint64_t>(size, pg->size - poff);
+    if (!clamped) return;
+    const uint64_t first = poff / kPageBytes;
+    const uint64_t last = std::min<uint64_t>((poff + clamped - 1) / kPageBytes, m.npages - 1);
+    if (!m.watch_only) {
+        const uint64_t chunk_pages = kChunkBytes / kPageBytes;
+        const size_t c0 = static_cast<size_t>(first / chunk_pages);
+        const size_t c1 = static_cast<size_t>(last / chunk_pages);
+        for (size_t ci = c0; ci <= c1 && ci < m.chunks.size(); ++ci)
+            if (m.chunks[ci].buffer) return;
+    }
+    mem::ww::invalidate(m.ww, first, last - first + 1);
 }
 
 void shadow_span_written(uint64_t gpu_address, uint64_t size) {
@@ -3097,26 +3120,36 @@ void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer)
     for (const auto& r : shadow_rearm) shadow_span_written(r.first, r.second);
 }
 
-void out_flush_batched(VkCommandBuffer cb, uint64_t /*serial*/) {
+bool out_record_batched(VkCommandBuffer cb, uint64_t* out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    if (!out_has_batched()) return false;
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    std::vector<size_t> idx;
+    for (size_t i = 0; i < g_out.size(); ++i)
+        if (g_out[i].batched) idx.push_back(i);
+    if (idx.empty()) return false;
+    const uint64_t bytes = record_copies(cb, idx);
+    if (out_bytes) *out_bytes = bytes;
+    return true;
+}
+
+void out_commit_batched(uint64_t bytes) {
     if (!out_has_batched()) return;
     std::vector<std::pair<uint64_t, uint64_t>> shadow_rearm;
     {
         std::lock_guard<std::mutex> lk(g_out_mu);
         const OutChanged changed;
-        std::vector<size_t> idx, gone;
-        for (size_t i = 0; i < g_out.size(); ++i)
-            if (g_out[i].batched) idx.push_back(i);
-        if (idx.empty()) return;
-        const uint64_t bytes = record_copies(cb, idx);
-        g_ob_end.fetch_add(bytes, std::memory_order_relaxed);
-        for (size_t i : idx) {
+        std::vector<size_t> gone;
+        for (size_t i = 0; i < g_out.size(); ++i) {
             OutEntry& e = g_out[i];
+            if (!e.batched) continue;
             e.batched = false;
             if (!e.pending && !e.guarded) {
                 if (e.is_shadow && e.m) shadow_rearm.emplace_back(e.addr, e.size);
                 gone.push_back(i);
             }
         }
+        g_ob_end.fetch_add(bytes, std::memory_order_relaxed);
         remove_entries(gone);
         if (gone.empty()) recompute_bounds();
     }

@@ -395,17 +395,20 @@ VkCommandBuffer record_batch_out_flush(Slot& s, bool* oom_fallback = nullptr) {
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vkBeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
-        s.split_free.push_back(cb);
+        s.split_used.push_back(cb);
         if (oom_fallback) *oom_fallback = true;
         return VK_NULL_HANDLE;
     }
-    out_flush_batched(cb, s.serial);
+    uint64_t bytes = 0;
+    const bool any = out_record_batched(cb, &bytes);
     if (vkEndCommandBuffer(cb) != VK_SUCCESS) {
-        s.split_free.push_back(cb);
-        if (oom_fallback) *oom_fallback = true;
+        s.split_used.push_back(cb);
+        if (oom_fallback) *oom_fallback = any;
         return VK_NULL_HANDLE;
     }
     s.split_used.push_back(cb);
+    if (!any) return VK_NULL_HANDLE;
+    out_commit_batched(bytes);
     return cb;
 }
 
@@ -460,8 +463,11 @@ void flush_batch() {
     g->flushed_pub.store(serial);
     g->batch.clear();
     g->ctr.submits.fetch_add(1);
-    if (oom_flush && out_has_batched()) {
-        g->dev->submit_once([&](VkCommandBuffer ocb) { out_flush_batched(ocb, serial); });
+    if (r == VK_SUCCESS && oom_flush && out_has_batched()) {
+        uint64_t bytes = 0;
+        if (g->dev->submit_once([&](VkCommandBuffer ocb) { out_record_batched(ocb, &bytes); })) {
+            out_commit_batched(bytes);
+        }
     }
 }
 

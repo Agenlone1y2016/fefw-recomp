@@ -197,6 +197,8 @@ bool mirror_fill(VkCommandBuffer cb, uint64_t gpu_address, uint64_t size, uint64
 bool shadow_watch_prepare(uint64_t gpu_address, VkDeviceSize size, VkDeviceSize host_offset, std::vector<uint64_t>& copied_pages,
                           std::vector<VkBufferCopy>& out_copies, uint64_t* out_pool_base, uint64_t* out_first_page,
                           uint64_t* out_page_count, bool* out_all_armed);
+// Clears write-watch validity on watch-only / unallocated mirror pages of a persistent shadow whose copy-in submission aborted.
+void shadow_watch_invalidate(uint64_t gpu_address, VkDeviceSize size);
 // Callbacks into nvn_replay.cpp's compute shadow cache (render thread).
 void shadows_on_cpu_writes(uint64_t pool_base, const std::vector<uint64_t>& pages);
 void shadows_on_pool_destroy(uint64_t pool_base, uint64_t pool_size);
@@ -298,8 +300,11 @@ enum OutWhy {
 uint64_t out_flush(VkCommandBuffer cb, uint64_t addr, uint64_t size, int why);
 // The end of a submission's recording (serial): each result written in it is held (guarded), batch-deferred (if allow_batch_defer), or copied back.
 void out_end_submit(VkCommandBuffer cb, uint64_t serial, bool allow_batch_defer = false);
-// Flushes ONLY batch-deferred shadow entries (e.batched) right before g->batch is handed to Vulkan (never touches a mid-recording submission's e.pending).
-void out_flush_batched(VkCommandBuffer cb, uint64_t serial);
+// Two-phase flush of batch-deferred shadow entries (e.batched) right before g->batch is handed to Vulkan
+// (never touches a mid-recording submission's e.pending). Recording does not mutate g_out so a failed
+// vkEndCommandBuffer or submit_once preserves e.batched for fallback recovery.
+bool out_record_batched(VkCommandBuffer cb, uint64_t* out_bytes = nullptr);
+void out_commit_batched(uint64_t bytes);
 // Any thread: the CPU will read [addr, +size) (nvnMemoryPool/BufferInvalidateMappedRange; a guard fault calls it too): results held
 // there are copied back now (waiting for the GPU), and later results there go back at the end of their submission.
 void out_fetch(uint64_t addr, uint64_t size, bool by_fault);
