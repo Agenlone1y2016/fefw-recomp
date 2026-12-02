@@ -43,6 +43,14 @@ uint32_t vk_video_budget_heap_mask(const VkPhysicalDeviceMemoryProperties& mp, V
 // True when the last device-local type the CPU cannot map is a protected one unless the device coherent types are counted: the case in
 // which FSR 3 allocates in protected memory on a device without deviceCoherentMemory (vk_device.cpp).
 bool vk_needs_device_coherent_memory(const VkPhysicalDeviceMemoryProperties& mp);
+// Suppresses the vk.memory error log for expected driver rejections on the current thread (e.g., probe_wine_section).
+struct ScopedQuietVkAllocFailure {
+    bool prev;
+    ScopedQuietVkAllocFailure();
+    ~ScopedQuietVkAllocFailure();
+    ScopedQuietVkAllocFailure(const ScopedQuietVkAllocFailure&) = delete;
+    ScopedQuietVkAllocFailure& operator=(const ScopedQuietVkAllocFailure&) = delete;
+};
 }  // namespace gfx
 
 }  // namespace nxrt

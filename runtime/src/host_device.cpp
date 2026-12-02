@@ -47,13 +47,22 @@ bool detect(std::string* why) {
     const DWORD n = GetEnvironmentVariableA("SteamDeck", env, sizeof env);
     if (n > 0 && n < sizeof env && lower_trimmed(std::string(env, n)) == "1") return *why = "Steam's SteamDeck=1", true;
     const std::string product = smbios("SystemProductName", "product_name"), family = smbios("SystemFamily", "product_family");
-    // Steam Deck LCD / OLED. The Go S's product names are SKU codes (83N6, ...), its family names the model: "Legion Go S 8APU1".
-    if (product == "jupiter" || product == "galileo" || family.rfind("legion go s", 0) == 0) return *why = "board " + product + " / " + family, true;
+    if (host_board_is_handheld(product.c_str(), family.c_str())) return *why = "board " + product + " / " + family, true;
     *why = "not a known handheld (board '" + product + "' / '" + family + "')";
     return false;
 }
 
 }  // namespace
+
+bool host_board_is_handheld(const char* product_in, const char* family_in) {
+    const std::string product = lower_trimmed(product_in ? product_in : "");
+    const std::string family = lower_trimmed(family_in ? family_in : "");
+    // Steam Deck LCD / OLED, Lenovo Legion Go S (SKU product codes like 83N6, family "Legion Go S 8APU1"),
+    // and ASUS ROG Ally / Ally X (product "ROG Ally X RC72LA_RC72LA", family "ROG Ally").
+    return product == "jupiter" || product == "galileo" ||
+           family.rfind("legion go s", 0) == 0 ||
+           product.rfind("rog ally", 0) == 0 || family.rfind("rog ally", 0) == 0;
+}
 
 bool host_is_handheld() {
     static const bool handheld = [] {

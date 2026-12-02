@@ -42,6 +42,7 @@ PFN_vkAllocateMemory driver_allocate_memory;
 PFN_vkFreeMemory driver_free_memory;
 std::mutex memory_count_mu;
 std::unordered_map<VkDeviceMemory, VkDeviceSize> memory_sizes;
+thread_local bool g_quiet_alloc_failure = false;
 VKAPI_ATTR VkResult VKAPI_CALL counted_allocate_memory(VkDevice d, const VkMemoryAllocateInfo* info,
                                                       const VkAllocationCallbacks* cb, VkDeviceMemory* out) {
     *out = VK_NULL_HANDLE;
@@ -57,22 +58,24 @@ VKAPI_ATTR VkResult VKAPI_CALL counted_allocate_memory(VkDevice d, const VkMemor
         vk_gauge_memory_bytes().add(static_cast<int64_t>(info->allocationSize));
     } else {
         *out = VK_NULL_HANDLE;
-        // At most one line a second, with the failures since the last line: under memory pressure VMA retries every allocation and the
-        // game streams on, so a failure can repeat thousands of times a second and the log writes alone stalled the render thread.
-        static std::atomic<uint64_t> failures{0}, reported{0}, last_ms{0};
-        const uint64_t n = failures.fetch_add(1, std::memory_order_relaxed) + 1;
-        const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                       std::chrono::steady_clock::now().time_since_epoch()).count()) + 1000;   // never 0
-        uint64_t last = last_ms.load(std::memory_order_relaxed);
-        if ((last == 0 || now - last >= 1000) && last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
-            const uint64_t before = reported.exchange(n, std::memory_order_relaxed);
-            // The system's free commit tells a PC out of memory from full video memory (the launcher reads it: memory.rs).
-            MEMORYSTATUSEX ms{};
-            ms.dwLength = sizeof ms;
-            const double commit_free = GlobalMemoryStatusEx(&ms) ? static_cast<double>(ms.ullAvailPageFile) / 1073741824.0 : -1.0;
-            NXLOG_E("vk.memory", "allocation failed (%d), bytes %llu, live %lld (%llu failures since the last line, %llu in all); system commit free %.1f GB",
-                    int(r), (unsigned long long)info->allocationSize, (long long)vk_gauge_memory_allocs().get(), (unsigned long long)(n - before),
-                    (unsigned long long)n, commit_free);
+        if (!g_quiet_alloc_failure) {
+            // At most one line a second, with the failures since the last line: under memory pressure VMA retries every allocation and the
+            // game streams on, so a failure can repeat thousands of times a second and the log writes alone stalled the render thread.
+            static std::atomic<uint64_t> failures{0}, reported{0}, last_ms{0};
+            const uint64_t n = failures.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                           std::chrono::steady_clock::now().time_since_epoch()).count()) + 1000;   // never 0
+            uint64_t last = last_ms.load(std::memory_order_relaxed);
+            if ((last == 0 || now - last >= 1000) && last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+                const uint64_t before = reported.exchange(n, std::memory_order_relaxed);
+                // The system's free commit tells a PC out of memory from full video memory (the launcher reads it: memory.rs).
+                MEMORYSTATUSEX ms{};
+                ms.dwLength = sizeof ms;
+                const double commit_free = GlobalMemoryStatusEx(&ms) ? static_cast<double>(ms.ullAvailPageFile) / 1073741824.0 : -1.0;
+                NXLOG_E("vk.memory", "allocation failed (%d), bytes %llu, live %lld (%llu failures since the last line, %llu in all); system commit free %.1f GB",
+                        int(r), (unsigned long long)info->allocationSize, (long long)vk_gauge_memory_allocs().get(), (unsigned long long)(n - before),
+                        (unsigned long long)n, commit_free);
+            }
         }
     }
     return r;
@@ -116,6 +119,13 @@ nxrt::GaugeCounter& vk_gauge_memory_bytes() { static nxrt::GaugeCounter g("vk.me
 }  // namespace nxrt
 
 namespace nxrt::gfx {
+
+ScopedQuietVkAllocFailure::ScopedQuietVkAllocFailure() : prev(g_quiet_alloc_failure) {
+    g_quiet_alloc_failure = true;
+}
+ScopedQuietVkAllocFailure::~ScopedQuietVkAllocFailure() {
+    g_quiet_alloc_failure = prev;
+}
 
 namespace {
 

@@ -1037,7 +1037,10 @@ void probe_wine_section() {
         VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
         mai.allocationSize = probe_size;
         mai.memoryTypeIndex = ty;
-        if (vkAllocateMemory(dev.device(), &mai, nullptr, &out_mem) != VK_SUCCESS) { out_mem = VK_NULL_HANDLE; return false; }
+        {
+            gfx::ScopedQuietVkAllocFailure quiet;
+            if (vkAllocateMemory(dev.device(), &mai, nullptr, &out_mem) != VK_SUCCESS) { out_mem = VK_NULL_HANDLE; return false; }
+        }
         return vkBindBufferMemory(dev.device(), out_buf, out_mem, 0) == VK_SUCCESS;
     };
 
