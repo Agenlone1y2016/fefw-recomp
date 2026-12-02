@@ -32,6 +32,7 @@ export interface UpdateRelease {
   notes?: string;
   page?: string;
   size?: number;
+  prerelease?: boolean;
 }
 
 export interface InstallStatus {
@@ -44,6 +45,7 @@ export interface InstallStatus {
   problem: string | null;
   steam_shortcuts?: number[]; // not told by a launcher from before it
   send_reports?: boolean; // not told by a launcher from before it
+  prerelease_channel?: boolean; // not told by a launcher from before it
 }
 
 export interface JobState {
@@ -59,7 +61,7 @@ export interface State {
   install_dir: string | null;
   home: string;
   status: InstallStatus | null;
-  update: { newer: boolean; latest: UpdateRelease | null } | null;
+  update: { newer: boolean; downgrade?: boolean; latest: UpdateRelease | null } | null;
   settings: SettingsList | null;
   mods?: ModsSnapshot | null;
   mods_rev?: number;
@@ -90,6 +92,7 @@ export type ModMutationState = State & { mod_renames?: Record<string, string> };
 
 export const setSetting = callable<[setting: string, choice: string], State>("set_setting");
 export const setSendReports = callable<[enabled: boolean], State>("set_send_reports");
+export const setPrerelease = callable<[enabled: boolean], State>("set_prerelease");
 export const reportRun = callable<[started_at: number], ReportRunResult>("report_run");
 export const listMods = callable<[], State>("list_mods");
 export const toggleMod = callable<[folder: string, enable: boolean], ModMutationState>("toggle_mod");
@@ -290,6 +293,15 @@ export async function applySendReports(enabled: boolean) {
   updateSnapshot({ saving: true });
   try {
     updateSnapshot({ state: await setSendReports(enabled) });
+  } finally {
+    updateSnapshot({ saving: false });
+  }
+}
+
+export async function applyPrerelease(enabled: boolean) {
+  updateSnapshot({ saving: true });
+  try {
+    updateSnapshot({ state: await setPrerelease(enabled) });
   } finally {
     updateSnapshot({ saving: false });
   }

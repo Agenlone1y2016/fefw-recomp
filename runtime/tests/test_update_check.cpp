@@ -30,8 +30,17 @@ NXTEST(versions_compare_by_number) {
     CHECK(!is_newer("0.3.0", "0.3.0", false));
     CHECK(!is_newer("0.2.9", "0.3.0", false));
     CHECK(!is_newer("0.3.0-rc1", "0.3.0", false));
+    CHECK(is_newer("0.3.0", "0.3.0-rc1", false));
+    CHECK(is_newer("0.6.1-beta.2", "0.6.1-beta.1", false));
+    CHECK(is_newer("0.6.1-beta.10", "0.6.1-beta.2", false));
+    CHECK(is_newer("0.6.1-rc.1", "0.6.1-beta.10", false));
+    CHECK(is_newer("0.6.1", "0.6.1-rc.1", false));
+    CHECK(!is_newer("0.6.1-beta.1", "0.6.1-beta.2", false));
+    CHECK(!is_newer("0.6.0", "0.6.1-beta.1", false));
     CHECK(!is_newer("nightly", "0.3.0", false));
     CHECK(!is_newer("0.4.0", "", false));
+    CHECK(!is_newer("0.4.0-", "0.3.0", false));
+    CHECK(!is_newer("0.4.0-beta..1", "0.3.0", false));
 }
 
 NXTEST(by_tag_any_other_release_is_newer) {

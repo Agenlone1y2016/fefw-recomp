@@ -44,6 +44,7 @@ LEAVE_ON_STOP = (
     "--mods-set-dll",
     "--mods-install",
     "--set-send-reports",
+    "--set-prerelease",
 )
 LINE_LIMIT = 32 * 1024 * 1024  # the release notes and mod list (with thumbnails) come as one line
 QUERY_TIMEOUT = 120.0
@@ -518,6 +519,26 @@ class Controller:
             raise LauncherError(answer.get("message") or "The reporting setting could not be changed.")
         if folder == self.install_dir and self.status is not None:
             self.status = dict(self.status, send_reports=bool(answer.get("send_reports", enabled)))
+
+    async def set_prerelease(self, enabled):
+        """Saves the opt-in pre-release channel preference in launcher.json and refreshes the update check."""
+        if self.job:
+            raise LauncherError("Wait for the running job to finish.")
+        if not self.install_dir:
+            raise LauncherError("Choose the game's folder first.")
+        self.error = None
+        folder = self.install_dir
+        answer = await self._run(
+            self._new("--set-prerelease", NO_DISPLAY, ["on" if enabled else "off"]),
+            timeout=QUERY_TIMEOUT,
+        )
+        if answer.get("state") != "done":
+            raise LauncherError(answer.get("message") or "The pre-release setting could not be changed.")
+        if folder == self.install_dir and self.status is not None:
+            self.status = dict(self.status, prerelease_channel=bool(answer.get("prerelease_channel", enabled)))
+        if folder == self.install_dir:
+            self.update = None
+            await self._check_update()
 
     async def report_run(self, started_at=0):
         """Checks a finished Game Mode run via --report-run and uploads an anonymous report if opted in and an issue occurred.

@@ -18,6 +18,10 @@ on:
         description: "Publish the packages as release v<version> (off: artifacts of this run only)"
         type: boolean
         default: true
+      prerelease:
+        description: "Publish as a GitHub pre-release (required for -beta/-rc versions; never marks Latest)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -34,6 +38,7 @@ jobs:
     runs-on: windows-2022
     outputs:
       version: ${{ steps.names.outputs.version }}
+      prerelease: ${{ steps.names.outputs.prerelease }}
     env:
       # docs/BUILDING.md: LLVM 23 or newer. The runner's own LLVM is older, so this one is unpacked into work\toolchain.
       LLVM_VERSION: 23.1.5
@@ -46,10 +51,36 @@ jobs:
 
       - name: Names
         id: names
+        env:
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           $version = (Get-Content -Raw launcher\src-tauri\tauri.conf.json | ConvertFrom-Json).version
           if (-not $version) { throw 'no version in tauri.conf.json' }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "version '$version' in tauri.conf.json is not valid SemVer"
+          }
+          $pkgVer = (Get-Content -Raw launcher\package.json | ConvertFrom-Json).version
+          if ($pkgVer -ne $version) {
+            throw "launcher/package.json version ($pkgVer) does not match tauri.conf.json ($version)"
+          }
+          $cargo = Get-Content -Raw launcher\src-tauri\Cargo.toml
+          $cargoMatch = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success -or $cargoMatch.Groups[1].Value -ne $version) {
+            throw "launcher/src-tauri/Cargo.toml version does not match tauri.conf.json ($version)"
+          }
+          $hasPre = $version.Contains('-')
+          $wantPre = $env:INPUT_PRERELEASE -eq 'true'
+          if ($env:INPUT_PUBLISH -eq 'true') {
+            if ($hasPre -and -not $wantPre) {
+              throw "Version $version is a pre-release; re-run with prerelease=true so it cannot overwrite Latest."
+            }
+            if (-not $hasPre -and $wantPre) {
+              throw "prerelease=true requires a SemVer pre-release version (e.g. $version-beta.1)."
+            }
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "prerelease=$(if ($hasPre) { 'true' } else { 'false' })" >> $env:GITHUB_OUTPUT
 
       - uses: actions/setup-node@v4
         with:
@@ -351,15 +382,29 @@ jobs:
           if-no-files-found: error
       - name: Release
         if: inputs.publish
+        env:
+          IS_PRERELEASE: ${{ needs.windows.outputs.prerelease }}
         run: |
           files=("work/base/fefw-recomp-$VERSION-win64.zip" "work/release/fefw-recomp-$VERSION-linux-x64.tar.gz"
-                 "work/base/fefw-recomp-$VERSION-win64-symbols.zip" "work/base/fefw-recomp-$VERSION-decky.zip"
-                 "work/base/fefw-recomp-install.py" "work/base/fefw-recomp-install.desktop")
+                 "work/base/fefw-recomp-$VERSION-win64-symbols.zip" "work/base/fefw-recomp-$VERSION-decky.zip")
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            files+=("work/base/fefw-recomp-install.py" "work/base/fefw-recomp-install.desktop")
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "${files[@]}" --clobber
           else
-            notes=$(printf 'Version %s, built from %s.\n\n- **Linux and Steam Deck:** `fefw-recomp-%s-linux-x64.tar.gz`. Extract, run `fefw-launcher.AppImage`, Set up, Play.\n- **SteamOS installer** (Desktop Mode): download `fefw-recomp-install.desktop` and open it. If your browser saves it ending in `.download`, remove that ending.\n- **Windows:** `fefw-recomp-%s-win64.zip`. Extract, run `fefw-launcher.exe`.\n- **Decky plugin** (early; updates and builds from Game Mode): `fefw-recomp-%s-decky.zip`.\n\nSee README.txt in the package.' \
-              "$VERSION" "$GITHUB_SHA" "$VERSION" "$VERSION" "$VERSION")
-            gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$VERSION" --latest=false --notes "$notes"
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              notes=$(printf '> **Pre-release build** for testing upcoming changes before the next stable release. Enable **Receive pre-release builds** in the launcher (About / Settings) or Decky plugin to opt in, and turn it off anytime to return to the latest stable release.\n\nVersion %s, built from %s.\n\n- **Linux and Steam Deck:** `fefw-recomp-%s-linux-x64.tar.gz`.\n- **Windows:** `fefw-recomp-%s-win64.zip`.\n- **Decky plugin:** `fefw-recomp-%s-decky.zip`.\n\nSee README.txt in the package.' \
+                "$VERSION" "$GITHUB_SHA" "$VERSION" "$VERSION" "$VERSION")
+              gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$VERSION (Pre-release)" --prerelease --latest=false --notes "$notes"
+            else
+              notes=$(printf 'Version %s, built from %s.\n\n- **Linux and Steam Deck:** `fefw-recomp-%s-linux-x64.tar.gz`. Extract, run `fefw-launcher.AppImage`, Set up, Play.\n- **SteamOS installer** (Desktop Mode): download `fefw-recomp-install.desktop` and open it. If your browser saves it ending in `.download`, remove that ending.\n- **Windows:** `fefw-recomp-%s-win64.zip`. Extract, run `fefw-launcher.exe`.\n- **Decky plugin** (early; updates and builds from Game Mode): `fefw-recomp-%s-decky.zip`.\n\nSee README.txt in the package.' \
+                "$VERSION" "$GITHUB_SHA" "$VERSION" "$VERSION" "$VERSION")
+              gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$VERSION" --latest=false --notes "$notes"
+            fi
           fi
-          gh release edit "$TAG" --draft=false --latest
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --latest
+          fi

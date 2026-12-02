@@ -357,6 +357,19 @@ class ReportTest(unittest.TestCase):
         os_with_startup = json.loads(self.run_tool("players", "--by", "os", "--os", "windows", "--json"))
         self.assertEqual(os_with_startup["groups"][0]["rate_crashes"], 3)
 
+    def test_normalize_version_keeps_prerelease_separate_from_stable(self):
+        self.assertEqual(a.normalize_version("fefw 0.6.0 (v0.5.3-42-gabcdef0)"), "0.6.0")
+        self.assertEqual(a.normalize_version("fefw 0.6.1-beta.1 (v0.6.0-12-gabcdef0)"), "0.6.1-beta.1")
+        self.assertEqual(a.normalize_version("fefw 0.6.1-1 (v0.6.0-12-gabcdef0)"), "0.6.1-1")
+        self.assertEqual(a.normalize_version("0.6.1-1.2"), "0.6.1-1.2")
+        self.assertEqual(a.normalize_version("v0.6.1-1-3-gabcdef0-dirty"), "0.6.1-1")
+        self.assertEqual(a.normalize_version("fefw 0.6.1-rc.2 (v0.6.1-rc.2)"), "0.6.1-rc.2")
+        self.assertEqual(a.normalize_version("v0.6.1-beta.1-3-gabcdef0-dirty"), "0.6.1-beta.1")
+        self.assertEqual(a.normalize_version("v0.6.0-42-gabcdef0"), "0.6.0")
+        self.assertEqual(a.normalize_version("v0.6.0-42-gabcdef0-dirty"), "0.6.0")
+        self.assertEqual(a.normalize_version("v0.6.0-dirty"), "0.6.0")
+        self.assertEqual(a.normalize_version("", "0.6.1-beta.2"), "0.6.1-beta.2")
+
 
 if __name__ == "__main__":
     unittest.main()

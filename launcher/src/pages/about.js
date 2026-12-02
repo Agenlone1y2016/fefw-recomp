@@ -2,7 +2,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
-import { upd, checkNow, available } from '../update.js';
+import { upd, checkNow, available, downgradeAvailable } from '../update.js';
 import { t } from '../i18n.js';
 import { updText } from '../rusttext.js';
 
@@ -78,9 +78,20 @@ function updateCard(cfg) {
     const pct = s.total ? Math.floor((100 * s.done) / s.total) : null;
     body = `<p class="dim">${esc(updMessage(s.message))}</p><progress max="100" ${pct === null ? '' : `value="${pct}"`}></progress>
       <div class="row"><button class="btn quiet" id="cancel" ${s.phase === 'download' ? '' : 'disabled'}>${esc(t('common.cancel'))}</button></div>`;
-  } else if (available()) {
+  } else if (available() || downgradeAvailable()) {
     const r = c.latest;
-    body = `<p><strong>${esc(t('about.available', { version: r.version }))}</strong> <span class="faint">${esc(t('about.availableMeta', { current: c.current, size: mib(r.size) }))}</span></p>
+    const isDowngrade = downgradeAvailable();
+    const badge = r.prerelease
+      ? ` <span class="chip warn">${icon('sparkles')}${esc(t('about.prereleaseBadge'))}</span>`
+      : '';
+    const heading = isDowngrade
+      ? esc(t('about.returnToStable', { version: r.version }))
+      : esc(t('about.available', { version: r.version }));
+    const btnIcon = isDowngrade ? icon('undo-2') : icon('download');
+    const btnLabel = isDowngrade
+      ? esc(t('about.returnToStableBtn', { version: r.version }))
+      : esc(t('about.updateTo', { version: r.version }));
+    body = `<p><strong>${heading}</strong>${badge} <span class="faint">${esc(t('about.availableMeta', { current: c.current, size: mib(r.size) }))}</span></p>
       ${r.notes ? `<div class="notes">${notesHtml(r.notes)}</div>` : ''}
       ${r.page ? `<p class="faint">${esc(t('about.fullNotes'))}${/^https:\/\//i.test(r.page.trim())
         ? `<a href="#" class="notes-link" id="release-page-link" data-url="${esc(r.page.trim())}">${esc(r.page.trim())}</a>`
@@ -88,7 +99,7 @@ function updateCard(cfg) {
       ${s.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div>${esc(updMessage(s.message))}</div></div>` : ''}
       ${r.asset_url
         ? `<p class="faint">${esc(t('about.downloadHint'))}</p>
-      <div class="row"><button class="btn primary" id="update">${icon('download')}${esc(t('about.updateTo', { version: r.version }))}</button></div>`
+      <div class="row"><button class="btn primary" id="update" ${upd.checking ? 'disabled' : ''}>${btnIcon}${btnLabel}</button></div>`
         : `<div class="banner info">${icon('info')}<div>${esc(t('about.noPackage'))}</div></div>`}`;
   } else {
     const line = upd.checking
@@ -107,7 +118,9 @@ function updateCard(cfg) {
       <div class="row wrap update-foot">
         <button class="btn" id="check" ${upd.checking || running ? 'disabled' : ''}>${icon('refresh-cw')}${esc(t('about.checkNow'))}</button>
         <label class="switch"><input type="checkbox" id="auto" ${cfg.skip_update_check ? '' : 'checked'}> ${esc(t('about.checkOnStart'))}</label>
+        <label class="switch"><input type="checkbox" id="prerelease" ${cfg.prerelease_channel ? 'checked' : ''} ${running ? 'disabled' : ''}> ${esc(t('about.prereleaseChannel'))}</label>
       </div>
+      <p class="faint">${esc(t('about.prereleaseHint'))}</p>
     </div>`;
 }
 
@@ -154,6 +167,18 @@ export async function render(el, ctx) {
         draw(); // the box shows what is saved
         toast(errText(e), 'error');
       });
+    });
+    el.querySelector('#prerelease')?.addEventListener('change', async (ev) => {
+      const saved = cfg;
+      cfg = { ...cfg, prerelease_channel: ev.target.checked };
+      try {
+        await api('save_config', { config: cfg });
+        checkNow({ clear: true });
+      } catch (e) {
+        cfg = saved;
+        draw();
+        toast(errText(e), 'error');
+      }
     });
     el.querySelector('#update')?.addEventListener('click', () =>
       api('start_update', { release: upd.check.latest }).catch((e) => toast(errText(e), 'error')),
