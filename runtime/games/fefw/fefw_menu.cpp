@@ -737,13 +737,13 @@ void hdr_group(UiHost& host, Menu& m) {
         pending_note(h.format != m.boot.extras.hdr.format, kHdrFormatNames[static_cast<int>(m.boot.extras.hdr.format)]);
         row(m, "Peak brightness", When::Live, "Nits of the brightest highlights; 0 = what the display reports.");
         if (zero_or_min_slider(m, "##pk", &h.peak_nits, 200, 4000, 50, "auto")) apply(host, m);
-        row(m, "Paper white", When::Live, "Nits of ordinary white; 0 = system SDR content brightness (203 without it).");
+        row(m, "Game brightness", When::Live, "Nits of ordinary white; 0 = system SDR content brightness (203 without it).");
         if (zero_or_min_slider(m, "##pw", &h.paper_white_nits, 80, 500, 10, "auto")) apply(host, m);
         row(m, "Highlight boost", When::Live, "0 keeps the SDR look, 1 lets highlights reach the peak, 2 pushes them further.");
         if (slider(m, "##hb", &h.highlight_boost, 0.0, 2.0, 0.1, "%.2f")) apply(host, m);
-        row(m, "UI brightness", When::Live, "Nits of white in menus, text and the HUD while the 3D scene keeps paper white; 0 = same as paper white. HDR output only.");
-        if (zero_or_min_slider(m, "##ui", &h.ui_nits, 40, 500, 10, "same as paper white")) apply(host, m);
-        row(m, "Highlight saturation", When::Live, "0 = the game's highlights, which turn white as they brighten; higher keeps the scene's own colour in bright highlights (fire, magic, sunsets). Below paper white nothing changes.");
+        row(m, "UI brightness", When::Live, "Nits of white in menus, text and the HUD. Set to 0 to match game brightness. HDR output only.");
+        if (zero_or_min_slider(m, "##ui", &h.ui_nits, 40, 500, 10, "same as game brightness")) apply(host, m);
+        row(m, "Highlight saturation", When::Live, "0 = the game's highlights, which turn white as they brighten; higher keeps the scene's own colour in bright highlights (fire, magic, sunsets). Colours below game brightness stay the same.");
         if (slider(m, "##hs", &h.highlight_saturation, 0.0, 1.0, 0.05, "%.2f")) apply(host, m);
         row(m, "Hue preservation", When::Live, "0 = the game's tone curve, which shifts strong colours as they brighten (orange toward yellow, deep blue toward cyan). Higher keeps the scene's own hues through the whole range. HDR.");
         if (slider(m, "##hp", &h.hue_preserve, 0.0, 1.0, 0.05, "%.2f")) apply(host, m);
@@ -757,7 +757,7 @@ void hdr_group(UiHost& host, Menu& m) {
         end_rows();
     }
     const extras::HdrState hs = extras::hdr_state();
-    ImGui::TextDisabled(tr("Now: HDR scene %s, swapchain %s, paper white %.0f, peak %.0f nits; the display reports HDR: %s"), hs.scene_hdr ? tr("on") : tr("off"),
+    ImGui::TextDisabled(tr("Now: HDR scene %s, swapchain %s, game brightness %.0f, peak %.0f nits; the display reports HDR: %s"), hs.scene_hdr ? tr("on") : tr("off"),
                         extras::output_kind_name(hs.output), static_cast<double>(hs.paper_white_nits), static_cast<double>(hs.peak_nits),
                         hs.display_hdr ? tr("yes") : tr("no"));
 }
