@@ -319,14 +319,16 @@ void record(VkCommandBuffer cb, const Scratch& sc, VkDescriptorSet dec, VkDescri
             vkCmdPushConstants(cb, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
             const uint32_t bpw = j.bw * j.bh <= 64 ? 64 / (j.bw * j.bh) : 1;   // blocks per workgroup, as astc_decode.comp main
             vkCmdDispatch(cb, (bx + bpw - 1) / bpw, by, r.slices);
-            VkBufferImageCopy cp = {};
-            cp.bufferOffset = co.texels + ob;
-            cp.bufferRowLength = r.w;
-            cp.bufferImageHeight = r.h;
-            cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level, r.layer0, r.slices};
-            cp.imageOffset = {0, static_cast<int32_t>(r.y0), 0};
-            cp.imageExtent = {r.w, r.h, 1};
-            co.copies.push_back(cp);
+            if (j.kind == Kind::Rgba) {
+                VkBufferImageCopy cp = {};
+                cp.bufferOffset = co.texels + ob;
+                cp.bufferRowLength = r.w;
+                cp.bufferImageHeight = r.h;
+                cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level, r.layer0, r.slices};
+                cp.imageOffset = {0, static_cast<int32_t>(r.y0), 0};
+                cp.imageExtent = {r.w, r.h, 1};
+                co.copies.push_back(cp);
+            }
             ib += region_in(r, j.bw, j.bh);
             ob += region_out(r);
         }
@@ -343,10 +345,20 @@ void record(VkCommandBuffer cb, const Scratch& sc, VkDescriptorSet dec, VkDescri
                 const EncodePush pc = {static_cast<uint32_t>(to / 4), static_cast<uint32_t>(bo / bb), r.w, r.h, bx4, bx4 * by4};
                 vkCmdPushConstants(cb, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
                 vkCmdDispatch(cb, (bx4 + 7) / 8, (by4 + 7) / 8, r.slices);
-                VkBufferImageCopy& cp = co.copies[i - c.i0];
-                cp.bufferOffset = co.blocks + bo;
-                cp.bufferRowLength = bx4 * 4;
-                cp.bufferImageHeight = by4 * 4;
+                // A partial compressed mip needs one region per layer to retain the last block column.
+                const bool split = r.slices > 1 && (r.w % 4 || r.h % 4);
+                const uint32_t copies = split ? r.slices : 1;
+                const uint64_t layer_bytes = static_cast<uint64_t>(bx4) * by4 * bb;
+                for (uint32_t layer = 0; layer < copies; ++layer) {
+                    VkBufferImageCopy cp = {};
+                    cp.bufferOffset = co.blocks + bo + static_cast<uint64_t>(layer) * layer_bytes;
+                    cp.bufferRowLength = bx4 * 4;
+                    cp.bufferImageHeight = by4 * 4;
+                    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, r.level, r.layer0 + layer, split ? 1u : r.slices};
+                    cp.imageOffset = {0, static_cast<int32_t>(r.y0), 0};
+                    cp.imageExtent = {r.w, r.h, 1};
+                    co.copies.push_back(cp);
+                }
                 to += region_out(r);
                 bo += region_bc(r, j.kind);
             }

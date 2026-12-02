@@ -3376,11 +3376,17 @@ void tex_ensure_current(Texture* t, Frame& f) {
                 }
             continue;
         }
-        VkBufferImageCopy r = {};
-        r.bufferOffset = st.offset + pl.offset;
-        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, 0, g->layers};
-        r.imageExtent = {pl.width, pl.height, pl.depth};
-        regions.push_back(r);
+        // Some drivers lose the last block column when a partial compressed mip is copied in one multi-layer region.
+        const bool split = g->layers > 1 && (pl.width % prep.block_w || pl.height % prep.block_h);
+        const uint32_t copies = split ? g->layers : 1;
+        const uint64_t layer_bytes = pl.size / g->layers;
+        for (uint32_t layer = 0; layer < copies; ++layer) {
+            VkBufferImageCopy r = {};
+            r.bufferOffset = st.offset + pl.offset + static_cast<uint64_t>(layer) * layer_bytes;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, layer, split ? 1u : g->layers};
+            r.imageExtent = {pl.width, pl.height, pl.depth};
+            regions.push_back(r);
+        }
     }
     copy_regions_to_image(f, *g, st.buffer, regions);
     if (arm_later) tex_ww_arm_later(t, *g, have_hash, content_hash);
@@ -4348,11 +4354,16 @@ bool download_texture(Texture* t) {
             const tegra::LevelLayout& lv = L.layout.levels[l];
             const VkExtent3D ie = level_extent(g->base, img_mip);
             if (lv.width != ie.width || lv.height != ie.height || lv.depth != ie.depth) return;
-            VkBufferImageCopy r = {};
-            r.bufferOffset = lv.linear_offset - lo;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, img_mip, 0, g->layers};
-            r.imageExtent = {lv.width, lv.height, lv.depth};
-            regions.push_back(r);
+            // Split partial compressed blocks across layers to keep the final block column intact.
+            const bool split = g->layers > 1 && (lv.width % L.desc.block_w || lv.height % L.desc.block_h);
+            const uint32_t copies = split ? g->layers : 1;
+            for (uint32_t layer = 0; layer < copies; ++layer) {
+                VkBufferImageCopy r = {};
+                r.bufferOffset = lv.linear_offset - lo + static_cast<uint64_t>(layer) * lv.linear_slice_size;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, img_mip, layer, split ? 1u : g->layers};
+                r.imageExtent = ie;
+                regions.push_back(r);
+            }
         }
         if (device().create_buffer(hi - lo, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &rb, "nvn texture readback") != VK_SUCCESS)
             return;
