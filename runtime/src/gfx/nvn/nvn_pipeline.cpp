@@ -909,7 +909,8 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         const BindingDesc& d = pl.bindings[bi];
         const DescriptorBinding& b = d.shader->refl.bindings[d.index];
         pl.writes_storage |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !(ssbo_ro_pass && !b.written)) ||
-                             d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                             d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                             d.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
         if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             pl.storage_img_bindings.push_back(static_cast<uint16_t>(bi));
         } else if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
@@ -1250,6 +1251,20 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     }
     store_entry(pipe, std::move(up));            // up: the key file's build, when one is under way, replaces this one (same pipeline)
     return pipe;
+}
+
+bool graphics_pipeline_matches(const GraphicsKey& key, VkPipeline pipe) {
+    if (!pipe || g_gfx_table.empty()) return false;
+    const uint64_t h = key.hash();
+    const size_t mask = g_gfx_table.size() - 1;
+    for (size_t i = static_cast<size_t>(h) & mask;; i = (i + 1) & mask) {
+        const GfxSlot& sl = g_gfx_table[i];
+        if (!sl.entry) return false;
+        if (sl.hash == h && sl.entry->first == key) {
+            const GfxEntry& e = *sl.entry;
+            return pipe == e.second || (e.alt && pipe == e.alt);
+        }
+    }
 }
 
 // The compute shader with the samplers in `ints` reading integer images (nvn_spirv_patch.h); null when the rewrite is not possible.

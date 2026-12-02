@@ -176,7 +176,7 @@ bool g_pass_unsafe = false;     // a draw of the open pass may write memory othe
 bool g_gfx_since_cs = false;    // a safe graphics pass ended without a full barrier since the last graphics->compute barrier
 VkCommandBuffer g_gfx_cs_cb = VK_NULL_HANDLE;
 uint64_t g_gfx_cs_mark = 0;
-bool g_prog_writes = false;     // the bound program has storage buffer or storage image bindings
+bool g_prog_writes = false;     // the bound program has writable storage buffer, storage image, or storage texel buffer bindings
 bool g_mirror_stale = false;    // a GPU write made pages of a pool copy stale while a draw was being set up: bind again at the next draw
 
 // [nvn] pass_labels (default 0; a profiling aid for GPU capture tools such as Nsight GPU Trace). 1: every render pass and every compute
@@ -779,6 +779,19 @@ void gstamp(const char* label) {
 // Two texture objects over one image (as shares_image further down, which this code cannot see yet).
 bool same_image(Texture* a, Texture* b) { return a == b || (a && b && a->gpu && a->gpu == b->gpu); }
 
+void pending_record(Texture* t, VkImageLayout l) {
+    if (!t || !tex_gpu(t)) return;
+    for (PendingWrite& w : g_pending) {
+        if (same_image(w.tex.get(), t)) {
+            w.tex = Ref<Texture>::share(t);
+            w.layout = l;
+            w.att_done = false;   // written again (possibly in a new layout): no barrier covers this write yet
+            return;
+        }
+    }
+    g_pending.push_back({Ref<Texture>::share(t), l, false});
+}
+
 // to_pass: the caller only starts another pass or changes image layouts next (ensure_pass, prepare_textures); with tracked barriers the pass
 // then ends without a barrier when it only wrote its attachments. Any other caller gets a full barrier, also for passes ended earlier
 // without one.
@@ -805,14 +818,8 @@ void end_pass(bool to_pass = false) {
         ft::mark(vb, static_cast<uint32_t>(std::min<uint64_t>(g_pass_verts, 0xffffffffull)));
     }
     if (to_pass && g_tracked && !g_pass_unsafe) {
-        auto remember = [](Texture* t, VkImageLayout l) {
-            if (!t || !tex_gpu(t)) return;
-            for (PendingWrite& w : g_pending)
-                if (w.tex.get() == t) { w.att_done = false; return; }   // written again: no barrier covers this write yet
-            g_pending.push_back({Ref<Texture>::share(t), l, false});
-        };
-        for (uint32_t i = 0; i < P.ncolor; ++i) remember(P.color[i].tex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        if (!P.depth_ro) remember(P.depth.tex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        for (uint32_t i = 0; i < P.ncolor; ++i) pending_record(P.color[i].tex, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (!P.depth_ro) pending_record(P.depth.tex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         g_gfx_since_cs = true;
         g_gfx_cs_cb = F->cb;
         g_gfx_cs_mark = memory_barrier_count(F->cb);
@@ -835,9 +842,7 @@ void pending_flush_transfer_dst() {
 }
 
 void pending_add_transfer_dst(Texture* t) {
-    for (const PendingWrite& w : g_pending)
-        if (w.tex.get() == t && w.layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) return;
-    g_pending.push_back({Ref<Texture>::share(t), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL});
+    pending_record(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 }
 
 // A pass is about to use `t` as an attachment in `layout`. An earlier pass that ended without a barrier wrote it, and no layout change
@@ -4651,7 +4656,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
             ++g_rs.keys;
             g_pipe = graphics_pipeline(g_key, *pl);
         } else if (rt_check()) {
-            chk(graphics_pipeline(g_key, *pl) == g_pipe, "incremental graphics pipeline");
+            chk(graphics_pipeline_matches(g_key, g_pipe), "incremental graphics pipeline");
         }
         g_pipe_xfb = g_key.xfb != 0;
         g_pipe_topo = topo;
