@@ -687,13 +687,14 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const AstcQuality aq = astc_quality();
     const bool uncompressed = fmt.astc && !caps.astc && aq == AstcQuality::Uncompressed;
     const VkFormat bc7_format = fmt.srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+    const VkFormat bc1_format = fmt.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
     bool upgrade_possible = false;
     uint64_t upgrade_key = 0;
     int upgrade_quality = 0;
-    // [nvn] tex_async = standin: a BC7 image whose data is not ready gets a stand-in at once. No cache key, no file lookup, no read: the disk
+    // [nvn] tex_async = standin: a BC7/BC1 image whose data is not ready gets a stand-in at once. No cache key, no file lookup, no read: the disk
     // is only touched by the background job. Host pixel edits keep the synchronous path (their data never comes from the cache).
     const bool standin_now = caps.standin_first && caps.provisional && fmt.astc && !caps.astc && caps.bc7_transcode && !uncompressed &&
-                             caps.image_format == bc7_format && !tex_edit_active();
+                             (caps.image_format == bc7_format || caps.image_format == bc1_format) && !tex_edit_active();
     bool bc1_unproven = false;   // BC1 because the image is BC1: neither an entry nor the alpha scan has said this content is opaque
     if (fmt.astc) {
         if (caps.astc) mode = Mode::Passthrough;
@@ -745,21 +746,27 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
         }
         // [gfx] astc_bc = bc1 (nvn_texdata.h): BC1 for an image made as BC1, or (no image yet: a background job) the choice cache_entry_format
         // makes for the image: an RGBA8 / BC5 entry wins (mode is then not Bc7), then a BC1 entry, then the alpha scan.
-        const VkFormat bc1_format = fmt.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
         const VkFormat want = caps.image_format;
         if (!caps.astc && !uncompressed && mode == Mode::Bc7 && (want == bc1_format || (want == VK_FORMAT_UNDEFINED && caps.bc1 && !t.vpool &&
                                                                                         !(tex_edit_active() && tex_edit_match(t, src_mem).id)))) {
-            const uint64_t bkey = cache_dir().empty() ? 0 : cache_key_of(t.storage_size, src_mem, L, geo, fmt, kBc1KeySeed);
-            const std::string bpath = cache_dir().empty() ? std::string() : bc7_cache_path(t, bkey);
-            const VkFormat bef = bpath.empty() ? VK_FORMAT_UNDEFINED : cache_peek_format(bpath, bkey);
-            if (want == bc1_format || bef == bc1_format || astc_bc1_candidate(t, src_mem)) {
+            if (want == bc1_format && standin_now) {
                 mode = Mode::Bc1;
-                bc1_unproven = want == bc1_format && bef != bc1_format;
-                key = bkey;
-                cache_file = bpath;
-                entry_format = bef;
-                entry_applies = bef == bc1_format && (caps.skip_entries_mask & kGpuAstcBc1) == 0;
+                bc1_unproven = true;
+                entry_applies = false;
                 upgrade_possible = false;
+            } else {
+                const uint64_t bkey = cache_dir().empty() ? 0 : cache_key_of(t.storage_size, src_mem, L, geo, fmt, kBc1KeySeed);
+                const std::string bpath = cache_dir().empty() ? std::string() : bc7_cache_path(t, bkey);
+                const VkFormat bef = bpath.empty() ? VK_FORMAT_UNDEFINED : cache_peek_format(bpath, bkey);
+                if (want == bc1_format || bef == bc1_format || astc_bc1_candidate(t, src_mem)) {
+                    mode = Mode::Bc1;
+                    bc1_unproven = want == bc1_format && bef != bc1_format;
+                    key = bkey;
+                    cache_file = bpath;
+                    entry_format = bef;
+                    entry_applies = bef == bc1_format && (caps.skip_entries_mask & kGpuAstcBc1) == 0;
+                    upgrade_possible = false;
+                }
             }
         }
     } else if (fmt.bc) {
@@ -908,7 +915,8 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     std::string gpu_file;
     uint64_t gpu_drop1_key = 0;
     std::string gpu_drop1_file;
-    if (gpu_kind && (bc7 || bc1) && !cache_dir().empty() && (entry_format == VK_FORMAT_UNDEFINED || entry_format == out.format)) {
+    if (gpu_kind && (bc7 || bc1) && !cache_dir().empty() && (entry_format == VK_FORMAT_UNDEFINED || entry_format == out.format) &&
+        (gpu_kind_on || (!skip_this && !probe_skip && !standin_now))) {
         gpu_key = cache_key_of(t.storage_size, src_mem, L, geo, fmt, (bc1 ? 0x300 : 0x200) + kGpuEncoderVersion);
         gpu_file = bc7_cache_path(t, gpu_key);
         if (geo.size() >= 2) {
@@ -984,13 +992,23 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     // A stand-in only has to look right for the half second until the background job lands: the big levels are filled with
     // solid BC7 blocks taken from a small level (decoded once per layer) instead of being encoded, so it costs about 1 ms, not 50-150.
     size_t solid_src = geo.size();
-    if (provisional && geo[0].d == 1 && geo.size() > 1) {
+    uint32_t solid_w = 0, solid_h = 0;
+    if (provisional && geo[0].d == 1 && (bc7 || bc1) && !edit_make) {
         // [nvn] standin_full_px: levels up to this size are encoded (preset 0), the bigger ones are solid blocks taken from the first of them. 256 cost
         // 5-10 s of render thread per Dagsion load (580 stand-ins at 10-40 ms, mostly the 256 level's encode); 64 costs 0.5 s.
         static const uint32_t solid_max = static_cast<uint32_t>(std::max<int64_t>(16, config_get_int("nvn", "standin_full_px", 64)));
-        for (size_t i = 0; i < geo.size(); ++i)
-            if (std::max(geo[i].w, geo[i].h) <= solid_max) { solid_src = i; break; }
-        if (solid_src == 0 || solid_src >= geo.size()) solid_src = geo.size();
+        if (geo.size() > 1) {
+            for (size_t i = 0; i < geo.size(); ++i)
+                if (std::max(geo[i].w, geo[i].h) <= solid_max) { solid_src = i; break; }
+            if (solid_src == 0 || solid_src >= geo.size()) solid_src = geo.size();
+        }
+        // A large texture with no small mip level (e.g. a 1-level 512x512 ASTC texture): single-threaded bc7e preset 0 on the full level
+        // stalled the render thread for ~60 ms per stand-in. Decode its smallest level once and sample a <= solid_max grid of solid blocks.
+        if (solid_src >= geo.size() && std::max(geo[0].w, geo[0].h) > solid_max) solid_src = geo.size() - 1;
+        if (solid_src < geo.size()) {
+            solid_w = std::min(geo[solid_src].w, solid_max);
+            solid_h = std::min(geo[solid_src].h, solid_max);
+        }
     }
     // [nvn] standin_encode_px (default 16): of the levels from solid_src on, only those up to this size are encoded (BC7 preset 0); the ones
     // between (64 and 32 px) are solid blocks from the solid_src level too. Their encode was most of a stand-in's cost on the render thread
@@ -1040,9 +1058,9 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     }
     // Compact stand-in (TexCaps::compact_standin): the solid levels keep only their distinct block rows (the source row of block row y only
     // moves forward with y); every level is then laid out again, back to back.
+    const size_t sbb = bc1 ? 8 : 16;   // bytes of a stand-in's solid block (BC1 or BC7)
     uint64_t data_total = out_total;
-    if (provisional && caps.compact_standin && bc7 && solid_src < geo.size() && !edit_make) {
-        const LevelGeom& sg = geo[solid_src];
+    if (provisional && caps.compact_standin && (bc7 || bc1) && solid_src < geo.size() && !edit_make) {
         uint64_t off = 0;
         for (size_t i = 0; i < geo.size(); ++i) {
             PreparedLevel& pl = out.level[i];
@@ -1052,10 +1070,10 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 const uint32_t bh = (g.h + 3) / 4;
                 uint32_t prev = ~0u, n = 0;
                 for (uint32_t by = 0; by < bh; ++by) {
-                    const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                    const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                     if (sy != prev) { ++n; prev = sy; }
                 }
-                pl.size = static_cast<uint64_t>(n) * pl.row_blocks * 16 * L.layers;
+                pl.size = static_cast<uint64_t>(n) * pl.row_blocks * sbb * L.layers;
                 pl.rows.resize(static_cast<size_t>(bh) * L.layers);
             }
             off += pl.size;
@@ -1117,7 +1135,6 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     // blocks that maps to the same source row as the one before is copied whole (a 4096x4096 stand-in wrote a million blocks one by one, with
     // two 64-bit divisions each). Byte for byte the old result. false: each block computed as before (A/B). BC7 (16-byte) or BC1 (8-byte) blocks.
     const bool solid_copy = solid_src < geo.size() && config_get_bool("nvn", "standin_copy", true);
-    const size_t sbb = bc1 ? 8 : 16;   // bytes of a stand-in's solid block (the compact layout is BC7 only)
     std::vector<uint8_t> bc1_rgba;
     const bool bc1_alpha_checked = !bc1;   // a BC1 texture's decoded alpha is checked (cheap next to the encode)
     bool bc1_alpha_seen = false;
@@ -1134,14 +1151,31 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                     a2b_input sin = in;
                     sin.width = sg.w;
                     sin.height = sg.h;
-                    solid_rgba.resize(static_cast<size_t>(sg.w) * sg.h * 4);
-                    const a2b_status st = a2b_decode_astc_rgba8(&sin, lin.data() + sg.lin_off - lin_base + static_cast<uint64_t>(layer) * sg.slice,
-                                                                static_cast<size_t>(sg.slice), 1, solid_rgba.data(), nullptr);
-                    if (st != A2B_OK) return fail(std::string("ASTC decode for the stand-in failed: ") + a2b_status_string(st));
+                    if (solid_w == sg.w && solid_h == sg.h) {
+                        solid_rgba.resize(static_cast<size_t>(sg.w) * sg.h * 4);
+                        const a2b_status st = a2b_decode_astc_rgba8(&sin, lin.data() + sg.lin_off - lin_base + static_cast<uint64_t>(layer) * sg.slice,
+                                                                    static_cast<size_t>(sg.slice), 1, solid_rgba.data(), nullptr);
+                        if (st != A2B_OK) return fail(std::string("ASTC decode for the stand-in failed: ") + a2b_status_string(st));
+                    } else {
+                        std::vector<uint8_t> full_rgba(static_cast<size_t>(sg.w) * sg.h * 4);
+                        const a2b_status st = a2b_decode_astc_rgba8(&sin, lin.data() + sg.lin_off - lin_base + static_cast<uint64_t>(layer) * sg.slice,
+                                                                    static_cast<size_t>(sg.slice), 1, full_rgba.data(), nullptr);
+                        if (st != A2B_OK) return fail(std::string("ASTC decode for the stand-in failed: ") + a2b_status_string(st));
+                        solid_rgba.resize(static_cast<size_t>(solid_w) * solid_h * 4);
+                        for (uint32_t sy = 0; sy < solid_h; ++sy) {
+                            const uint32_t oy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(sy) * 2 + 1) * sg.h / (2 * solid_h)));
+                            const uint8_t* srow = full_rgba.data() + static_cast<size_t>(oy) * sg.w * 4;
+                            uint8_t* drow = solid_rgba.data() + static_cast<size_t>(sy) * solid_w * 4;
+                            for (uint32_t sx = 0; sx < solid_w; ++sx) {
+                                const uint32_t ox = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(sx) * 2 + 1) * sg.w / (2 * solid_w)));
+                                std::memcpy(drow + static_cast<size_t>(sx) * 4, srow + static_cast<size_t>(ox) * 4, 4);
+                            }
+                        }
+                    }
                     solid_layer = layer;
                     if (solid_copy) {   // every source texel's block, once
-                        solid_enc.resize(static_cast<size_t>(sg.w) * sg.h * sbb);
-                        for (size_t px = 0; px < static_cast<size_t>(sg.w) * sg.h; ++px) {
+                        solid_enc.resize(static_cast<size_t>(solid_w) * solid_h * sbb);
+                        for (size_t px = 0; px < static_cast<size_t>(solid_w) * solid_h; ++px) {
                             if (bc1) bc1_solid_block(solid_rgba.data() + px * 4, solid_enc.data() + px * sbb);
                             else bc7_solid_block(solid_rgba.data() + px * 4, solid_enc.data() + px * sbb);
                         }
@@ -1149,21 +1183,33 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 }
                 uint8_t* dst = out.data.data() + pl.offset + static_cast<uint64_t>(layer) * out_slice;
                 if (out.compact) {   // the distinct rows of this layer, each made once from the source row's blocks
-                    const size_t row_bytes = static_cast<size_t>(bw) * 16;
+                    const size_t row_bytes = static_cast<size_t>(bw) * sbb;
                     std::vector<uint64_t>& rows = out.level[i].rows;
+                    if (solid_copy) {
+                        solid_xs.resize(bw);
+                        for (uint32_t bx = 0; bx < bw; ++bx)
+                            solid_xs[bx] = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
+                    }
                     uint32_t prev_sy = ~0u;
                     uint64_t cur = 0;
                     size_t k = 0;
                     for (uint32_t by = 0; by < bh; ++by) {
-                        const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                        const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                         if (sy != prev_sy) {
                             prev_sy = sy;
                             uint8_t* row = dst + k * row_bytes;
                             cur = static_cast<uint64_t>(row - out.data.data());
                             ++k;
-                            for (uint32_t bx = 0; bx < bw; ++bx) {
-                                const uint32_t sx = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * sg.w / g.w));
-                                bc7_solid_block(solid_rgba.data() + (static_cast<size_t>(sy) * sg.w + sx) * 4, row + static_cast<size_t>(bx) * 16);
+                            if (solid_copy) {
+                                const uint8_t* src = solid_enc.data() + static_cast<size_t>(sy) * solid_w * sbb;
+                                for (uint32_t bx = 0; bx < bw; ++bx) std::memcpy(row + static_cast<size_t>(bx) * sbb, src + static_cast<size_t>(solid_xs[bx]) * sbb, sbb);
+                            } else {
+                                for (uint32_t bx = 0; bx < bw; ++bx) {
+                                    const uint32_t sx = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
+                                    const uint8_t* c = solid_rgba.data() + (static_cast<size_t>(sy) * solid_w + sx) * 4;
+                                    if (bc1) bc1_solid_block(c, row + static_cast<size_t>(bx) * 8);
+                                    else bc7_solid_block(c, row + static_cast<size_t>(bx) * 16);
+                                }
                             }
                         }
                         rows[static_cast<size_t>(layer) * bh + by] = cur;
@@ -1173,27 +1219,27 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 if (solid_copy) {
                     solid_xs.resize(bw);
                     for (uint32_t bx = 0; bx < bw; ++bx)
-                        solid_xs[bx] = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * sg.w / g.w));
+                        solid_xs[bx] = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
                     const size_t row_bytes = static_cast<size_t>(bw) * sbb;
                     uint32_t prev_sy = ~0u;
                     for (uint32_t by = 0; by < bh; ++by) {
-                        const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                        const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                         uint8_t* row = dst + static_cast<size_t>(by) * row_bytes;
                         if (sy == prev_sy) {
                             std::memcpy(row, row - row_bytes, row_bytes);
                             continue;
                         }
                         prev_sy = sy;
-                        const uint8_t* src = solid_enc.data() + static_cast<size_t>(sy) * sg.w * sbb;
+                        const uint8_t* src = solid_enc.data() + static_cast<size_t>(sy) * solid_w * sbb;
                         for (uint32_t bx = 0; bx < bw; ++bx) std::memcpy(row + static_cast<size_t>(bx) * sbb, src + static_cast<size_t>(solid_xs[bx]) * sbb, sbb);
                     }
                     continue;
                 }
                 for (uint32_t by = 0; by < bh; ++by) {
-                    const uint32_t sy = std::min(sg.h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * sg.h / g.h));
+                    const uint32_t sy = std::min(solid_h - 1, static_cast<uint32_t>((static_cast<uint64_t>(by) * 4 + 2) * solid_h / g.h));
                     for (uint32_t bx = 0; bx < bw; ++bx) {
-                        const uint32_t sx = std::min(sg.w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * sg.w / g.w));
-                        const uint8_t* c = solid_rgba.data() + (static_cast<size_t>(sy) * sg.w + sx) * 4;
+                        const uint32_t sx = std::min(solid_w - 1, static_cast<uint32_t>((static_cast<uint64_t>(bx) * 4 + 2) * solid_w / g.w));
+                        const uint8_t* c = solid_rgba.data() + (static_cast<size_t>(sy) * solid_w + sx) * 4;
                         if (bc1) bc1_solid_block(c, dst + (static_cast<size_t>(by) * bw + bx) * 8);
                         else bc7_solid_block(c, dst + (static_cast<size_t>(by) * bw + bx) * 16);
                     }

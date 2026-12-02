@@ -47,6 +47,10 @@ struct ProgLayout {
     // The alpha-test variant of a program's layout (alpha_layout): the same sets and one more push constant range, FRAGMENT [0, 4) = the
     // reference of the game's alpha test (spirv_alpha_test reads it). Draws that run the alpha-test fragment variant use this layout.
     bool alpha_push = false;
+    // Canonical key for Vulkan push constant range compatibility (identical stageFlags, offset=0, size, count).
+    uint64_t push_compat_key() const {
+        return (static_cast<uint64_t>(push_stages) << 32) | (static_cast<uint64_t>(push_bytes) << 1) | (alpha_push ? 1ull : 0ull);
+    }
     // Set 0 (the uniform buffers) is a push descriptor set ([nvn] push_uniforms): the replay pushes its buffers with each draw that changes
     // them (vkCmdPushDescriptorSetKHR) instead of finding or making a descriptor set for them. Every binding of it is a buffer.
     bool push_set0 = false;
@@ -54,7 +58,7 @@ struct ProgLayout {
     // only change is a uniform buffer binding pushes set 0 again and keeps the other sets it has bound ([nvn] ubo_only_rebind).
     bool ubo_only = false;
     // A per-program invariant of the replay: a storage buffer the program's shaders write (one that [nvn] gfx_ssbo_readonly proves read-only
-    // does not count) or a storage image. A draw of this program then writes memory; worked out once here instead of over every binding a draw.
+    // does not count), a storage image, or a storage texel buffer. A draw of this program then writes memory; worked out once here instead of over every binding a draw.
     bool writes_storage = false;
     // Per-program precomputed texture/image binding indices into `bindings`, avoiding full-binding scans in prep/feedback/vol3d/depth checks.
     bool has_3d_sampler = false;
@@ -142,6 +146,8 @@ struct GraphicsKey {
 
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
+// Read-only check that `pipe` is already cached for `key` (current or gpl_ab alternate), without triggering upgrades or counters (for NXRT_NVN_RT_CHECK).
+bool graphics_pipeline_matches(const GraphicsKey& key, VkPipeline pipe);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 

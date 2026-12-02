@@ -159,7 +159,11 @@ uint64_t div_up(uint64_t a, uint64_t b) { return (a + b - 1) / b; }
 
 extern "C" {
 
-a2b_status a2b_init(const char* dll_dir) { return ensure_astc(dll_dir); }
+a2b_status a2b_init(const char* dll_dir) {
+    a2b_status st = ensure_astc(dll_dir);
+    if (st == A2B_OK) std::call_once(g_bc7e_once, [] { ispc::bc7e_compress_block_init(); });
+    return st;
+}
 
 a2b_encoder a2b_bc7_encoder(const char** name) {
 #ifdef A2B_BC7E_CPP

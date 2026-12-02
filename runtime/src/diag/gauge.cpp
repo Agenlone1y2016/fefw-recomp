@@ -76,13 +76,25 @@ thread_local bool t_game_present_thread = false;  // this thread has called hitc
 // the render thread idles and the game thread is "guest CPU" but was not on the CPU (page faults, preempted) shows it here.
 std::atomic<HANDLE> g_game_thread{nullptr};
 uint64_t g_prev_game_cycles = 0;                  // the presenting thread only
+uint64_t g_prev_game_ft = 0;
+bool g_prev_game_has_ft = false;
 uint64_t g_prev_faults = 0;
 uint64_t g_tsc0 = 0, g_qpc0 = 0;
+uint64_t thread_time_100ns(HANDLE h, bool* ok = nullptr) {
+    FILETIME fc, fe, fk, fu;
+    if (h && GetThreadTimes(h, &fc, &fe, &fk, &fu)) {
+        if (ok) *ok = true;
+        auto u = [](const FILETIME& f) { return (static_cast<uint64_t>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+        return u(fk) + u(fu);
+    }
+    if (ok) *ok = false;
+    return 0;
+}
 uint64_t game_cycles() {
     HANDLE h = g_game_thread.load(std::memory_order_acquire);
     ULONG64 c = 0;
-    if (h) QueryThreadCycleTime(h, &c);
-    return c;
+    if (h && QueryThreadCycleTime(h, &c)) return c;
+    return 0;
 }
 uint64_t process_faults() {
     PROCESS_MEMORY_COUNTERS pmc{};
@@ -108,8 +120,8 @@ std::vector<HitchEvent> g_pending;
 // say whether the render thread and the game thread fit in the frame, with percentiles (the hitch line only sees frames over 50 ms).
 // Render thread work = replay - GPU slot waits - lock waits + present - limiter - acquire; its CPU time comes from QueryThreadCycleTime (TSC
 // cycles on the core). Game work = the gap between two presents - the present's back pressure (waiting for the render thread).
-struct RFrame { float dt = 0, work = 0, gpu = 0, idle = 0, lim = 0, kcyc = 0, sub = 0, split = 0; };
-struct GFrame { float gap = 0, bp = 0, sync = 0, wait = 0, ipc = 0, guest_sync = 0, kcyc = 0; };
+struct RFrame { float dt = 0, work = 0, gpu = 0, idle = 0, lim = 0, kcyc = 0, cpu_ms = -1.0f, sub = 0, split = 0; };
+struct GFrame { float gap = 0, bp = 0, sync = 0, wait = 0, ipc = 0, guest_sync = 0, kcyc = 0, cpu_ms = -1.0f; };
 constexpr size_t kBRing = 8192;
 std::atomic<bool> g_budget_on{false};
 RFrame g_rf[kBRing];
@@ -119,8 +131,7 @@ std::atomic<uint64_t> g_gf_n{0};
 
 uint64_t thread_cycles() {
     ULONG64 c = 0;
-    QueryThreadCycleTime(GetCurrentThread(), &c);
-    return c;
+    return QueryThreadCycleTime(GetCurrentThread(), &c) ? c : 0;
 }
 
 // Called for every presented frame at tick t (previous frame's tick prev_t, 0 for the first), frame number n.
@@ -132,9 +143,12 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
     uint64_t curp[kHpCount];
     for (int i = 0; i < kHpCount; i++) curp[i] = g_phase[i].load(std::memory_order_relaxed);
     if (g_budget_on.load(std::memory_order_relaxed)) {
-        static thread_local uint64_t prev_cyc = 0;
+        static thread_local uint64_t prev_cyc = 0, prev_ft = 0;
+        static thread_local bool have_prev = false, prev_has_ft = false;
         const uint64_t cyc = thread_cycles();
-        if (prev_t && t > prev_t && prev_cyc) {
+        bool ft_ok = false;
+        const uint64_t ft = cyc ? 0 : thread_time_100ns(GetCurrentThread(), &ft_ok);
+        if (prev_t && t > prev_t && have_prev) {
             const double tm = 1000.0 / qpc_freq();
             auto d = [&](int p) { return (double)(curp[p] - g_prev_phase[p]) * tm; };
             RFrame f;
@@ -146,16 +160,25 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
             f.lim = (float)d(kHpRenderLimiter);
             f.sub = (float)(d(kHpRenderSubmit) + d(kHpRenderPresentEnd));
             f.split = (float)d(kHpRenderSplit);
-            f.kcyc = (float)((double)(cyc - prev_cyc) / 1000.0);
+            if (cyc && prev_cyc && cyc >= prev_cyc) {
+                f.kcyc = (float)((double)(cyc - prev_cyc) / 1000.0);
+            } else if (!cyc && ft_ok && prev_has_ft && ft >= prev_ft) {
+                f.cpu_ms = (float)((double)(ft - prev_ft) / 10000.0);
+            }
             const uint64_t k = g_rf_n.load(std::memory_order_relaxed);
             g_rf[k % kBRing] = f;
             g_rf_n.store(k + 1, std::memory_order_release);
         }
         prev_cyc = cyc;
+        prev_ft = ft;
+        prev_has_ft = ft_ok;
+        have_prev = true;
     }
     const uint64_t gap = g_game_gap_max.exchange(0, std::memory_order_relaxed);
     const uint64_t thr = g_hitch_ticks.load(std::memory_order_relaxed);
     const uint64_t gc = game_cycles(), pf = process_faults();
+    bool gft_ok = false;
+    const uint64_t gft = gc ? 0 : thread_time_100ns(g_game_thread.load(std::memory_order_acquire), &gft_ok);
     if (thr && prev_t && t > prev_t && t - prev_t > thr) {
         HitchEvent ev;
         ev.ms = (double)(t - prev_t) * 1000.0 / qpc_freq();
@@ -168,6 +191,8 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
             const double qms = static_cast<double>(t - g_qpc0) * 1000.0 / qpc_freq();
             const double tsc_per_ms = qms > 100 ? static_cast<double>(__rdtsc() - g_tsc0) / qms : 0;
             if (tsc_per_ms > 0) ev.game_cpu_ms = static_cast<double>(gc - g_prev_game_cycles) / tsc_per_ms;
+        } else if (!gc && gft_ok && g_prev_game_has_ft && gft >= g_prev_game_ft) {
+            ev.game_cpu_ms = static_cast<double>(gft - g_prev_game_ft) / 10000.0;
         }
         ev.faults = pf >= g_prev_faults ? pf - g_prev_faults : 0;
         std::lock_guard<std::mutex> lk(g_ev_mu);
@@ -176,6 +201,8 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
     for (size_t i = 0; i < ns; i++) g_prev_val[i] = cur[i];
     for (int i = 0; i < kHpCount; i++) g_prev_phase[i] = curp[i];
     g_prev_game_cycles = gc;
+    g_prev_game_ft = gft;
+    g_prev_game_has_ft = gft_ok;
     g_prev_faults = pf;
 }
 
@@ -322,20 +349,20 @@ void budget_report() {
     const uint64_t rn = g_rf_n.load(std::memory_order_acquire), gn = g_gf_n.load(std::memory_order_acquire);
     const uint64_t r0 = std::max(g_bud_rf_last, rn > kBRing - 64 ? rn - (kBRing - 64) : 0), g0 = std::max(g_bud_gf_last, gn > kBRing - 64 ? gn - (kBRing - 64) : 0);
     g_bud_rf_last = rn, g_bud_gf_last = gn;
-    if (!(tpm > 0) || rn <= r0) return;
+    if (rn <= r0) return;
     std::vector<float> dt, work, cpu, gpu, idle, lim, sub, split;
     for (uint64_t i = r0; i < rn; i++) {
         const RFrame& f = g_rf[i % kBRing];
         dt.push_back(f.dt), work.push_back(f.work), gpu.push_back(f.gpu), idle.push_back(f.idle), lim.push_back(f.lim);
         sub.push_back(f.sub), split.push_back(f.split);
-        cpu.push_back((float)((double)f.kcyc * 1000.0 / tpm));
+        cpu.push_back(f.cpu_ms >= 0.0f ? f.cpu_ms : (tpm > 0 ? (float)((double)f.kcyc * 1000.0 / tpm) : 0.0f));
     }
     std::vector<float> gap, gwork, gcpu, gwait, gsync;
     for (uint64_t i = g0; i < gn; i++) {
         const GFrame& f = g_gf[i % kBRing];
         gap.push_back(f.gap);
         gwork.push_back(std::max(0.0f, f.gap - f.bp));
-        gcpu.push_back((float)((double)f.kcyc * 1000.0 / tpm));
+        gcpu.push_back(f.cpu_ms >= 0.0f ? f.cpu_ms : (tpm > 0 ? (float)((double)f.kcyc * 1000.0 / tpm) : 0.0f));
         gwait.push_back(f.wait);
         gsync.push_back(f.sync);
     }
@@ -387,7 +414,7 @@ void budget_report() {
 }
 
 // CPU time of every thread of the process over the window, grouped by name: who uses the cores (oversubscription, driver threads).
-struct ThrSlot { HANDLE h = nullptr; uint64_t last = 0; std::string name; bool seen = false; };
+struct ThrSlot { HANDLE h = nullptr; uint64_t last = 0, last_ft = 0; bool has_ft = false; std::string name; bool seen = false; };
 std::map<DWORD, ThrSlot> g_thr;
 uint64_t g_sys_idle = 0, g_sys_total = 0, g_thr_qpc = 0, g_thr_tsc = 0;
 
@@ -456,14 +483,32 @@ void thread_cpu_report() {
             s.seen = true;
             s.name = thread_name_of(s.h, te.th32ThreadID, reg_names);
             ULONG64 c = 0;
-            QueryThreadCycleTime(s.h, &c);
-            if (!fresh && tpm > 0 && c >= s.last) {
-                const double ms = (double)(c - s.last) / tpm;
-                auto& gr = groups[s.name];
-                gr.first += ms, gr.second++;
-                total_ms += ms;
+            const bool have_cyc = QueryThreadCycleTime(s.h, &c) && c > 0;
+            if (have_cyc) {
+                if (!fresh && tpm > 0 && c >= s.last) {
+                    const double ms = (double)(c - s.last) / tpm;
+                    auto& gr = groups[s.name];
+                    gr.first += ms, gr.second++;
+                    total_ms += ms;
+                }
+                s.last = c;
+                s.has_ft = false;
+            } else {
+                // Wine returns 0 from QueryThreadCycleTime: fall back to GetThreadTimes (kernel + user, 100 ns ticks).
+                bool ft_ok = false;
+                const uint64_t ft = thread_time_100ns(s.h, &ft_ok);
+                if (ft_ok) {
+                    if (!fresh && s.has_ft && ft >= s.last_ft) {
+                        const double ms = (double)(ft - s.last_ft) / 10000.0;
+                        auto& gr = groups[s.name];
+                        gr.first += ms, gr.second++;
+                        total_ms += ms;
+                    }
+                    s.last_ft = ft;
+                    s.has_ft = true;
+                }
+                s.last = 0;
             }
-            s.last = c;
         } while (Thread32Next(snap, &te));
         CloseHandle(snap);
     }
@@ -804,12 +849,15 @@ void hitch_note_game_present() {
     const uint64_t t = qpc();
     const uint64_t prev = g_game_present_last.exchange(t, std::memory_order_relaxed);
     if (g_budget_on.load(std::memory_order_relaxed)) {
-        static thread_local uint64_t p_cyc = 0, p_bp = 0, p_sync = 0, p_wait = 0, p_ipc = 0, p_gsync = 0;
+        static thread_local uint64_t p_cyc = 0, p_ft = 0, p_bp = 0, p_sync = 0, p_wait = 0, p_ipc = 0, p_gsync = 0;
+        static thread_local bool have_prev = false, p_has_ft = false;
         const uint64_t cyc = thread_cycles();
+        bool ft_ok = false;
+        const uint64_t ft = cyc ? 0 : thread_time_100ns(GetCurrentThread(), &ft_ok);
         const uint64_t bp = g_phase[kHpGameBackpressure].load(std::memory_order_relaxed), sy = g_phase[kHpGameSyncWait].load(std::memory_order_relaxed),
                        wt = g_phase[kHpGameWait].load(std::memory_order_relaxed), ip = g_phase[kHpGameIpc].load(std::memory_order_relaxed),
                        gs = g_phase[kHpGameGuestSync].load(std::memory_order_relaxed);
-        if (prev && t > prev && p_cyc) {
+        if (prev && t > prev && have_prev) {
             const double tm = 1000.0 / qpc_freq();
             GFrame f;
             f.gap = (float)((double)(t - prev) * tm);
@@ -818,12 +866,17 @@ void hitch_note_game_present() {
             f.wait = (float)((double)(wt - p_wait) * tm);
             f.ipc = (float)((double)(ip - p_ipc) * tm);
             f.guest_sync = (float)((double)(gs - p_gsync) * tm);
-            f.kcyc = (float)((double)(cyc - p_cyc) / 1000.0);
+            if (cyc && p_cyc && cyc >= p_cyc) {
+                f.kcyc = (float)((double)(cyc - p_cyc) / 1000.0);
+            } else if (!cyc && ft_ok && p_has_ft && ft >= p_ft) {
+                f.cpu_ms = (float)((double)(ft - p_ft) / 10000.0);
+            }
             const uint64_t k = g_gf_n.load(std::memory_order_relaxed);
             g_gf[k % kBRing] = f;
             g_gf_n.store(k + 1, std::memory_order_release);
         }
-        p_cyc = cyc, p_bp = bp, p_sync = sy, p_wait = wt, p_ipc = ip, p_gsync = gs;
+        p_cyc = cyc, p_ft = ft, p_has_ft = ft_ok, have_prev = true;
+        p_bp = bp, p_sync = sy, p_wait = wt, p_ipc = ip, p_gsync = gs;
     }
     if (!prev || t <= prev) return;
     const uint64_t d = t - prev;

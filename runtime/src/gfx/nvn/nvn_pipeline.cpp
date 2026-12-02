@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -52,7 +53,10 @@ std::recursive_mutex g_module_mu;   // every module cache below; the variant mak
 std::map<LayoutKey, ProgLayout> g_layouts;
 // Descriptor set layouts and the pipeline layout built from them, shared by every program whose descriptors are the same (S24): two programs with
 // the same signature get the same VkPipelineLayout handle, so the shader parts compiled for one are found again for the other.
+// Individual set layouts (sets 0..3) are also deduplicated in g_set_layouts so two pipeline layouts with identically defined set s share
+// the exact same VkDescriptorSetLayout handle (enabling O(1) Vulkan layout compatibility checks and SetCache sharing across programs).
 struct SharedLayout { VkDescriptorSetLayout sets[5] = {}; VkPipelineLayout layout = VK_NULL_HANDLE; };
+std::map<std::string, VkDescriptorSetLayout> g_set_layouts;
 std::map<std::string, SharedLayout> g_shared_layouts;
 std::map<const ProgLayout*, ProgLayout> g_alpha_layouts;   // alpha_layout, under g_layout_mu
 std::unordered_map<const ShaderInfo*, VkShaderModule> g_modules;
@@ -69,21 +73,45 @@ std::unordered_map<const ShaderInfo*, VkShaderModule> g_dual_src;
 std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, bool>> g_no_out;   // (module, owned by this map)      // fragment shaders with private outputs (passes without colour attachments)
 std::unordered_map<const ShaderInfo*, std::pair<VkShaderModule, uint32_t>> g_xfb_mod;   // vertex shaders with the captured outputs, their stride       // fragment shaders with the second blend source at Location 0, Index 1
 // One pipeline per key. `up`: a linked pipeline (nvn_gpl.cpp) that a background thread is replacing with an optimised one; the lookup swaps it in.
+// `second` and `settled` sit immediately after `first` (bytes 328..336) so they share the last cache line of `first`.
 struct GfxEntry {
     GraphicsKey first;
     VkPipeline second = VK_NULL_HANDLE;
+    bool settled = false;                            // !up && !alt && second != VK_NULL_HANDLE (fast return without touching up/alt)
     VkPipeline alt = VK_NULL_HANDLE;                 // measurement only ([nvn] gpl_ab): the optimised pipeline, kept next to the linked one
     std::shared_ptr<PipeUpgrade> up;
-};
-std::unordered_map<uint64_t, std::vector<GfxEntry>> g_gfx;
-// Render-thread direct-mapped cache of settled graphics pipelines in front of g_gfx (avoids unordered_map bucket + vector lookup).
-struct GfxFastSlot {
     uint64_t hash = 0;
-    GraphicsKey key;
-    VkPipeline pipe = VK_NULL_HANDLE;
 };
-constexpr size_t kGfxFastSlots = 2048;
-GfxFastSlot g_gfx_fast[kGfxFastSlots];
+// Stable entry storage (deque never invalidates pointers on push_back) indexed by a compact open-addressed table.
+// 16 bytes/slot (4 slots/cache line): 2048 slots = 32 KiB, 4096 slots = 64 KiB — fits in L2 with no direct-mapped thrashing.
+std::deque<GfxEntry> g_gfx_entries;
+struct GfxSlot {
+    uint64_t hash = 0;
+    GfxEntry* entry = nullptr;
+};
+std::vector<GfxSlot> g_gfx_table;
+
+void gfx_table_insert(uint64_t h, GfxEntry* e) {
+    if (g_gfx_table.empty()) g_gfx_table.resize(2048);
+    if ((g_gfx_entries.size() + 1) * 2 > g_gfx_table.size()) {
+        std::vector<GfxSlot> nt(g_gfx_table.size() * 2);
+        const size_t nm = nt.size() - 1;
+        for (const GfxSlot& s : g_gfx_table) {
+            if (!s.entry) continue;
+            for (size_t i = static_cast<size_t>(s.hash) & nm;; i = (i + 1) & nm) {
+                if (!nt[i].entry) { nt[i] = s; break; }
+            }
+        }
+        g_gfx_table.swap(nt);
+    }
+    const size_t mask = g_gfx_table.size() - 1;
+    for (size_t i = static_cast<size_t>(h) & mask;; i = (i + 1) & mask) {
+        if (!g_gfx_table[i].entry) {
+            g_gfx_table[i] = {h, e};
+            return;
+        }
+    }
+}
 // Compute pipelines by (shader, layout, integer samplers: set << 17 | binding << 1 | signed, see spirv_int_samplers; empty for the translated module).
 struct CompFastSlot {
     const ShaderInfo* cs = nullptr;
@@ -216,19 +244,65 @@ void pipeline_cache_flush() {
     if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
 }
 
-bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
-// Word by word: byte by byte it was ~300 dependent multiplies a lookup, and the render thread looks up a key for most draws (~1,700 a
-// frame in Dagsion; rt agent, notes/rt.md). Only the in-memory map g_gfx uses it. Keys are zeroed before they are filled (padding too).
+bool GraphicsKey::operator==(const GraphicsKey& o) const {
+    static_assert(offsetof(GraphicsKey, attr_count) == 72 && offsetof(GraphicsKey, attr) == 76 &&
+                  sizeof(KeyAttr) == 8 && offsetof(GraphicsKey, binding_instance) == 204 &&
+                  sizeof(GraphicsKey) == 328, "GraphicsKey layout");
+    if (attr_count != o.attr_count) return false;
+    // Skip unused attr[attr_count..15] (always zeroed by builders): avoids touching 1-2 cold cache lines per compare.
+    const size_t head = offsetof(GraphicsKey, attr) + std::min<uint32_t>(attr_count, 16) * sizeof(KeyAttr);
+    return std::memcmp(this, &o, head) == 0 &&
+           std::memcmp(reinterpret_cast<const uint8_t*>(this) + offsetof(GraphicsKey, binding_instance),
+                       reinterpret_cast<const uint8_t*>(&o) + offsetof(GraphicsKey, binding_instance),
+                       sizeof(GraphicsKey) - offsetof(GraphicsKey, binding_instance)) == 0;
+}
+// 4-way parallel word hash over the active bytes of GraphicsKey (skips always-zero attr[attr_count..15]).
+// Breaks the 41-iteration serial multiply chain into 4 independent lanes (~6x lower latency on Zen 3).
+// Only the in-memory table g_gfx_table uses it. Keys are zeroed before they are filled (padding too).
 uint64_t GraphicsKey::hash() const {
     static_assert(sizeof(GraphicsKey) % 8 == 0, "GraphicsKey is hashed in 8-byte words");
+    static_assert(offsetof(GraphicsKey, attr_count) == 72 && offsetof(GraphicsKey, attr) == 76 &&
+                  sizeof(KeyAttr) == 8 && offsetof(GraphicsKey, binding_instance) == 204 &&
+                  sizeof(GraphicsKey) == 328, "GraphicsKey layout");
     const uint8_t* p = reinterpret_cast<const uint8_t*>(this);
-    uint64_t h = 1469598103934665603ull;
-    for (size_t i = 0; i < sizeof *this; i += 8) {
-        uint64_t w;
-        std::memcpy(&w, p + i, 8);
-        h = (h ^ w) * 0x9e3779b97f4a7c15ull;
-        h ^= h >> 29;
+    constexpr uint64_t kM0 = 0x9e3779b97f4a7c15ull;
+    constexpr uint64_t kM1 = 0xbf58476d1ce4e5b9ull;
+    constexpr uint64_t kM2 = 0x94d049bb133111ebull;
+    constexpr uint64_t kM3 = 0xff51afd7ed558ccdull;
+    auto rd64 = [](const uint8_t* q) -> uint64_t { uint64_t w; std::memcpy(&w, q, 8); return w; };
+    auto rd32 = [](const uint8_t* q) -> uint64_t { uint32_t w; std::memcpy(&w, q, 4); return w; };
+    uint64_t h0 = (1469598103934665603ull ^ rd64(p + 0)) * kM0;
+    uint64_t h1 = (0x243f6a8885a308d3ull ^ rd64(p + 8)) * kM1;
+    uint64_t h2 = (0x13198a2e03707344ull ^ rd64(p + 16)) * kM2;
+    uint64_t h3 = (0xa4093822299f31d0ull ^ rd64(p + 24)) * kM3;
+    h0 = (h0 ^ rd64(p + 32)) * kM0;
+    h1 = (h1 ^ rd64(p + 40)) * kM1;
+    h2 = (h2 ^ rd64(p + 48)) * kM2;
+    h3 = (h3 ^ rd64(p + 56)) * kM3;
+    h0 = (h0 ^ rd64(p + 64)) * kM0;
+    h1 = (h1 ^ (rd32(p + 72) | (rd32(p + 324) << 32))) * kM1;
+    h2 = (h2 ^ rd64(p + 204)) * kM2;
+    h3 = (h3 ^ rd64(p + 212)) * kM3;
+    for (size_t off = 220; off < 316; off += 32) {
+        h0 = (h0 ^ rd64(p + off + 0)) * kM0;
+        h1 = (h1 ^ rd64(p + off + 8)) * kM1;
+        h2 = (h2 ^ rd64(p + off + 16)) * kM2;
+        h3 = (h3 ^ rd64(p + off + 24)) * kM3;
     }
+    h0 = (h0 ^ rd64(p + 316)) * kM0;
+    const uint32_t na = std::min<uint32_t>(attr_count, 16);
+    uint32_t i = 0;
+    for (; i + 4 <= na; i += 4) {
+        h0 = (h0 ^ rd64(p + 76 + i * 8)) * kM0;
+        h1 = (h1 ^ rd64(p + 76 + (i + 1) * 8)) * kM1;
+        h2 = (h2 ^ rd64(p + 76 + (i + 2) * 8)) * kM2;
+        h3 = (h3 ^ rd64(p + 76 + (i + 3) * 8)) * kM3;
+    }
+    for (; i < na; ++i) h0 = (h0 ^ rd64(p + 76 + i * 8)) * kM0;
+    uint64_t h = (h0 ^ (h0 >> 29)) + (h1 ^ (h1 >> 31)) + (h2 ^ (h2 >> 33)) + (h3 ^ (h3 >> 27));
+    h ^= h >> 33;
+    h *= kM3;
+    h ^= h >> 33;
     return h;
 }
 
@@ -710,7 +784,9 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             }
         }
     }
-    std::stable_sort(pl.bindings.begin(), pl.bindings.end(), [](const BindingDesc& a, const BindingDesc& b) { return a.set < b.set; });
+    std::stable_sort(pl.bindings.begin(), pl.bindings.end(), [](const BindingDesc& a, const BindingDesc& b) {
+        return a.set != b.set ? a.set < b.set : a.binding < b.binding;
+    });
     for (uint32_t s = 0; s < 5; ++s) { pl.set_begin[s] = 0; pl.set_end[s] = 0; }
     for (size_t i = 0; i < pl.bindings.size(); ) {
         const uint32_t s = pl.bindings[i].set;
@@ -723,6 +799,7 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         i = j;
     }
     std::vector<VkDescriptorSetLayoutBinding> lbs[4];
+    std::string set_sig[4];                            // per-set canonical signature (flags + bindings) for g_set_layouts
     std::string sig;                                   // the descriptors of the program, as bytes: the key of the shared layout
     for (int set = 0; set < 4; ++set) {
         for (uint32_t bi = pl.set_begin[set]; bi < pl.set_end[set]; ++bi) {
@@ -735,8 +812,9 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
             lbs[set].push_back(b);
             pl.has_set[set] = true;
             const uint32_t w[4] = {b.binding, static_cast<uint32_t>(b.descriptorType), b.descriptorCount, b.stageFlags};
-            sig.append(reinterpret_cast<const char*>(w), sizeof w);
+            set_sig[set].append(reinterpret_cast<const char*>(w), sizeof w);
         }
+        sig.append(set_sig[set]);
         sig.append("|", 1);
     }
     // set 0 pushed: every binding a single buffer, no more of them than the device pushes in one set
@@ -751,7 +829,10 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
                 NXLOG_I(kTag, "a program's uniform set (%zu bindings) is not pushed: more than the device's %u push descriptors, or not only buffers",
                         lbs[0].size(), push_descriptor_max());
         }
-        if (ok) sig.append("push0", 5);
+        if (ok) {
+            set_sig[0].append("push0", 5);
+            sig.append("push0", 5);
+        }
         // a uniform buffer rebind changes nothing outside set 0 unless another set reads a uniform block (a texture handle in one)
         bool ubo_only = ok;
         for (const BindingDesc& d : pl.bindings) {
@@ -791,13 +872,19 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
     if (sh == g_shared_layouts.end()) {
         SharedLayout nl;
         for (int set = 0; set < 4; ++set) {
-            VkDescriptorSetLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            if (set == 0 && pl.push_set0) ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
-            ci.bindingCount = static_cast<uint32_t>(lbs[set].size());
-            ci.pBindings = lbs[set].data();
-            if (vkCreateDescriptorSetLayout(vkdev(), &ci, nullptr, &nl.sets[set]) != VK_SUCCESS) {
-                NXLOG_E(kTag, "descriptor set layout %d failed", set);
-                return nullptr;
+            auto slit = g_set_layouts.find(set_sig[set]);
+            if (slit != g_set_layouts.end()) {
+                nl.sets[set] = slit->second;
+            } else {
+                VkDescriptorSetLayoutCreateInfo ci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+                if (set == 0 && pl.push_set0) ci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+                ci.bindingCount = static_cast<uint32_t>(lbs[set].size());
+                ci.pBindings = lbs[set].data();
+                if (vkCreateDescriptorSetLayout(vkdev(), &ci, nullptr, &nl.sets[set]) != VK_SUCCESS) {
+                    NXLOG_E(kTag, "descriptor set layout %d failed", set);
+                    return nullptr;
+                }
+                g_set_layouts.emplace(set_sig[set], nl.sets[set]);
             }
         }
         nl.sets[kPoolSet] = pool_layout;            // not owned (pool_sets_shutdown destroys it)
@@ -822,7 +909,8 @@ const ProgLayout* prog_layout(const ShaderInfo* const stages[6]) {
         const BindingDesc& d = pl.bindings[bi];
         const DescriptorBinding& b = d.shader->refl.bindings[d.index];
         pl.writes_storage |= (d.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && !(ssbo_ro_pass && !b.written)) ||
-                             d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                             d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                             d.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
         if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             pl.storage_img_bindings.push_back(static_cast<uint16_t>(bi));
         } else if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
@@ -1102,26 +1190,28 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     ensure_cache();
     const uint64_t h = key.hash();
-    GfxFastSlot& fast = g_gfx_fast[(h ^ (h >> 19)) & (kGfxFastSlots - 1)];
-    if (fast.pipe && fast.hash == h && fast.key == key) {
-        auto& hits = counters().pipeline_cache_hits;
-        hits.store(hits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        return fast.pipe;
-    }
-    auto& bucket = g_gfx[h];
-    for (auto& e : bucket)
-        if (e.first == key) {
-            auto& hits = counters().pipeline_cache_hits;
-            hits.store(hits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-            if (e.up && e.up->state.load(std::memory_order_acquire) != 0) gpl_take_upgrade(e.second, e.alt, e.up);
-            if (e.alt && gpl_ab_whole()) return e.alt;
-            if (!e.up && !e.alt && e.second) {
-                fast.hash = h;
-                fast.key = key;
-                fast.pipe = e.second;
+    if (!g_gfx_table.empty()) {
+        const size_t mask = g_gfx_table.size() - 1;
+        for (size_t i = static_cast<size_t>(h) & mask;; i = (i + 1) & mask) {
+            const GfxSlot& sl = g_gfx_table[i];
+            if (!sl.entry) break;
+            if (sl.hash == h && sl.entry->first == key) {
+                GfxEntry& e = *sl.entry;
+                auto& hits = counters().pipeline_cache_hits;
+                hits.store(hits.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+                if (e.settled) return e.second;
+                if (e.up && e.up->state.load(std::memory_order_acquire) != 0) gpl_take_upgrade(e.second, e.alt, e.up);
+                if (e.alt && gpl_ab_whole()) return e.alt;
+                if (!e.up && !e.alt && e.second) e.settled = true;
+                return e.second;
             }
-            return e.second;
         }
+    }
+    auto store_entry = [&](VkPipeline pipe, std::shared_ptr<PipeUpgrade> up) {
+        const bool settled = !up && pipe != VK_NULL_HANDLE;
+        g_gfx_entries.push_back({key, pipe, settled, VK_NULL_HANDLE, std::move(up), h});
+        gfx_table_insert(h, &g_gfx_entries.back());
+    };
     prewarm_init();
     VkPipeline pipe = VK_NULL_HANDLE;
     std::shared_ptr<PipeUpgrade> later;          // the key file's whole pipeline, still being built: it replaces the linked one
@@ -1133,7 +1223,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     if (prewarm_take(key, &pipe, [&] { return gpl_ready(key, layout); }, &later, (!prewarm_wait && gpl_frames_flowing()) ? &busy : nullptr)) {
         ++g_pipeline_count;
         g_gfx_keys.add(1);
-        bucket.push_back({key, pipe, VK_NULL_HANDLE, nullptr});
+        store_entry(pipe, nullptr);
         return pipe;
     }
     if (busy) return VK_NULL_HANDLE;             // nothing recorded: the next draw with this key asks again
@@ -1143,14 +1233,14 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
     if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
-    g_gfx_keys.add(1);                           // every path below adds one entry to the bucket
+    g_gfx_keys.add(1);                           // every path below adds one entry to the table
     if (pipe) {
         ++g_pipeline_count;
-        bucket.push_back({key, pipe, VK_NULL_HANDLE, up});
+        store_entry(pipe, std::move(up));
         return pipe;
     }
     if (pending) {                               // (rare) parts gone missing between the check and the link: skipped until the whole pipeline is in
-        bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
+        store_entry(VK_NULL_HANDLE, std::move(up));
         return VK_NULL_HANDLE;
     }
     NXFT("pipe.create");
@@ -1159,8 +1249,22 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         ++g_pipeline_count;
         g_built_at_draw.fetch_add(1, std::memory_order_relaxed);
     }
-    bucket.push_back({key, pipe, VK_NULL_HANDLE, up});   // up: the key file's build, when one is under way, replaces this one (same pipeline)
+    store_entry(pipe, std::move(up));            // up: the key file's build, when one is under way, replaces this one (same pipeline)
     return pipe;
+}
+
+bool graphics_pipeline_matches(const GraphicsKey& key, VkPipeline pipe) {
+    if (!pipe || g_gfx_table.empty()) return false;
+    const uint64_t h = key.hash();
+    const size_t mask = g_gfx_table.size() - 1;
+    for (size_t i = static_cast<size_t>(h) & mask;; i = (i + 1) & mask) {
+        const GfxSlot& sl = g_gfx_table[i];
+        if (!sl.entry) return false;
+        if (sl.hash == h && sl.entry->first == key) {
+            const GfxEntry& e = *sl.entry;
+            return pipe == e.second || (e.alt && pipe == e.alt);
+        }
+    }
 }
 
 // The compute shader with the samplers in `ints` reading integer images (nvn_spirv_patch.h); null when the rewrite is not possible.
@@ -2230,14 +2334,13 @@ void pipeline_shutdown() {
         g_comp_stats = CompStats{};
     }
     if (!g_cache_big || g_new_since_save.load() >= 300) save_cache();
-    for (auto& [h, bucket] : g_gfx)
-        for (auto& e : bucket) {
-            if (e.second) vkDestroyPipeline(d, e.second, nullptr);
-            if (e.alt) vkDestroyPipeline(d, e.alt, nullptr);
-            if (e.up && e.up->state.load() == 1 && e.up->pipe) vkDestroyPipeline(d, e.up->pipe, nullptr);     // built and never taken
-        }
-    g_gfx.clear();
-    for (GfxFastSlot& s : g_gfx_fast) s.pipe = VK_NULL_HANDLE;
+    for (auto& e : g_gfx_entries) {
+        if (e.second) vkDestroyPipeline(d, e.second, nullptr);
+        if (e.alt) vkDestroyPipeline(d, e.alt, nullptr);
+        if (e.up && e.up->state.load() == 1 && e.up->pipe) vkDestroyPipeline(d, e.up->pipe, nullptr);     // built and never taken
+    }
+    g_gfx_entries.clear();
+    g_gfx_table.clear();
     g_gfx_keys.sub(g_gfx_keys.get());
     gpl_shutdown();                              // the parts the pipelines were linked from
     for (auto& [k, p] : g_compute)
@@ -2254,10 +2357,12 @@ void pipeline_shutdown() {
     g_layouts.clear();
     for (auto& [k, l] : g_shared_layouts) {          // the handles in g_layouts were copies of these
         if (l.layout) vkDestroyPipelineLayout(d, l.layout, nullptr);
-        for (int set = 0; set < 4; ++set)            // kPoolSet's is pool_sets_shutdown's
-            if (l.sets[set]) vkDestroyDescriptorSetLayout(d, l.sets[set], nullptr);
     }
     g_shared_layouts.clear();
+    for (auto& [k, sl] : g_set_layouts) {            // individual set layouts (kPoolSet's is pool_sets_shutdown's)
+        if (sl) vkDestroyDescriptorSetLayout(d, sl, nullptr);
+    }
+    g_set_layouts.clear();
     pool_sets_shutdown();
     for (auto& [k, m] : g_modules)
         if (m) vkDestroyShaderModule(d, m, nullptr);

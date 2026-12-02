@@ -623,14 +623,18 @@ NXTEST(standin_first_skips_the_cache_entry) {
 NXTEST(standin_copy_equals_block_by_block) {
     if (!astctest::transcoder_or_skip()) return;
     no_cache();
-    struct Case { int target, w, h, depth, levels, format; };
+    struct Case { int target, w, h, depth, levels, format; bool bc1; };
     const Case cases[] = {
-        {NVN_TEXTURE_TARGET_2D, 4096, 4096, 1, 13, NVN_FORMAT_RGBA_ASTC_8x8_SRGB},
-        {NVN_TEXTURE_TARGET_2D, 1000, 600, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8},
-        {NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 3, 6, NVN_FORMAT_RGBA_ASTC_4x4},
-        {NVN_TEXTURE_TARGET_2D, 2048, 512, 1, 12, NVN_FORMAT_RGBA_ASTC_5x4_SRGB},
+        {NVN_TEXTURE_TARGET_2D, 4096, 4096, 1, 13, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, false},
+        {NVN_TEXTURE_TARGET_2D, 1000, 600, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8, false},
+        {NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 3, 6, NVN_FORMAT_RGBA_ASTC_4x4, false},
+        {NVN_TEXTURE_TARGET_2D, 2048, 512, 1, 12, NVN_FORMAT_RGBA_ASTC_5x4_SRGB, false},
+        {NVN_TEXTURE_TARGET_2D, 512, 512, 1, 1, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, false},
+        {NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 3, 6, NVN_FORMAT_RGBA_ASTC_4x4, true},
+        {NVN_TEXTURE_TARGET_2D, 512, 512, 1, 1, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, true},
     };
     for (const Case& c : cases) {
+        if (c.bc1 && !bc1_encoder_available()) continue;
         const TextureBuilderInfo info = make_info(c.target, c.w, c.h, c.depth, c.levels, c.format);
         Built bt;
         CHECK_MSG(begin_block_linear(bt, info), "layout");
@@ -641,7 +645,9 @@ NXTEST(standin_copy_equals_block_by_block) {
         TexCaps si;
         si.provisional = true;
         si.standin_first = true;
-        si.image_format = bt.L.fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
+        si.image_format = c.bc1 ? (bt.L.fmt->srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK)
+                                : (bt.L.fmt->srgb ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK);
+        const uint64_t bpb = c.bc1 ? 8u : 16u;
         PreparedTexture fast, slow;
         double ms_fast = 1e9, ms_slow = 1e9;
         for (int rep = 0; rep < 3; ++rep) {   // the best of three of each, alternating (the first call pays for fresh memory)
@@ -655,10 +661,12 @@ NXTEST(standin_copy_equals_block_by_block) {
             ms_slow = std::min(ms_slow, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
         config_set("nvn", "standin_copy", "1");
-        std::printf("texdata: stand-in %dx%d x%d, %d levels (%zu KB): %.2f ms copied, %.2f ms block by block\n", c.w, c.h, c.depth, c.levels,
-                    fast.data.size() >> 10, ms_fast, ms_slow);
+        std::printf("texdata: %s stand-in %dx%d x%d, %d levels (%zu KB): %.2f ms copied, %.2f ms block by block\n", c.bc1 ? "BC1" : "BC7", c.w, c.h, c.depth,
+                    c.levels, fast.data.size() >> 10, ms_fast, ms_slow);
         CHECK(fast.provisional);
         CHECK(slow.provisional);
+        CHECK_EQ(fast.format, si.image_format);
+        CHECK_EQ(fast.block_bytes, bpb);
         CHECK_EQ(fast.data.size(), slow.data.size());
         CHECK(fast.data == slow.data);
 
@@ -672,17 +680,19 @@ NXTEST(standin_copy_equals_block_by_block) {
             CHECK_MSG(prepare_texture(*bt.tex, cs, compact), compact.error);
             ms_compact = std::min(ms_compact, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
         }
-        std::printf("texdata: compact stand-in %dx%d: %zu KB in %.2f ms (whole: %zu KB)\n", c.w, c.h, compact.data.size() >> 10, ms_compact,
-                    fast.data.size() >> 10);
+        std::printf("texdata: compact %s stand-in %dx%d: %zu KB in %.2f ms (whole: %zu KB)\n", c.bc1 ? "BC1" : "BC7", c.w, c.h, compact.data.size() >> 10,
+                    ms_compact, fast.data.size() >> 10);
         CHECK(compact.provisional);
         CHECK(compact.compact);
+        CHECK_EQ(compact.format, si.image_format);
+        CHECK_EQ(compact.block_bytes, bpb);
         CHECK_EQ(compact.level.size(), fast.level.size());
         CHECK(compact.data.size() < fast.data.size());
         bool same = compact.level.size() == fast.level.size();
         for (size_t i = 0; same && i < fast.level.size(); ++i) {
             const PreparedLevel& f = fast.level[i];
             const PreparedLevel& k = compact.level[i];
-            const uint64_t row_bytes = static_cast<uint64_t>(f.row_blocks) * 16;
+            const uint64_t row_bytes = static_cast<uint64_t>(f.row_blocks) * bpb;
             const uint32_t bh = (f.height + 3) / 4;
             if (k.rows.empty()) {
                 same = k.size == f.size && std::memcmp(compact.data.data() + k.offset, fast.data.data() + f.offset, static_cast<size_t>(f.size)) == 0;
@@ -693,7 +703,7 @@ NXTEST(standin_copy_equals_block_by_block) {
                 for (uint32_t by = 0; same && by < bh; ++by) {
                     const uint64_t want = f.offset + (static_cast<uint64_t>(layer) * bh + by) * row_bytes;
                     const uint64_t got = k.rows[static_cast<size_t>(layer) * bh + by];
-                    same = got + row_bytes <= compact.data.size() && got % 16 == 0 &&
+                    same = got + row_bytes <= compact.data.size() && got % bpb == 0 &&
                            std::memcmp(compact.data.data() + got, fast.data.data() + want, static_cast<size_t>(row_bytes)) == 0;
                 }
         }

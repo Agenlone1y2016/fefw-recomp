@@ -17,6 +17,7 @@ using nxrt::nvn::be::gpu::ShadowKey;
 using nxrt::nvn::be::gpu::ShadowKeyHash;
 using nxrt::nvn::be::gpu::plan_shadow_dirty_spans;
 using nxrt::nvn::be::gpu::plan_shadow_evictions;
+using nxrt::nvn::be::gpu::shadow_allow_copy_fill;
 using nxrt::nvn::be::gpu::shadow_bytes_overlap;
 using nxrt::nvn::be::gpu::shadow_pages_overlap;
 using nxrt::nvn::be::gpu::shadow_range_servable;
@@ -200,4 +201,22 @@ NXTEST(eviction_picks_lru_unpinned_and_respects_cap) {
     // Request larger than entire cap -> returns false immediately with empty list.
     CHECK(!plan_shadow_evictions(live, 10 * kMiB, 12 * kMiB, items, evict));
     CHECK(evict.empty());
+}
+
+NXTEST(allow_copy_fill_skips_small_non_atomic_bindings) {
+    // Non-atomic bindings below threshold skip mirror_fill and g_shadows (zero-copy mirror binds only).
+    CHECK(!shadow_allow_copy_fill(200, kPg, false));
+    CHECK(!shadow_allow_copy_fill(kPg - 1, kPg, false));
+
+    // Bindings at or above threshold always allow copy-fill / shadowing.
+    CHECK(shadow_allow_copy_fill(kPg, kPg, false));
+    CHECK(shadow_allow_copy_fill(16 * kPg, kPg, false));
+
+    // Atomic bindings (e.g. exposure histograms) always allow copy-fill / shadowing regardless of size.
+    CHECK(shadow_allow_copy_fill(64, kPg, true));
+    CHECK(shadow_allow_copy_fill(200, kPg, true));
+
+    // Threshold 0 enables copy-fill / shadowing for every size.
+    CHECK(shadow_allow_copy_fill(1, 0, false));
+    CHECK(shadow_allow_copy_fill(200, 0, false));
 }

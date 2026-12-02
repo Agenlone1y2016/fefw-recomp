@@ -6,14 +6,17 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
+#include "nxrt/log.h"
 #include "test_framework.h"
 
 NXTEST_GROUP(soak)
@@ -228,4 +231,62 @@ NXTEST(diag_threads_dup_handles_survive_unregister) {
     nxrt::diag_threads_release(recs);
     CHECK(recs.empty());
     t.join();
+}
+
+NXTEST(budget_thread_cpu_reports_busy_worker) {
+    struct Capture {
+        std::mutex mu;
+        std::vector<std::string> lines;
+    } cap;
+    nxrt::log_set_sink(
+        [](nxrt::LogLevel, const char* line, void* user) {
+            auto* c = static_cast<Capture*>(user);
+            std::lock_guard<std::mutex> lk(c->mu);
+            c->lines.emplace_back(line);
+        },
+        &cap);
+    nxrt::config_set("diag", "hitch_log", "true");
+    nxrt::config_set("diag", "budget", "true");
+    nxrt::config_set("diag", "hitch_summary_s", "0.3");
+    nxrt::hitch_start();
+
+    std::atomic<bool> stop{false}, up{false};
+    std::thread worker([&] {
+        nxrt::diag_register_thread("budget-cpu-spin", nullptr);
+        up = true;
+        volatile uint64_t x = 0;
+        while (!stop) x += 1;
+        nxrt::diag_unregister_thread();
+    });
+    while (!up) std::this_thread::yield();
+
+    // Feed enough frames and wait past two summary intervals so both budget_report and thread_cpu_report emit.
+    for (int i = 0; i < 40; i++) {
+        nxrt::hitch_note_game_present();
+        nxrt::diag_frame_tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    stop = true;
+    worker.join();
+    nxrt::hitch_stop();
+    nxrt::log_flush();
+    nxrt::log_set_sink(nullptr, nullptr);
+    nxrt::config_set("diag", "hitch_summary_s", "10");
+
+    bool saw_render_budget = false;
+    bool saw_game_budget = false;
+    bool saw_worker_cpu = false;
+    {
+        std::lock_guard<std::mutex> lk(cap.mu);
+        for (const auto& l : cap.lines) {
+            if (l.find("budget:") == std::string::npos) continue;
+            if (l.find("render thread ms:") != std::string::npos) saw_render_budget = true;
+            if (l.find("game thread ms (") != std::string::npos) saw_game_budget = true;
+            if (l.find("cpu % of one core") != std::string::npos && l.find("budget-cpu-spin") != std::string::npos)
+                saw_worker_cpu = true;
+        }
+    }
+    CHECK(saw_render_budget);
+    CHECK(saw_game_budget);
+    CHECK(saw_worker_cpu);
 }

@@ -1394,7 +1394,11 @@ uint8_t astc_gpu_enabled_mask(bool wait) {
     if (v == 0 && counters_ready()) {
         if (wait) {
             std::lock_guard<std::mutex> lk(s.init_mu);
-            if (s.st.load() == 0 && !s.closed && counters_ready()) init_locked();
+            if (s.st.load() == 0 && !s.closed && counters_ready()) {
+                init_locked();
+                // Pre-warm astcenc + bc7e lookup tables off the render thread (~20 ms) so the first quick stand-in does not stall a frame.
+                if (!device().features().astc_ldr) a2b_init(nullptr);
+            }
         } else {
             // the render thread does not wait for the pipelines: a thread of its own builds them (unless a background job already is)
             static std::atomic<bool> started{false};

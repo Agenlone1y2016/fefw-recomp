@@ -630,11 +630,17 @@ BufRef resolve_buffer_imported(uint64_t gpu_address, uint64_t size) {
 namespace {
 struct RtPoolCache {
     struct Entry { uint64_t lo = 0, len = 0; MemoryPool* mp = nullptr; PoolGpu* pg = nullptr; };
-    static constexpr size_t kWays = 1024;   // one MiB of addresses each: a large pool fills many, and 64 left the busy ones evicting each other
+    struct alignas(64) Set { Entry w[2]; };
+    static constexpr size_t kSets = 2048;   // 64 KiB buckets, 2-way (1 cache line/set): avoids sub-MiB and stride collisions
     uint64_t gen = ~0ull;
-    Entry e[kWays];
+    Set s[kSets];
     void clear() { gen = ~0ull; }
+    static size_t index(uint64_t addr) {
+        const uint64_t p = addr >> 16;
+        return static_cast<size_t>((p ^ (p >> 11) ^ (p >> 22)) & (kSets - 1));
+    }
 };
+static_assert(sizeof(RtPoolCache::Set) == 64, "RtPoolCache::Set fits one 64-byte cache line");
 RtPoolCache g_rt_pool_cache;
 uint64_t g_pool_resolves = 0, g_pool_resolve_misses = 0;   // render thread: replay_stats (pool_resolve_counts)
 
@@ -645,12 +651,18 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
     MemoryPool* mp_hit = nullptr;
     PoolGpu* pg = nullptr;
     const uint64_t cur_gen = pool_gen();
-    RtPoolCache::Entry& slot = g_rt_pool_cache.e[(gpu_address >> 20) & (RtPoolCache::kWays - 1)];
+    RtPoolCache::Set& set = g_rt_pool_cache.s[RtPoolCache::index(gpu_address)];
     ++g_pool_resolves;
-    if (g_rt_pool_cache.gen == cur_gen && gpu_address - slot.lo < slot.len && slot.pg) {
-        mp_hit = slot.mp;
-        pg = slot.pg;
-    } else {
+    if (g_rt_pool_cache.gen == cur_gen) {
+        if (gpu_address - set.w[0].lo < set.w[0].len && set.w[0].pg) {
+            mp_hit = set.w[0].mp;
+            pg = set.w[0].pg;
+        } else if (gpu_address - set.w[1].lo < set.w[1].len && set.w[1].pg) {
+            mp_hit = set.w[1].mp;
+            pg = set.w[1].pg;
+        }
+    }
+    if (!pg) {
         ++g_pool_resolve_misses;
         const PoolHit hit = pool_lookup(gpu_address);
         mp_hit = hit.pool;
@@ -673,10 +685,11 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
             pg = mp_hit->gpu;
             if (pg && !pg->failed) {
                 if (g_rt_pool_cache.gen != cur_gen) {
-                    for (auto& x : g_rt_pool_cache.e) x = RtPoolCache::Entry();
+                    std::memset(g_rt_pool_cache.s, 0, sizeof g_rt_pool_cache.s);
                     g_rt_pool_cache.gen = cur_gen;
                 }
-                slot = {mp_hit->gpu_base, mp_hit->size, mp_hit, pg};
+                set.w[1] = set.w[0];
+                set.w[0] = {mp_hit->gpu_base, mp_hit->size, mp_hit, pg};
             }
         }
     }
@@ -1037,7 +1050,10 @@ void probe_wine_section() {
         VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &imp};
         mai.allocationSize = probe_size;
         mai.memoryTypeIndex = ty;
-        if (vkAllocateMemory(dev.device(), &mai, nullptr, &out_mem) != VK_SUCCESS) { out_mem = VK_NULL_HANDLE; return false; }
+        {
+            gfx::ScopedQuietVkAllocFailure quiet;
+            if (vkAllocateMemory(dev.device(), &mai, nullptr, &out_mem) != VK_SUCCESS) { out_mem = VK_NULL_HANDLE; return false; }
+        }
         return vkBindBufferMemory(dev.device(), out_buf, out_mem, 0) == VK_SUCCESS;
     };
 
@@ -1869,7 +1885,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use, bool* from_mir
     if (from_mirror) *from_mirror = false;
     // Fast lock-free check: if a held compute shadow covers [gpu_address, +size), serve it directly from VRAM
     // (even when pool_mirror is off) so draws don't force a PCIe copy-back or read stale host bytes.
-    if (size && out_any()) {
+    if (size && out_has_shadows()) {
         const VkDeviceSize align = (use == kReadUniform)
             ? device().properties().limits.minUniformBufferOffsetAlignment
             : (use == kReadStorage ? device().properties().limits.minStorageBufferOffsetAlignment
@@ -1958,7 +1974,7 @@ BufRef resolve_read(uint64_t gpu_address, uint64_t size, int use, bool* from_mir
     return out;
 }
 
-MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
+MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size, bool allocate) {
     MirrorSpan s;
     if (!g_mirror_on || !size) return s;
     MemoryPool* mp = nullptr;
@@ -1968,15 +1984,18 @@ MirrorSpan mirror_span(uint64_t gpu_address, uint64_t size) {
     if (!out.ok || !pg) return s;
     const uint64_t first = poff / kPageBytes, last = (poff + size - 1) / kPageBytes;
     if (last - first + 1 > kMaxBindPages) return s;
-    Mirror* m = mirror_for(pg, mp);
+    Mirror* m = allocate ? mirror_for(pg, mp) : (pg->mirror && !pg->mirror->watch_only ? pg->mirror : nullptr);
     if (!m || last >= m->npages) return s;
     const uint64_t chunk_pages = kChunkBytes / kPageBytes;
     if (first / chunk_pages != last / chunk_pages) return s;
-    const VkBuffer cb = mirror_chunk(*m, first);
+    const size_t ci = static_cast<size_t>(first / chunk_pages);
+    const VkBuffer cb = allocate ? mirror_chunk(*m, first)
+                                 : (ci < m->chunks.size() ? m->chunks[ci].buffer : VK_NULL_HANDLE);
     if (!cb) return s;
     s.buf = cb;
     s.offset = poff - (first / chunk_pages) * kChunkBytes;
     s.valid = range_valid(*m, first, last - first + 1) || (out_lazy() && new_servable(*m, first, last));
+    if (!allocate && s.valid) m->chunk_last_ms[ci] = g_mirror_clock_ms;
     s.avail = std::min<uint64_t>(kChunkBytes, m->pool_bytes - (first / chunk_pages) * kChunkBytes) - s.offset;
     return s;
 }
@@ -2400,7 +2419,11 @@ void mirror_begin_submit(Frame& f, bool on) {
             if (!g_copy_tmp.empty()) {
                 ++g_hotcopy_subs;
                 if (!barrier_done) {
-                    memory_barrier(f.cb);      // earlier GPU writes into the pools, and draws still reading the mirrors, come first
+                    // Earlier GPU writes into the pools, and draws still reading the mirrors, come before COPY.
+                    scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_COPY_BIT,
+                                   VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
                     barrier_done = true;
                 }
                 for (size_t i = 0; i < g_copy_tmp.size();) {
@@ -2464,7 +2487,11 @@ void mirror_begin_submit(Frame& f, bool on) {
         else m.in_want_list = false;
         if (g_copy_tmp.empty()) continue;
         if (!barrier_done) {
-            memory_barrier(f.cb);      // earlier GPU writes into the pools, and draws still reading the mirrors, come first
+            // Earlier GPU writes into the pools, and draws still reading the mirrors, come before COPY.
+            scoped_barrier(f.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           VK_ACCESS_2_MEMORY_WRITE_BIT,
+                           VK_PIPELINE_STAGE_2_COPY_BIT,
+                           VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
             barrier_done = true;
         }
         // the source is the pool's own buffer: the copy reads what the CPU and earlier GPU work left in the pages. The runs are in pool
@@ -2486,7 +2513,7 @@ void mirror_begin_submit(Frame& f, bool on) {
         b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
         b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
         VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.memoryBarrierCount = 1;
         di.pMemoryBarriers = &b;
