@@ -37,7 +37,8 @@ _TIME = re.compile(r"^\[\s*(\d+\.\d+)\s")
 _SUMMARY = re.compile(r" frames in ([\d.]+) s: mean ([\d.]+) fps, 1% low ([\d.]+) fps, worst [\d.]+ ms")
 _CLOCK = re.compile(r"game clock: .*?\(target (\d+) fps")
 _SETTING = re.compile(r"fefw: gameplay at (\d+)")
-_VERSION = re.compile(r"\d+\.\d+\.\d+")
+_VERSION = re.compile(r"(\d+\.\d+\.\d+)(?:-([0-9A-Za-z][0-9A-Za-z-]*(?:\.[0-9A-Za-z-]+)*))?")
+_GIT_DESCRIBE_TAIL = re.compile(r"(?:(?:^|-)\d+-g[0-9a-fA-F]{4,})?(?:-dirty)?$")
 _GPU = re.compile(r"(?:gfx: device ready: |\bGPU: )([^\n]{1,128}?)(?: \(vendor |, queue family )")
 _VENDOR_ID = re.compile(r"(?:gfx: device ready: |\bGPU: )[^\n]{1,160}?\(vendor 0x([0-9a-fA-F]+)")
 _PRESENT = re.compile(r"gfx: swapchain \d+x\d+,[^\n]*?present mode (\w+)")
@@ -71,7 +72,12 @@ def classify_gpu_vendor(vendor_id: int | None, gpu_name: str) -> str:
 def normalize_version(build_id: str, fallback: str = "") -> str:
     m = _VERSION.search(build_id) or _VERSION.search(fallback)
     if m:
-        return m[0]
+        core, pre = m.group(1), m.group(2)
+        if pre:
+            pre = "" if pre == "dirty" else _GIT_DESCRIBE_TAIL.sub("", pre).rstrip(".-")
+            if pre:
+                return f"{core}-{pre}"
+        return core
     cleaned = build_id.strip() or fallback.strip()
     return cleaned or "unknown"
 

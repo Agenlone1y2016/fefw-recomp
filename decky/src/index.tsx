@@ -26,6 +26,7 @@ import { shownSettings } from "./settings";
 import { GameExitTracker } from "./shortcuts";
 import { SleepKeeper, SleepStatus, SteamSettings } from "./sleep";
 import {
+  applyPrerelease,
   applySendReports,
   bootstrapStore,
   busyText,
@@ -140,7 +141,7 @@ function Content({ sleep }: { sleep: () => SleepStatus }) {
   };
 
   // what the panel was most likely opened for goes first: a job and how it ended, an update, or what stands in the way
-  const attention = !!(job || result || error || busy || status?.problem || plugin || pluginFailed || update?.newer || rebuildNeeded);
+  const attention = !!(job || result || error || busy || status?.problem || plugin || pluginFailed || update?.newer || update?.downgrade || rebuildNeeded);
 
   return (
     <>
@@ -181,8 +182,16 @@ function Content({ sleep }: { sleep: () => SleepStatus }) {
                 </>
               )}
               {pluginFailed && <Note text={NOT_ASKED} />}
-              {update?.newer && (
-                <Button label={`Update to ${update.latest?.version}`} onClick={() => void startJob("update")} disabled={!!busy || checking} />
+              {(update?.newer || update?.downgrade) && (
+                <Button
+                  label={
+                    update.downgrade && !update.newer
+                      ? `Return to stable (${update.latest?.version})`
+                      : `Update to ${update.latest?.version}${update.latest?.prerelease ? " (Pre-release)" : ""}`
+                  }
+                  onClick={() => void startJob("update")}
+                  disabled={!!busy || checking || saving}
+                />
               )}
               {rebuildNeeded && (
                 <>
@@ -245,8 +254,19 @@ function Content({ sleep }: { sleep: () => SleepStatus }) {
         </PanelSection>
       )}
       <PanelSection>
-        {!job && update && !update.newer && !rebuildNeeded && <Note text="You have the latest version." />}
-        {!job && <Button label={checking ? "Checking" : "Check for updates"} onClick={() => void runCheck()} disabled={checking || !state.install_dir} />}
+        {!job && typeof status?.prerelease_channel === "boolean" && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Receive pre-release builds"
+              description="Off by default. Includes GitHub pre-releases (beta / RC builds). Turn off anytime to return to stable."
+              checked={status.prerelease_channel}
+              disabled={saving || checking}
+              onChange={(on: boolean) => void applyPrerelease(on)}
+            />
+          </PanelSectionRow>
+        )}
+        {!job && update && !update.newer && !update.downgrade && !rebuildNeeded && <Note text="You have the latest version." />}
+        {!job && <Button label={checking ? "Checking" : "Check for updates"} onClick={() => void runCheck()} disabled={checking || saving || !state.install_dir} />}
         {tabsPatchActive && !!status?.steam_shortcuts?.length && (
           <Note text="All settings and updates are also on the game's Steam page under Setup, Settings, and About." />
         )}

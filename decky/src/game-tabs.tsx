@@ -16,6 +16,7 @@ import { ProgressTrack, progressText } from "./progress-bar";
 import { partitionedSettings, type SettingGroup } from "./settings";
 import type { SleepStatus } from "./sleep";
 import {
+  applyPrerelease,
   applySendReports,
   applySetting,
   busyText,
@@ -211,14 +212,24 @@ export function SetupTab({ sleep }: { sleep: () => SleepStatus }) {
           {busy && <Field label="Busy" description={busy} bottomSeparator="standard" />}
           {result && <Field label="Last action" description={result.message} bottomSeparator="standard" />}
           {error && <Field label="Error" description={error} bottomSeparator="standard" />}
-          {update?.newer && (
+          {(update?.newer || update?.downgrade) && (
             <Field
-              label={`Update available: ${update.latest?.version ?? ""}`}
-              description="Downloads and installs the newer release, then rebuilds the game if needed."
+              label={
+                update.downgrade && !update.newer
+                  ? `Return to stable: ${update.latest?.version ?? ""}`
+                  : `Update available: ${update.latest?.version ?? ""}${update.latest?.prerelease ? " (Pre-release)" : ""}`
+              }
+              description={
+                update.downgrade && !update.newer
+                  ? "Downloads and installs the latest stable release, then rebuilds the game if needed."
+                  : "Downloads and installs the newer release, then rebuilds the game if needed."
+              }
               bottomSeparator="standard"
             >
               <DialogButton onClick={() => void startJob("update")} disabled={!!busy || checking}>
-                {`Update to ${update.latest?.version ?? ""}`}
+                {update.downgrade && !update.newer
+                  ? `Return to stable (${update.latest?.version ?? ""})`
+                  : `Update to ${update.latest?.version ?? ""}`}
               </DialogButton>
             </Field>
           )}
@@ -367,7 +378,7 @@ export function SettingsTab({ sleep }: { sleep: () => SleepStatus }) {
 }
 
 export function AboutTab({ sleep }: { sleep: () => SleepStatus }) {
-  const { state, checking, pluginFailed } = useStore();
+  const { state, checking, saving, pluginFailed } = useStore();
 
   if (!state) {
     return (
@@ -392,14 +403,26 @@ export function AboutTab({ sleep }: { sleep: () => SleepStatus }) {
           {result && <Field label="Last action" description={result.message} bottomSeparator="standard" />}
           {error && <Field label="Error" description={error} bottomSeparator="standard" />}
           {busy && <Field label="Busy" description={busy} bottomSeparator="standard" />}
-          {update?.newer ? (
+          {update?.newer || update?.downgrade ? (
             <Field
-              label={`Version ${update.latest?.version ?? ""} is available`}
-              description={update.latest?.notes ? update.latest.notes.slice(0, 320) : "A newer release is available."}
+              label={
+                update.downgrade && !update.newer
+                  ? `Stable version ${update.latest?.version ?? ""} is available`
+                  : `Version ${update.latest?.version ?? ""} is available${update.latest?.prerelease ? " (Pre-release)" : ""}`
+              }
+              description={
+                update.latest?.notes
+                  ? update.latest.notes.slice(0, 320)
+                  : update.downgrade && !update.newer
+                    ? "Switch back from this pre-release to the latest stable release."
+                    : "A newer release is available."
+              }
               bottomSeparator="standard"
             >
-              <DialogButton onClick={() => void startJob("update")} disabled={!!busy || !!job || checking}>
-                {`Update to ${update.latest?.version ?? ""}`}
+              <DialogButton onClick={() => void startJob("update")} disabled={!!busy || !!job || checking || saving}>
+                {update.downgrade && !update.newer
+                  ? `Return to stable (${update.latest?.version ?? ""})`
+                  : `Update to ${update.latest?.version ?? ""}`}
               </DialogButton>
             </Field>
           ) : (
@@ -408,17 +431,27 @@ export function AboutTab({ sleep }: { sleep: () => SleepStatus }) {
               description={update ? "You have the latest version." : "Check GitHub for a newer release."}
               bottomSeparator="standard"
             >
-              <DialogButton onClick={() => void runCheck()} disabled={checking || !!job || !state.install_dir}>
+              <DialogButton onClick={() => void runCheck()} disabled={checking || saving || !!job || !state.install_dir}>
                 {checking ? "Checking..." : "Check for updates"}
               </DialogButton>
             </Field>
           )}
-          {update?.newer && (
+          {(update?.newer || update?.downgrade) && (
             <Field label="Refresh" bottomSeparator="standard">
-              <DialogButton onClick={() => void runCheck()} disabled={checking || !!job || !state.install_dir}>
+              <DialogButton onClick={() => void runCheck()} disabled={checking || saving || !!job || !state.install_dir}>
                 {checking ? "Checking..." : "Check for updates"}
               </DialogButton>
             </Field>
+          )}
+          {typeof status?.prerelease_channel === "boolean" && (
+            <ToggleField
+              label="Receive pre-release builds"
+              description="Off by default. Opt in to GitHub pre-releases (beta / RC builds) for early testing. Turn off anytime to return to the latest stable release."
+              checked={status.prerelease_channel}
+              disabled={saving || checking || !!job}
+              onChange={(on: boolean) => void applyPrerelease(on)}
+              bottomSeparator="standard"
+            />
           )}
           {plugin && (
             <Field

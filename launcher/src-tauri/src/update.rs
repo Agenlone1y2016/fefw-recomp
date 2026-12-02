@@ -36,6 +36,24 @@ const TAR: &str = if cfg!(windows) { "tar.exe" } else { "tar" };
 /// The launcher's working folder inside the install folder: downloads, the unpacked package, the previous version's files.
 const WORK: &str = "update";
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    #[default]
+    Stable,
+    Prerelease,
+}
+
+impl Channel {
+    pub fn from_prerelease(enabled: bool) -> Self {
+        if enabled {
+            Self::Prerelease
+        } else {
+            Self::Stable
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Release {
     pub version: String,
@@ -47,6 +65,9 @@ pub struct Release {
     pub size: u64,
     /// lowercase hex; empty when GitHub lists no digest (the update then refuses to install)
     pub sha256: String,
+    /// true when GitHub marks this release as a pre-release
+    #[serde(default)]
+    pub prerelease: bool,
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -54,6 +75,8 @@ pub struct Check {
     pub current: String,
     pub latest: Option<Release>,
     pub newer: bool,
+    /// true when on a pre-release build with the channel set back to stable, offering a return to the latest stable release
+    pub downgrade: bool,
     /// false when the launcher runs in a checkout of the repository (updates come from git there)
     pub package: bool,
 }
@@ -81,11 +104,106 @@ pub struct Shared {
     pub cancel: AtomicBool,
 }
 
-/// "v1.2.3" or "1.2.3-x" -> (1, 2, 3)
-pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreId {
+    Num(u64),
+    Text(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (PreId::Num(a), PreId::Num(b)) => a.cmp(b),
+            (PreId::Num(_), PreId::Text(_)) => Ordering::Less,
+            (PreId::Text(_), PreId::Num(_)) => Ordering::Greater,
+            (PreId::Text(a), PreId::Text(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parsed SemVer version with optional pre-release identifiers (0.6.1-beta.2 < 0.6.1-beta.10 < 0.6.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<PreId>,
+}
+
+impl Version {
+    pub fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        (self.major, self.minor, self.patch).cmp(&(other.major, other.minor, other.patch)).then_with(|| {
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            }
+        })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parses "v1.2.3", "1.10", "0.6.1-beta.2", or "0.6.1-rc.1+build" into a SemVer Version.
+pub fn parse_version(s: &str) -> Option<Version> {
     let s = s.trim().trim_start_matches(['v', 'V']);
-    let mut it = s.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u64>().ok());
-    Some((it.next()??, it.next().flatten().unwrap_or(0), it.next().flatten().unwrap_or(0)))
+    let s = s.split('+').next().unwrap_or("");
+    let (core, pre_str) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let parse_num = |p: &str| -> Option<u64> {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u64>().ok()
+    };
+    let major = parse_num(parts.next()?)?;
+    let minor = match parts.next() {
+        Some(p) => parse_num(p)?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => parse_num(p)?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut pre = Vec::new();
+    if let Some(p) = pre_str {
+        for seg in p.split('.') {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                pre.push(PreId::Num(seg.parse::<u64>().ok()?));
+            } else {
+                pre.push(PreId::Text(seg.to_string()));
+            }
+        }
+    }
+    Some(Version { major, minor, patch, pre })
 }
 
 fn system_tool(name: &str) -> PathBuf {
@@ -124,10 +242,51 @@ fn validate_asset_url(url: &str, repo: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The latest published release of REPO and its package for this platform. A release without one (Linux, while only the Windows
-/// zip is published) comes back with an empty asset: it can be shown, not installed.
-pub fn latest() -> Result<Release, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+fn parse_release_json(v: &serde_json::Value) -> Release {
+    let tag = v["tag_name"].as_str().unwrap_or_default();
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let assets = v["assets"].as_array().cloned().unwrap_or_default();
+    let none = serde_json::Value::Null;
+    let zip = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("fefw-recomp-") && n.ends_with(PACKAGE.0))).unwrap_or(&none);
+    let digest = zip["digest"].as_str().unwrap_or_default();
+    Release {
+        name: v["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(tag).to_string(),
+        notes: v["body"].as_str().unwrap_or_default().replace("\r\n", "\n"),
+        page: v["html_url"].as_str().unwrap_or_default().to_string(),
+        asset_name: zip["name"].as_str().unwrap_or_default().to_string(),
+        asset_url: zip["browser_download_url"].as_str().unwrap_or_default().to_string(),
+        size: zip["size"].as_u64().unwrap_or(0),
+        sha256: digest.strip_prefix("sha256:").unwrap_or("").to_ascii_lowercase(),
+        prerelease: v["prerelease"].as_bool().unwrap_or(false),
+        version,
+    }
+}
+
+fn select_release_from_list(list: &[serde_json::Value], channel: Channel, by_tag: bool) -> Result<Release, String> {
+    let candidates: Vec<Release> = list
+        .iter()
+        .filter(|v| !v["draft"].as_bool().unwrap_or(false))
+        .filter(|v| channel == Channel::Prerelease || !v["prerelease"].as_bool().unwrap_or(false))
+        .map(parse_release_json)
+        .collect();
+    if candidates.is_empty() {
+        return Err("No published releases were found.".into());
+    }
+    if by_tag {
+        return Ok(candidates[0].clone());
+    }
+    let mut best: Option<(Version, &Release)> = None;
+    for rel in &candidates {
+        if let Some(ver) = parse_version(&rel.version) {
+            if best.as_ref().is_none_or(|(b, _)| ver > *b) {
+                best = Some((ver, rel));
+            }
+        }
+    }
+    Ok(best.map(|(_, r)| r.clone()).unwrap_or_else(|| candidates[0].clone()))
+}
+
+fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
     let out = curl()
         .args([
             "--proto",
@@ -141,7 +300,7 @@ pub fn latest() -> Result<Release, String> {
             "30",
             "--header",
             "Accept: application/vnd.github+json",
-            &url,
+            url,
         ])
         .stdin(Stdio::null())
         .output()
@@ -149,32 +308,46 @@ pub fn latest() -> Result<Release, String> {
     if !out.status.success() {
         return Err(format!("Could not reach GitHub: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("GitHub sent an unexpected answer: {e}"))?;
-    let tag = v["tag_name"].as_str().unwrap_or_default();
-    let version = tag.trim_start_matches(['v', 'V']).to_string();
-    let assets = v["assets"].as_array().cloned().unwrap_or_default();
-    let none = serde_json::Value::Null;
-    let zip = assets.iter().find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("fefw-recomp-") && n.ends_with(PACKAGE.0))).unwrap_or(&none);
-    let digest = zip["digest"].as_str().unwrap_or_default();
-    Ok(Release {
-        name: v["name"].as_str().filter(|s| !s.is_empty()).unwrap_or(tag).to_string(),
-        notes: v["body"].as_str().unwrap_or_default().replace("\r\n", "\n"),
-        page: v["html_url"].as_str().unwrap_or_default().to_string(),
-        asset_name: zip["name"].as_str().unwrap_or_default().to_string(),
-        asset_url: zip["browser_download_url"].as_str().unwrap_or_default().to_string(),
-        size: zip["size"].as_u64().unwrap_or(0),
-        sha256: digest.strip_prefix("sha256:").unwrap_or("").to_ascii_lowercase(),
-        version,
-    })
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("GitHub sent an unexpected answer: {e}"))
 }
 
-pub fn check(current: &str, package: bool) -> Result<Check, String> {
-    let rel = latest()?;
-    let newer = match BUILD_ID {
-        Some(_) => !rel.version.is_empty() && rel.version != current.trim_start_matches(['v', 'V']),
-        None => matches!((parse_version(&rel.version), parse_version(current)), (Some(a), Some(b)) if a > b),
+/// The latest published release of REPO for `channel` and its package for this platform. A release without one (Linux, while only
+/// the Windows zip is published) comes back with an empty asset: it can be shown, not installed.
+pub fn latest(channel: Channel) -> Result<Release, String> {
+    match channel {
+        Channel::Stable => {
+            let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+            let v = fetch_json(&url)?;
+            Ok(parse_release_json(&v))
+        }
+        Channel::Prerelease => {
+            let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=10");
+            let v = fetch_json(&url)?;
+            let list = v.as_array().ok_or_else(|| "GitHub sent an unexpected answer: expected a list of releases.".to_string())?;
+            select_release_from_list(list, channel, BUILD_ID.is_some())
+        }
+    }
+}
+
+fn check_against(current: &str, rel: Release, channel: Channel, package: bool, by_tag: bool) -> Check {
+    let (newer, downgrade) = if by_tag {
+        (!rel.version.is_empty() && rel.version != current.trim_start_matches(['v', 'V']), false)
+    } else {
+        match (parse_version(&rel.version), parse_version(current)) {
+            (Some(a), Some(b)) => {
+                let is_newer = a > b;
+                let is_downgrade = channel == Channel::Stable && !rel.prerelease && b.is_prerelease() && a <= b;
+                (is_newer, is_downgrade)
+            }
+            _ => (false, false),
+        }
     };
-    Ok(Check { current: current.to_string(), latest: Some(rel), newer, package })
+    Check { current: current.to_string(), latest: Some(rel), newer, downgrade, package }
+}
+
+pub fn check(current: &str, channel: Channel, package: bool) -> Result<Check, String> {
+    let rel = latest(channel)?;
+    Ok(check_against(current, rel, channel, package, BUILD_ID.is_some()))
 }
 
 pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
@@ -670,11 +843,67 @@ mod tests {
 
     #[test]
     fn versions() {
-        assert_eq!(parse_version("v0.1.2"), Some((0, 1, 2)));
-        assert_eq!(parse_version("1.10"), Some((1, 10, 0)));
-        assert_eq!(parse_version("0.2.0-rc1"), Some((0, 2, 0)));
-        assert!(parse_version("0.1.10") > parse_version("0.1.9"));
+        let v = |s: &str| parse_version(s).expect(s);
+        assert_eq!(v("v0.1.2"), Version { major: 0, minor: 1, patch: 2, pre: vec![] });
+        assert_eq!(v("1.10"), Version { major: 1, minor: 10, patch: 0, pre: vec![] });
+        assert_eq!(v("0.2.0-rc1"), Version { major: 0, minor: 2, patch: 0, pre: vec![PreId::Text("rc1".into())] });
+        assert!(v("0.1.10") > v("0.1.9"));
+        assert!(v("0.6.1-beta.1") > v("0.6.0"));
+        assert!(v("0.6.1-beta.2") > v("0.6.1-beta.1"));
+        assert!(v("0.6.1-beta.10") > v("0.6.1-beta.2"));
+        assert!(v("0.6.1-rc.1") > v("0.6.1-beta.10"));
+        assert!(v("0.6.1") > v("0.6.1-rc.1"));
+        assert_eq!(v("0.6.1+build.42"), v("0.6.1"));
+        assert!(v("0.6.1-beta.1").is_prerelease());
+        assert!(!v("0.6.1").is_prerelease());
         assert_eq!(parse_version("dev"), None);
+        assert_eq!(parse_version("0.6.1-"), None);
+        assert_eq!(parse_version("0.6.1-beta..1"), None);
+        assert_eq!(parse_version("1.2.3.4"), None);
+    }
+
+    #[test]
+    fn prerelease_selection_and_rollback() {
+        let releases = vec![
+            serde_json::json!({"tag_name": "v0.6.2-beta.1", "draft": true, "prerelease": true, "assets": []}),
+            serde_json::json!({"tag_name": "v0.6.1-beta.2", "draft": false, "prerelease": true, "assets": []}),
+            serde_json::json!({"tag_name": "v0.6.1-beta.1", "draft": false, "prerelease": true, "assets": []}),
+            serde_json::json!({"tag_name": "v0.6.0", "draft": false, "prerelease": false, "assets": []}),
+        ];
+        // Pre-release channel skips drafts and picks highest SemVer.
+        let pre = select_release_from_list(&releases, Channel::Prerelease, false).unwrap();
+        assert_eq!(pre.version, "0.6.1-beta.2");
+        assert!(pre.prerelease);
+        // Stable channel ignores pre-releases.
+        let stable = select_release_from_list(&releases, Channel::Stable, false).unwrap();
+        assert_eq!(stable.version, "0.6.0");
+        assert!(!stable.prerelease);
+
+        // Beta tester on 0.6.1-beta.1 gets 0.6.1-beta.2 on Prerelease channel.
+        let c = check_against("0.6.1-beta.1", pre.clone(), Channel::Prerelease, true, false);
+        assert!(c.newer && !c.downgrade);
+
+        // Beta tester switching back to Stable while on 0.6.1-beta.1 gets a return-to-stable offer for 0.6.0.
+        let c = check_against("0.6.1-beta.1", stable.clone(), Channel::Stable, true, false);
+        assert!(!c.newer && c.downgrade);
+
+        // Once final 0.6.1 ships, a beta tester on 0.6.1-beta.2 graduates forward on either channel.
+        let final_rel = Release { version: "0.6.1".into(), prerelease: false, ..Default::default() };
+        let with_final = vec![
+            serde_json::json!({"tag_name": "v0.6.1-beta.2", "draft": false, "prerelease": true, "assets": []}),
+            serde_json::json!({"tag_name": "v0.6.1", "draft": false, "prerelease": false, "assets": []}),
+        ];
+        let picked = select_release_from_list(&with_final, Channel::Prerelease, false).unwrap();
+        assert_eq!(picked.version, "0.6.1");
+        assert!(!picked.prerelease);
+        let c = check_against("0.6.1-beta.2", final_rel.clone(), Channel::Stable, true, false);
+        assert!(c.newer && !c.downgrade);
+        let c = check_against("0.6.1-beta.2", final_rel, Channel::Prerelease, true, false);
+        assert!(c.newer && !c.downgrade);
+
+        // Stable user on 0.6.0 with Stable channel sees neither newer nor downgrade.
+        let c = check_against("0.6.0", stable, Channel::Stable, true, false);
+        assert!(!c.newer && !c.downgrade);
     }
 
     fn tmp(name: &str) -> PathBuf {
@@ -777,7 +1006,7 @@ mod tests {
     #[ignore]
     fn update_end_to_end() {
         let install = PathBuf::from(std::env::var("FEFW_UPDATE_TEST_DIR").expect("FEFW_UPDATE_TEST_DIR"));
-        let rel = latest().expect("latest");
+        let rel = latest(Channel::Stable).expect("latest");
         println!("latest {} {} {} sha256 {}", rel.version, rel.asset_name, rel.size, rel.sha256);
         let shared = Shared::default();
         let emit = |s: Status| {

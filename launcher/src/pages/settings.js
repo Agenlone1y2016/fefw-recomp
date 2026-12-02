@@ -1,6 +1,7 @@
 import { api, esc, icon, refreshIcons, toast, errText } from '../util.js';
 import { t } from '../i18n.js';
 import { fileDetail } from '../rusttext.js';
+import { checkNow } from '../update.js';
 
 /*
  * Settings schema. Every key is described in runtime/docs/CONFIG.md.
@@ -324,6 +325,7 @@ const TABS = [
         fields: [
           { id: 'minimize_on_play', type: 'toggle', label: 'settings.minimizeOnPlay.label', sec: '', key: 'minimize_on_play', def: '0' },
           { id: 'check_updates', type: 'toggle', label: 'settings.checkUpdates.label', sec: '', key: 'check_updates', def: '1', hint: 'settings.checkUpdates.hint' },
+          { id: 'prerelease_channel', type: 'toggle', label: 'settings.prereleaseChannel.label', sec: '', key: 'prerelease_channel', def: '0', hint: 'settings.prereleaseChannel.hint' },
           { id: 'send_reports', type: 'toggle', label: 'settings.sendReports.label', sec: '', key: 'send_reports', def: '0', hint: 'settings.sendReports.hint' },
         ],
       },
@@ -410,6 +412,7 @@ export async function render(el, ctx) {
       jobs: String(cfg.jobs || 0),
       minimize_on_play: cfg.minimize_on_play ? '1' : '0',
       check_updates: cfg.skip_update_check ? '0' : '1',
+      prerelease_channel: cfg.prerelease_channel ? '1' : '0',
       send_reports: cfg.send_reports ? '1' : '0',
       runner: cfg.runner || '',
       lsfg: cfg.lsfg ? '1' : '0',
@@ -1103,7 +1106,7 @@ export async function render(el, ctx) {
       for (const [sec, key, value] of WRITE[f.type](f, model[f.id])) {
         if (f.file === 'config') {
           if (key === 'check_updates') cfgNew.skip_update_check = value !== '1';
-          else if (['minimize_on_play', 'send_reports', 'lsfg', 'lsfg_performance'].includes(key)) cfgNew[key] = value === '1';
+          else if (['minimize_on_play', 'prerelease_channel', 'send_reports', 'lsfg', 'lsfg_performance'].includes(key)) cfgNew[key] = value === '1';
           else if (key === 'jobs') cfgNew.jobs = parseInt(value, 10) || 0;
           else if (key === 'lsfg_multiplier') cfgNew.lsfg_multiplier = clamp(parseInt(value, 10) || 2, 2, 4);
           else if (key === 'lsfg_flow_scale') cfgNew.lsfg_flow_scale = String(value);
@@ -1116,7 +1119,10 @@ export async function render(el, ctx) {
     }
     try {
       if (edits.length) await api('write_settings', { edits });
-      if (JSON.stringify(cfgNew) !== JSON.stringify(cfg)) await api('save_config', { config: cfgNew });
+      if (JSON.stringify(cfgNew) !== JSON.stringify(cfg)) {
+        await api('save_config', { config: cfgNew });
+        if (cfgNew.prerelease_channel !== cfg.prerelease_channel) checkNow({ clear: true });
+      }
       toast(t('common.settingsSaved'), 'ok');
       // the Steam shortcut carries some launcher settings (LSFG-VK): say when it no longer matches them
       if (IS_LINUX) {

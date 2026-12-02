@@ -1,0 +1,140 @@
+# Builds a lightweight ad-hoc fefw_rt.dll + fefw_rt.pdb test package from any branch or PR without cutting a full release.
+# Run manually from Actions (or `gh workflow run test-runtime.yml --ref <branch> -f label=issue-315`) to attach a small (~5-6 MiB)
+# drop-in test zip to a GitHub issue while keeping the matching PDB archive for crash symbolization.
+name: Test Runtime DLL
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Short label for the zip name (e.g. issue-315-astc; empty uses branch name)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-rt:
+    runs-on: windows-2022
+    env:
+      # keep with linux-release.yml
+      LLVM_VERSION: 23.1.5
+      LLVM_SHA256: b2be33385ddc86e83511417a060de927ae8b09d1f3017cc3cdce5c73cd5029d7
+      NX_JOBS: 4
+      FEFW_UPDATE_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: LLVM cache
+        id: llvm
+        uses: actions/cache@v4
+        with:
+          path: work/toolchain/llvm
+          key: llvm-${{ env.LLVM_VERSION }}-x86_64-pc-windows-msvc
+
+      - name: LLVM ${{ env.LLVM_VERSION }} (clang-cl)
+        if: steps.llvm.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p work/toolchain/llvm
+          cd work/toolchain
+          curl -fsSL -o llvm.tar.zst "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/clang%2Bllvm-$LLVM_VERSION-x86_64-pc-windows-msvc.tar.zst"
+          echo "$LLVM_SHA256  llvm.tar.zst" | sha256sum -c --quiet
+          zstd -dc --long=31 llvm.tar.zst | tar -xf - -C llvm --strip-components=1 --wildcards '*/bin/*' '*/lib/clang/*'
+          rm llvm.tar.zst
+
+      - name: Toolchain paths
+        run: |
+          $bin = (Resolve-Path work\toolchain\llvm\bin).Path
+          & "$bin\clang-cl.exe" --version
+          "NX_LLVM_BIN=$bin" >> $env:GITHUB_ENV
+
+      - name: Texture transcoder sources
+        run: pwsh -File tools\textures\scripts\fetch_third_party.ps1
+
+      - name: sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: NASM (dav1d assembly)
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            $ver = '2.16.03'
+            $sha = '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
+            $url = "https://www.nasm.us/pub/nasm/releasebuilds/$ver/win64/nasm-$ver-win64.zip"
+            $root = Join-Path (Get-Location) 'work\toolchain\nasm'
+            $zip = Join-Path $root "nasm-$ver-win64.zip"
+            New-Item -ItemType Directory -Force $root | Out-Null
+            curl.exe -fsSL --retry 3 -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "failed to download $url" }
+            $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($got -ne $sha) { throw "nasm SHA-256 mismatch: expected $sha, got $got" }
+            Expand-Archive -Force -Path $zip -DestinationPath $root
+            $dir = Join-Path $root "nasm-$ver"
+            if (-not (Test-Path "$dir\nasm.exe")) { throw "nasm.exe not found in $dir" }
+            $dir >> $env:GITHUB_PATH
+            $env:PATH = "$dir;$env:PATH"
+          }
+          nasm -v
+
+      - name: Runtime (fefw_rt.dll)
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: pwsh -File game-build\scripts\build_fefw.ps1 -Target fefw_rt -BuildDir build\rtdll -CMakeArgs "-DFEFW_RT_DLL=ON -DNXRT_DAV1D_ASM=ON"
+
+      - name: Pack test zip and symbols
+        id: pack
+        env:
+          INPUT_LABEL: ${{ inputs.label }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $label = if ($env:INPUT_LABEL.Trim()) { $env:INPUT_LABEL.Trim() } else { $env:REF_NAME }
+          $json = python tools\pack_test_rt.py `
+            --build-dir game-build\fefw\build\rtdll `
+            --label "$label" `
+            --out work\test-builds `
+            --llvm-bin "$env:NX_LLVM_BIN" `
+            --json
+          if ($LASTEXITCODE) { throw 'pack_test_rt.py failed' }
+          $info = $json | ConvertFrom-Json
+          "tester_zip=$($info.tester_zip)" >> $env:GITHUB_OUTPUT
+          "symbols_zip=$($info.symbols_zip)" >> $env:GITHUB_OUTPUT
+          "stem=$($info.stem)" >> $env:GITHUB_OUTPUT
+          "build_id=$($info.build_id)" >> $env:GITHUB_OUTPUT
+          "dll_sha256=$($info.dll_sha256)" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.stem }}
+          path: ${{ steps.pack.outputs.tester_zip }}
+          compression-level: 0
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pack.outputs.stem }}-symbols
+          path: ${{ steps.pack.outputs.symbols_zip }}
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Summary
+        shell: bash
+        env:
+          STEM: ${{ steps.pack.outputs.stem }}
+          BUILD_ID: ${{ steps.pack.outputs.build_id }}
+          DLL_SHA256: ${{ steps.pack.outputs.dll_sha256 }}
+        run: |
+          {
+            echo "### Ad-hoc test build: \`$STEM\`"
+            echo ""
+            echo "- **Build ID:** \`$BUILD_ID\`"
+            echo "- **\`fefw_rt.dll\` SHA-256:** \`$DLL_SHA256\`"
+            echo "- **Tester package:** artifact \`$STEM\` (~5-6 MiB; can be attached directly to a GitHub issue comment)"
+            echo "- **Crash symbols:** artifact \`$STEM-symbols\` (unpack and pass \`--symbols\` to \`tools/symbolize.py\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
