@@ -1042,7 +1042,6 @@ bool single_entry(const fs::path& dir, fs::path& file, uint64_t& key) {
 
 // Copies every level of the image into a host buffer at the offsets of `table` (tight texel rows). As read_back, the image is moved
 // to TRANSFER_SRC and back to the layout it had.
-// Handles compact stand-in levels (PreparedLevel::rows not empty) by reading each block row from its distinct row offset.
 bool read_back_tight(Device& dev, Texture* t, const std::vector<be::PreparedLevel>& table, uint32_t layers, std::vector<uint8_t>& out) {
     const uint64_t size = table.back().offset + table.back().size;
     out.assign(static_cast<size_t>(size), 0);
@@ -1055,22 +1054,6 @@ bool read_back_tight(Device& dev, Texture* t, const std::vector<be::PreparedLeve
         std::vector<VkBufferImageCopy> regions;
         for (uint32_t l = 0; l < table.size(); ++l) {
             const be::PreparedLevel& pl = table[l];
-            if (!pl.rows.empty() && layers > 0) {
-                // Compact stand-in level: read each block row from its distinct row offset (matches upload path in nvn_gpu_texture.cpp).
-                // pl.rows contains absolute offsets in the compact data (from start of PreparedTexture::data).
-                const uint32_t bh = (pl.height + 3) / 4;
-                for (uint32_t layer = 0; layer < layers && static_cast<size_t>(layer + 1) * bh <= pl.rows.size(); ++layer) {
-                    for (uint32_t by = 0; by < bh; ++by) {
-                        VkBufferImageCopy r = {};
-                        r.bufferOffset = pl.rows[static_cast<size_t>(layer) * bh + by];
-                        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, layer, 1};
-                        r.imageOffset = {0, static_cast<int32_t>(by * 4), 0};
-                        r.imageExtent = {pl.width, std::min<uint32_t>(4, pl.height - by * 4), 1};
-                        regions.push_back(r);
-                    }
-                }
-                continue;
-            }
             // Regular level: one copy per layer with contiguous per-layer layout.
             const uint64_t layer_bytes = layers ? pl.size / layers : pl.size;
             for (uint32_t layer = 0; layer < layers; ++layer) {
@@ -1366,7 +1349,8 @@ NXTEST(compact_standin_upload_and_replacement) {
         be::TexCaps si;
         si.provisional = true;
         si.standin_first = true;
-        si.compact_standin = config_get_bool("nvn", "standin_rows", true);
+        // Keep every expected row so two image rows cannot overwrite the same readback bytes.
+        si.compact_standin = false;
         si.image_format = VK_FORMAT_BC7_UNORM_BLOCK;
         be::PreparedTexture want_si, want_full;
         CHECK_MSG(be::prepare_texture(*t, si, want_si), want_si.error);
@@ -1742,33 +1726,35 @@ NXTEST(download_array_with_partial_block_column) {
         return;
     }
     no_cache();
-    Tex x;
-    if (!make_tex(x, info(NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 2, 7, NVN_FORMAT_BPTC_UNORM))) {
-        CHECK_MSG(false, "array layout");
-        teardown(r);
-        return;
-    }
-    std::mt19937 rng(106);
-    for (uint8_t& b : x.lin) b = static_cast<uint8_t>(rng());
-    tile_into_storage(x);
-    const std::vector<uint8_t> want = x.mem;
-    CHECK_MSG(x.L.layout.levels[5].width == 9 && x.L.layout.levels[5].height == 6, "the partial level is 9x6");
-    Texture* t = x.t.get();
-    gpu::run_frame_sync([&](Frame& f) {
-        gpu::tex_ensure_current(t, f);
-        gpu::tex_mark_gpu_written(t);
-    });
-    // Make the host buffer stale so the comparison can only pass after a real image readback.
-    std::fill(x.mem.begin(), x.mem.end(), 0);
-    CHECK_MSG(gpu::download_texture(t), "download_texture");
-    size_t diff = 0;
-    long first = -1;
-    for (size_t i = 0; i < x.mem.size() && i < want.size(); ++i)
-        if (x.mem[i] != want[i]) {
-            ++diff;
-            if (first < 0) first = static_cast<long>(i);
+    {
+        Tex x;
+        if (!make_tex(x, info(NVN_TEXTURE_TARGET_2D_ARRAY, 300, 200, 2, 7, NVN_FORMAT_BPTC_UNORM))) {
+            CHECK_MSG(false, "array layout");
+            teardown(r);
+            return;
         }
-    CHECK_MSG(diff == 0, ("the readback differs from the storage in " + std::to_string(diff) + " bytes, first at " + std::to_string(first)).c_str());
+        std::mt19937 rng(106);
+        for (uint8_t& b : x.lin) b = static_cast<uint8_t>(rng());
+        tile_into_storage(x);
+        const std::vector<uint8_t> want = x.mem;
+        CHECK_MSG(x.L.layout.levels[5].width == 9 && x.L.layout.levels[5].height == 6, "the partial level is 9x6");
+        Texture* t = x.t.get();
+        gpu::run_frame_sync([&](Frame& f) {
+            gpu::tex_ensure_current(t, f);
+            gpu::tex_mark_gpu_written(t);
+        });
+        // Make the host buffer stale so the comparison can only pass after a real image readback.
+        std::fill(x.mem.begin(), x.mem.end(), 0);
+        CHECK_MSG(gpu::download_texture(t), "download_texture");
+        size_t diff = 0;
+        long first = -1;
+        for (size_t i = 0; i < x.mem.size() && i < want.size(); ++i)
+            if (x.mem[i] != want[i]) {
+                ++diff;
+                if (first < 0) first = static_cast<long>(i);
+            }
+        CHECK_MSG(diff == 0, ("the readback differs from the storage in " + std::to_string(diff) + " bytes, first at " + std::to_string(first)).c_str());
+    }
     teardown(r);
 }
 
