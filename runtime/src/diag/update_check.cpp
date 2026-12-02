@@ -121,22 +121,101 @@ void run() {
     s.found = latest;
 }
 
-// "v1.2.3" or "1.2.3-x" -> {1, 2, 3}; false without a leading number
-bool parse_version(std::string_view s, uint64_t (&out)[3]) {
-    while (!s.empty() && (s.front() == ' ' || s.front() == 'v' || s.front() == 'V')) s.remove_prefix(1);
-    out[0] = out[1] = out[2] = 0;
+struct ParsedVersion {
+    uint64_t core[3] = {0, 0, 0};
+    std::string_view pre;  // empty when not a pre-release
+};
+
+// "v1.2.3", "1.10", or "0.6.1-beta.2+meta" -> core + optional pre-release; false when invalid.
+bool parse_version(std::string_view s, ParsedVersion* out) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+    while (!s.empty() && (s.front() == 'v' || s.front() == 'V')) s.remove_prefix(1);
+    if (const size_t plus = s.find('+'); plus != std::string_view::npos) s = s.substr(0, plus);
+    std::string_view core = s;
+    std::string_view pre;
+    if (const size_t dash = s.find('-'); dash != std::string_view::npos) {
+        core = s.substr(0, dash);
+        pre = s.substr(dash + 1);
+        if (pre.empty()) return false;
+    }
+    out->core[0] = out->core[1] = out->core[2] = 0;
+    out->pre = pre;
+    size_t pos = 0;
     for (int part = 0; part < 3; ++part) {
-        size_t n = 0;
-        while (n < s.size() && s[n] >= '0' && s[n] <= '9') {
-            if (out[part] > 1000000000u) return false;
-            out[part] = out[part] * 10 + static_cast<uint64_t>(s[n++] - '0');
+        const size_t dot = core.find('.', pos);
+        const std::string_view seg = dot == std::string_view::npos ? core.substr(pos) : core.substr(pos, dot - pos);
+        if (seg.empty()) return false;
+        uint64_t val = 0;
+        for (const char c : seg) {
+            if (c < '0' || c > '9') return false;
+            if (val > 1000000000u) return false;
+            val = val * 10 + static_cast<uint64_t>(c - '0');
         }
-        if (!n) return part > 0;
-        const size_t dot = s.find('.');
+        out->core[part] = val;
         if (dot == std::string_view::npos) break;
-        s.remove_prefix(dot + 1);
+        pos = dot + 1;
+        if (part == 2) return false;  // more than 3 dot-separated core numbers
+    }
+    if (!pre.empty()) {
+        size_t p = 0;
+        for (;;) {
+            const size_t dot = pre.find('.', p);
+            const std::string_view seg = dot == std::string_view::npos ? pre.substr(p) : pre.substr(p, dot - p);
+            if (seg.empty()) return false;
+            for (const char c : seg) {
+                const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-';
+                if (!ok) return false;
+            }
+            if (dot == std::string_view::npos) break;
+            p = dot + 1;
+        }
     }
     return true;
+}
+
+bool parse_all_digits(std::string_view s, uint64_t* out) {
+    if (s.empty()) return false;
+    uint64_t v = 0;
+    for (const char c : s) {
+        if (c < '0' || c > '9') return false;
+        if (v > (UINT64_MAX - 9) / 10) return false;
+        v = v * 10 + static_cast<uint64_t>(c - '0');
+    }
+    *out = v;
+    return true;
+}
+
+// SemVer 2.0.0 pre-release ordering: <0 if a < b, 0 if equal, >0 if a > b.
+int compare_prerelease(std::string_view a, std::string_view b) {
+    if (a.empty() && b.empty()) return 0;
+    if (a.empty()) return 1;   // stable > pre-release
+    if (b.empty()) return -1;
+    size_t pa = 0, pb = 0;
+    while (pa < a.size() && pb < b.size()) {
+        const size_t da = a.find('.', pa);
+        const size_t db = b.find('.', pb);
+        const std::string_view sa = da == std::string_view::npos ? a.substr(pa) : a.substr(pa, da - pa);
+        const std::string_view sb = db == std::string_view::npos ? b.substr(pb) : b.substr(pb, db - pb);
+        uint64_t na = 0, nb = 0;
+        const bool a_num = parse_all_digits(sa, &na);
+        const bool b_num = parse_all_digits(sb, &nb);
+        if (a_num && b_num) {
+            if (na != nb) return na < nb ? -1 : 1;
+        } else if (a_num != b_num) {
+            return a_num ? -1 : 1;  // numeric identifiers always have lower precedence than non-numeric
+        } else {
+            const int c = sa.compare(sb);
+            if (c != 0) return c < 0 ? -1 : 1;
+        }
+        if (da == std::string_view::npos || db == std::string_view::npos) {
+            if (da == std::string_view::npos && db == std::string_view::npos) return 0;
+            return da == std::string_view::npos ? -1 : 1;  // more fields has higher precedence
+        }
+        pa = da + 1;
+        pb = db + 1;
+    }
+    return 0;
 }
 
 std::string_view without_v(std::string_view s) {
@@ -187,11 +266,11 @@ std::string release_version(std::string_view json) {
 
 bool is_newer(std::string_view latest, std::string_view current, bool by_tag) {
     if (by_tag) return !latest.empty() && without_v(latest) != without_v(current);
-    uint64_t a[3], b[3];
-    if (!parse_version(latest, a) || !parse_version(current, b)) return false;
+    ParsedVersion a, b;
+    if (!parse_version(latest, &a) || !parse_version(current, &b)) return false;
     for (int i = 0; i < 3; ++i)
-        if (a[i] != b[i]) return a[i] > b[i];
-    return false;
+        if (a.core[i] != b.core[i]) return a.core[i] > b.core[i];
+    return compare_prerelease(a.pre, b.pre) > 0;
 }
 
 }  // namespace nxrt::update

@@ -61,6 +61,7 @@ pub enum Command {
     },
     ModsDownload(String),
     SetSendReports(String),
+    SetPrerelease(String),
     ReportRun(String),
 }
 
@@ -91,6 +92,7 @@ pub fn command(args: &[String]) -> Option<Command> {
         "--mods-detail" => Some(Command::ModsDetail { source: value(i), id: value2(i) }),
         "--mods-download" => Some(Command::ModsDownload(value(i))),
         "--set-send-reports" => Some(Command::SetSendReports(value(i))),
+        "--set-prerelease" => Some(Command::SetPrerelease(value(i))),
         "--report-run" => Some(Command::ReportRun(value(i))),
         _ => None,
     })
@@ -100,7 +102,7 @@ pub fn command(args: &[String]) -> Option<Command> {
 pub fn run(cmd: Command) -> i32 {
     let result = saved_config().and_then(|cfg| match cmd {
         Command::Status => Ok(status(&cfg)),
-        Command::CheckUpdate => check_update(),
+        Command::CheckUpdate => check_update(&cfg),
         Command::Update => run_update(&cfg),
         Command::Rebuild => rebuild(&cfg),
         Command::Settings => list_settings(&cfg),
@@ -119,6 +121,7 @@ pub fn run(cmd: Command) -> i32 {
         Command::ModsDetail { source, id } => mods_detail(&source, &id),
         Command::ModsDownload(payload_json) => mods_download(&cfg, &payload_json),
         Command::SetSendReports(enabled) => set_send_reports(cfg, &enabled),
+        Command::SetPrerelease(enabled) => set_prerelease(cfg, &enabled),
         Command::ReportRun(started_s) => report_run(&cfg, &started_s),
     });
     let end = result.unwrap_or_else(|message| json!({ "state": "error", "message": message }));
@@ -312,12 +315,14 @@ fn status(cfg: &Config) -> Value {
         "rebuild_reason": reason,
         "steam_shortcuts": shortcuts,
         "send_reports": cfg.send_reports,
+        "prerelease_channel": cfg.prerelease_channel,
     })
 }
 
-fn check_update() -> Result<Value, String> {
-    let c = update::check(&crate::current_version(conf("version")), crate::package_tools().is_some())?;
-    Ok(json!({ "state": "done", "current": c.current, "newer": c.newer, "package": c.package, "latest": c.latest }))
+fn check_update(cfg: &Config) -> Result<Value, String> {
+    let channel = update::Channel::from_prerelease(cfg.prerelease_channel);
+    let c = update::check(&crate::current_version(conf("version")), channel, crate::package_tools().is_some())?;
+    Ok(json!({ "state": "done", "current": c.current, "newer": c.newer, "downgrade": c.downgrade, "package": c.package, "latest": c.latest }))
 }
 
 fn run_update(cfg: &Config) -> Result<Value, String> {
@@ -329,8 +334,9 @@ fn run_update(cfg: &Config) -> Result<Value, String> {
     let dirs = install_dirs(cfg);
     idle(&dirs)?;
     let game_dir = crate::repo_of(cfg).map(|r| crate::game_dir_of(cfg, &r)).unwrap_or_else(|| install.clone());
-    let check = update::check(&crate::current_version(conf("version")), true)?;
-    let release = check.latest.filter(|_| check.newer);
+    let channel = update::Channel::from_prerelease(cfg.prerelease_channel);
+    let check = update::check(&crate::current_version(conf("version")), channel, true)?;
+    let release = check.latest.filter(|_| check.newer || check.downgrade);
     let Some(release) = release else {
         // an earlier update may still wait for its rebuild
         let (rebuild, reason) = update::rebuild_needed(&install, &game_dir);
@@ -754,6 +760,18 @@ fn set_send_reports(mut cfg: Config, enabled: &str) -> Result<Value, String> {
     )
 }
 
+/// Saves the opt-in pre-release update channel preference in launcher.json.
+fn set_prerelease(mut cfg: Config, enabled: &str) -> Result<Value, String> {
+    let on = parse_bool_flag(enabled, "--set-prerelease needs <on|off>.")?;
+    cfg.prerelease_channel = on;
+    write_config(&config_dir()?.join("launcher.json"), &cfg)?;
+    Ok(json!({
+        "state": "done",
+        "prerelease_channel": on,
+        "message": if on { "Pre-release channel enabled." } else { "Switched back to stable release channel." },
+    }))
+}
+
 /// Fallback freshness window when a caller (such as a reloaded Decky plugin) did not observe the game's start time.
 const UNKNOWN_START_WINDOW: Duration = Duration::from_secs(120);
 
@@ -973,6 +991,7 @@ mod tests {
         );
         assert_eq!(command(&args(&["--mods-download", r#"{"item":{},"file":{}}"#])), Some(Command::ModsDownload(r#"{"item":{},"file":{}}"#.into())));
         assert_eq!(command(&args(&["--set-send-reports", "on"])), Some(Command::SetSendReports("on".into())));
+        assert_eq!(command(&args(&["--set-prerelease", "on"])), Some(Command::SetPrerelease("on".into())));
         assert_eq!(command(&args(&["--report-run", "1700000000"])), Some(Command::ReportRun("1700000000".into())));
         assert_eq!(command(&args(&["--report-run"])), Some(Command::ReportRun(String::new())));
         assert_eq!(parse_bool_flag("on", "err"), Ok(true));
@@ -1154,12 +1173,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("fefw-headless-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let path = d.join("nested").join("launcher.json");
-        let cfg = Config { dump_dir: "/dump".into(), send_reports: true, reports_prompted: true, ..Default::default() };
+        let cfg = Config { dump_dir: "/dump".into(), send_reports: true, reports_prompted: true, prerelease_channel: true, ..Default::default() };
         write_config(&path, &cfg).unwrap();
         let read = read_config(&path).unwrap();
         assert_eq!(read.dump_dir, "/dump");
         assert!(read.send_reports);
         assert!(read.reports_prompted);
+        assert!(read.prerelease_channel);
         let _ = fs::remove_dir_all(&d);
 
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_500);

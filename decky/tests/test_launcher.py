@@ -875,6 +875,32 @@ class Reports(Case):
         # Failed save leaves the in-memory preference unchanged.
         self.assertIs(self.controller.status["send_reports"], True)
 
+    async def test_set_prerelease_updates_status_rechecks_and_handles_errors(self):
+        status_off = dict(STATUS, prerelease_channel=False)
+        beta_check = {"state": "done", "newer": True, "downgrade": False, "latest": {"version": "1.1.0-beta.1", "prerelease": True}}
+        await self.ready(
+            status=[["end", status_off]],
+            set_prerelease=[["end", {"state": "done", "prerelease_channel": True, "message": "Enabled."}]],
+            check_update=[["end", beta_check]],
+        )
+        self.assertIs(self.controller.status["prerelease_channel"], False)
+
+        await self.controller.set_prerelease(True)
+        self.assertIs(self.controller.status["prerelease_channel"], True)
+        self.assertEqual(self.controller.update["latest"]["version"], "1.1.0-beta.1")
+        self.assertEqual(
+            [(r["argument"], r["extra"]) for r in self.runs() if r["argument"] == "--set-prerelease"],
+            [("--set-prerelease", ["on"])],
+        )
+
+        self.write_plan(
+            status=[["end", status_off]],
+            set_prerelease=[["end", {"state": "error", "message": "Disk full."}]],
+        )
+        with self.assertRaisesRegex(fl.LauncherError, "Disk full"):
+            await self.controller.set_prerelease(False)
+        self.assertIs(self.controller.status["prerelease_channel"], True)
+
     async def test_report_run_skips_older_launchers_and_checks_disk_when_supported(self):
         # Older launcher without send_reports in --status must never be called with --report-run.
         await self.ready(report_run=[["end", {"state": "done", "sent": True, "trigger": "crash"}]])

@@ -95,6 +95,13 @@ class Plugin:
             self.controller.error = str(e)
         return self._answer()
 
+    async def set_prerelease(self, enabled: bool):
+        try:
+            await self.controller.set_prerelease(bool(enabled))
+        except fefw_launcher.LauncherError as e:
+            self.controller.error = str(e)
+        return self._answer()
+
     async def report_run(self, started_at: int = 0):
         result = await self.controller.report_run(started_at)
         if result.get("sent"):

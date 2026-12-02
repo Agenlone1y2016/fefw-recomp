@@ -56,6 +56,8 @@ struct Config {
     minimize_on_play: bool,
     /// do not ask GitHub for a newer release when the launcher starts
     skip_update_check: bool,
+    /// opt-in: check GitHub pre-releases (beta / RC builds) in addition to stable releases
+    prerelease_channel: bool,
     /// opt-in: send anonymized crash/performance logs after a run when an issue is detected
     send_reports: bool,
     /// whether the one-time opt-in prompt for issue reports has already been answered
@@ -1121,8 +1123,9 @@ fn current_version(own: String) -> String {
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<update::Check, String> {
     let current = current_version(app.package_info().version.to_string());
+    let channel = update::Channel::from_prerelease(load_config(&app).prerelease_channel);
     let package = package_tools().is_some();
-    tauri::async_runtime::spawn_blocking(move || update::check(&current, package)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || update::check(&current, channel, package)).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

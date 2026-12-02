@@ -27,3 +27,4 @@ export async function checkNow() {
 }
 
 export const available = () => !!(upd.check && upd.check.package && upd.check.newer && upd.check.latest);
+export const downgradeAvailable = () => !!(upd.check && upd.check.package && !upd.check.newer && upd.check.downgrade && upd.check.latest);
