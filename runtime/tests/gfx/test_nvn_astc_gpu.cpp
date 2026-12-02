@@ -406,6 +406,28 @@ NXTEST(rate_tracker_separates_bc1_and_bc7) {
         CHECK(1e6 / tr.rate_now(AstcKind::Bc7, 1.0) > 100.0);    // BC7 estimate stays slow
         CHECK(1e6 / tr.rate_now(AstcKind::Bc1, 1.0) < 5.0);      // BC1 estimate stays fast
         CHECK_EQ(tr.cache_speed(1.0, cache_rate), 2);            // slow BC7 turns disk caching on despite fast BC1
+        // Once BC7 hands back to the CPU, active_mask excludes BC7 so remaining fast BC1 reports fast (1) and probes stop targeting BC7 (#315)
+        const uint8_t bc1_active = static_cast<uint8_t>(nxrt::nvn::be::gpu::kAstcKindAll & ~nxrt::nvn::be::gpu::astc_kind_bit(AstcKind::Bc7));
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, false, bc1_active), 1);
+        CHECK_EQ(tr.cached_kind_mask(1.0, cache_rate, false, bc1_active), static_cast<uint8_t>(0));
+        CHECK(!tr.holds_cached(AstcKind::Bc7, 1.0, cache_rate, false, bc1_active));
+    }
+    {   // Steam Deck (RADV VANGOGH, Wine + integrated AMD GPU): BC1 ~2 ms/M texel, BC7 ~15-28 ms/M texel stays on GPU under default handoff (#315)
+        using nxrt::nvn::be::gpu::astc_gpu_default_handoff_ms;
+        CHECK(std::abs(astc_gpu_default_handoff_ms(true, true) - 60.0) < 1e-6);
+        CHECK(std::abs(astc_gpu_default_handoff_ms(false, false) - 25.0) < 1e-6);
+        CHECK(std::abs(astc_gpu_default_handoff_ms(true, false) - 25.0) < 1e-6);
+        CHECK(std::abs(astc_gpu_default_handoff_ms(false, true) - 25.0) < 1e-6);
+        AstcRateTracker tr;
+        const double deck_limit = astc_gpu_default_handoff_ms(true, true);
+        bool off = false;
+        uint64_t t = sec;
+        for (int i = 0; i < 400; ++i, t += sec / 10) {
+            const bool is_bc7 = (i % 3 == 0);
+            off = off || tr.record(is_bc7 ? AstcKind::Bc7 : AstcKind::Bc1, rate(is_bc7 ? 28.0 : 2.0), 1.0, deck_limit, t, hold, true);
+        }
+        CHECK(!off);
+        CHECK_EQ(tr.cache_speed(1.0, cache_rate, true), 2);      // stays cached (BC7 slower than kCacheRate)
     }
     {   // Fast GPU with both BC1 and BC7: never hands off, cache speed reports fast
         AstcRateTracker tr;
@@ -802,6 +824,69 @@ NXTEST(queued_texture_demoted_before_pump_is_dropped) {
             gpu::counters().presents.fetch_add(1);
             gpu::run_frame_sync([&](Frame& f) { gpu::astc_gpu_pump(f); });
             CHECK(!t->cpu_dirty.load());
+        } else {
+            CHECK(false);
+        }
+    }
+    teardown(r);
+}
+
+// ---- 6: top mip dropped (drop == 1, as with [gfx] texture_detail = half): GPU-encoded blocks reach the drop-1 cache and serve drop-1 loads ----
+NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
+    if (!astctest::transcoder_or_skip()) return;
+    Rig r;
+    if (!bring_up(r, true)) {
+        CHECK(false);
+        return;
+    }
+    if (gpu_path(r)) {
+        Tex a, b;
+        std::vector<std::vector<uint8_t>> expect;
+        if (make_tex(a, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(a, valid_blocks(8, 8, true, 13, false), expect) &&
+            make_tex(b, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB)) {
+            b.lin = a.lin;
+            b.mem = a.mem;
+            b.t->mem = b.mem.data();
+            // Create a's image, demote it once to drop == 1 (256x256, 9 levels — matching texture_detail = half), clear the cache dir,
+            // then force a fresh GPU upload at drop == 1 so only the drop-1 entry is written.
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+            bool demoted = false;
+            gpu::run_frame_sync([&](Frame& f) { demoted = gpu::tex_demote_for_test(a.t.get(), f); });
+            CHECK(demoted);
+            CHECK_EQ(gpu::tex_level_drop(a.t.get()), 1u);
+            // Flush any initial full-detail write, then wipe cache_dir so we prove the drop-1 upload writes its own cache file.
+            for (int i = 0; i < 20; ++i) {
+                gpu::run_frame_sync([](Frame&) {});
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            std::error_code ec;
+            for (const auto& de : std::filesystem::directory_iterator(r.cache_dir, ec)) std::filesystem::remove_all(de.path(), ec);
+            a.t->cpu_dirty.store(true);
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+            size_t files = 0;
+            for (int i = 0; i < 200 && files == 0; ++i) {
+                gpu::run_frame_sync([](Frame&) {});
+                for (const auto& de : std::filesystem::recursive_directory_iterator(r.cache_dir, ec))
+                    if (de.is_regular_file(ec) && de.path().extension() == ".bc7") ++files;
+                if (files == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK_EQ(files, static_cast<size_t>(1));
+            // A drop-1 preparation hits the drop-1 cache entry (9 levels starting at 256x256); a full (drop-0) preparation does not.
+            be::TexCaps caps_drop1;
+            caps_drop1.cache_only = true;
+            caps_drop1.level_drop = 1;
+            be::PreparedTexture prep1;
+            CHECK(be::prepare_texture(*b.t, caps_drop1, prep1));
+            CHECK(prep1.from_cache && !prep1.gpu_astc);
+            CHECK_EQ(prep1.level_drop, 1u);
+            CHECK_EQ(prep1.levels, 9u);
+            CHECK_EQ(prep1.level[0].width, 256u);
+            be::TexCaps caps_full;
+            caps_full.cache_only = true;
+            caps_full.level_drop = 0;
+            be::PreparedTexture prep0;
+            CHECK(!be::prepare_texture(*b.t, caps_full, prep0));
+            std::printf("    512x512 (drop 1 -> 256x256, 9 levels): %zu drop-1 cache file written and read back cleanly\n", files);
         } else {
             CHECK(false);
         }

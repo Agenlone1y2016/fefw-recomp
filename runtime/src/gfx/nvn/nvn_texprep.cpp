@@ -326,6 +326,7 @@ void worker_main() {
             // GPU to transcode at the upload, so the slow pass below is not entered
             TexCaps jc = s.caps;
             jc.image_format = forced;
+            jc.level_drop = gpu::tex_expected_level_drop(t);
             if (!gpu::astc_gpu_ready()) {   // its pipelines are still being built (seconds at a first start): a take does not wait for this job
                 {
                     std::lock_guard<std::mutex> sl(s.mu);
@@ -333,10 +334,10 @@ void worker_main() {
                 }
                 s.cv_done.notify_all();
             }
-            jc.gpu_astc = gpu::astc_gpu_enabled(true);
-            if (jc.gpu_astc) {
+            jc.gpu_astc_mask = gpu::astc_gpu_enabled_mask(true);
+            if (jc.gpu_astc_mask) {
                 jc.upgrade = gpu::astc_gpu_upgrade();
-                jc.skip_entries = gpu::astc_gpu_skip_entries();
+                jc.skip_entries_mask = gpu::astc_gpu_skip_entries() ? jc.gpu_astc_mask : 0;
                 jc.skip_entry_probe = gpu::astc_gpu_probe_entry;
             }
             ok = prepare_guarded(*t, jc, *res, crashed);
@@ -707,6 +708,7 @@ bool take(Texture* t, PreparedTexture& out, gfx::Buffer* staged, uint64_t* src_h
                 PreparedTexture fresh;
                 TexCaps vc = s.caps;
                 vc.image_format = forced;
+                vc.level_drop = out.level_drop;
                 vc.cache_only = false;   // not every result has a cache entry (the cache off, RGBA8, BC1 data with alpha)
                 const bool ok = prepare_texture(*t, vc, fresh);
                 uint64_t after = 0;
