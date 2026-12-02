@@ -99,7 +99,7 @@ function updateCard(cfg) {
       ${s.state === 'error' ? `<div class="banner danger">${icon('circle-x')}<div>${esc(updMessage(s.message))}</div></div>` : ''}
       ${r.asset_url
         ? `<p class="faint">${esc(t('about.downloadHint'))}</p>
-      <div class="row"><button class="btn primary" id="update">${btnIcon}${btnLabel}</button></div>`
+      <div class="row"><button class="btn primary" id="update" ${upd.checking ? 'disabled' : ''}>${btnIcon}${btnLabel}</button></div>`
         : `<div class="banner info">${icon('info')}<div>${esc(t('about.noPackage'))}</div></div>`}`;
   } else {
     const line = upd.checking
@@ -173,7 +173,7 @@ export async function render(el, ctx) {
       cfg = { ...cfg, prerelease_channel: ev.target.checked };
       try {
         await api('save_config', { config: cfg });
-        checkNow();
+        checkNow({ clear: true });
       } catch (e) {
         cfg = saved;
         draw();

@@ -9,17 +9,24 @@ export const upd = {
   listeners: new Set(),
 };
 
+let checkSeq = 0;
+
 export function notify() {
   upd.listeners.forEach((fn) => fn());
 }
 
-export async function checkNow() {
+export async function checkNow({ clear = false } = {}) {
+  const seq = ++checkSeq;
+  if (clear) upd.check = null;
   upd.checking = true;
   upd.error = '';
   notify();
   try {
-    upd.check = await api('check_update');
+    const res = await api('check_update');
+    if (seq !== checkSeq) return;
+    upd.check = res;
   } catch (e) {
+    if (seq !== checkSeq) return;
     upd.error = errText(e);
   }
   upd.checking = false;

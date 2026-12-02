@@ -1121,7 +1121,7 @@ export async function render(el, ctx) {
       if (edits.length) await api('write_settings', { edits });
       if (JSON.stringify(cfgNew) !== JSON.stringify(cfg)) {
         await api('save_config', { config: cfgNew });
-        if (cfgNew.prerelease_channel !== cfg.prerelease_channel) checkNow();
+        if (cfgNew.prerelease_channel !== cfg.prerelease_channel) checkNow({ clear: true });
       }
       toast(t('common.settingsSaved'), 'ok');
       // the Steam shortcut carries some launcher settings (LSFG-VK): say when it no longer matches them

@@ -105,7 +105,21 @@ def render_instructions(
     rt_api: str,
     extra_dlls: list[str],
 ) -> str:
-    files_list = ", ".join(["fefw_rt.dll", *extra_dlls])
+    all_dlls = ["fefw_rt.dll", *extra_dlls]
+    files_list = ", ".join(all_dlls)
+    backup_note = (
+        f"rename your existing {files_list} (any that are present) to *.bak"
+        if extra_dlls
+        else "rename your existing fefw_rt.dll to fefw_rt.dll.bak"
+    )
+    revert_note = (
+        f"Delete every test DLL copied from this zip ({files_list}), rename each *.bak file "
+        "back to its original name (leaving removed any DLL that did not exist before the test), "
+        "and repeat in your separate Run folder if you use one."
+        if extra_dlls
+        else "Delete the test fefw_rt.dll, rename fefw_rt.dll.bak back to fefw_rt.dll, "
+        "and repeat in your separate Run folder if you use one."
+    )
     return f"""fefw-recomp ad-hoc test build: {stem}
 Build ID:      {build_id}
 DLL SHA-256:   {dll_sha256}
@@ -120,24 +134,28 @@ How to test (Windows)
 ---------------------
 1. Close the game and the launcher.
 2. Open your fefw-recomp install folder (next to fefw-launcher.exe).
-3. Rename your existing fefw_rt.dll to fefw_rt.dll.bak so you can revert easily.
+3. Back up every file being replaced so you can revert easily: {backup_note}.
 4. Copy {files_list} from this zip into that folder.
    (If you use a separate Run folder, starting via fefw-launcher.exe automatically syncs
-   fefw_rt.dll into the Run folder; otherwise copy it next to fefw.exe too.)
+   the runtime DLLs into the Run folder; otherwise back up and copy {files_list} next to fefw.exe too.)
 5. Start the game and reproduce the issue.
 
 How to test (Linux / Steam Deck)
 --------------------------------
 1. Switch to Desktop Mode and close the game/launcher.
-2. Open your fefw-recomp install folder (the installer uses ~/.local/share/fefw-recomp).
-3. Rename fefw_rt.dll to fefw_rt.dll.bak.
+2. Open your fefw-recomp install folder (the installer defaults to ~/Games/fefw-recomp;
+   use the folder you chose if you changed it).
+3. Back up every file being replaced: {backup_note}.
 4. Copy {files_list} from this zip into that folder.
+   (If you use a separate Run folder, Steam shortcuts launch fefw.exe directly from that Run folder:
+   either back up and copy {files_list} beside fefw.exe in the Run folder too, or launch the game once
+   through fefw-launcher.AppImage so it syncs the updated runtime DLLs before returning to Game Mode.)
 5. Launch the game (from Desktop Mode or back in Game Mode) and reproduce the issue.
 
 How to revert
 -------------
-Delete the test fefw_rt.dll and rename fefw_rt.dll.bak back to fefw_rt.dll
-(or re-extract fefw_rt.dll from your stable release archive).
+{revert_note}
+(Or re-extract the original runtime DLLs from your stable release archive.)
 
 Sharing results
 ---------------

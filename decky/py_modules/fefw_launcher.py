@@ -537,6 +537,7 @@ class Controller:
         if folder == self.install_dir and self.status is not None:
             self.status = dict(self.status, prerelease_channel=bool(answer.get("prerelease_channel", enabled)))
         if folder == self.install_dir:
+            self.update = None
             await self._check_update()
 
     async def report_run(self, started_at=0):

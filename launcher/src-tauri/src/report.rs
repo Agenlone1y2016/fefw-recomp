@@ -760,7 +760,7 @@ fn classify_gpu_vendor(vendor_id: Option<u32>, gpu_name: &str) -> &'static str {
     }
 }
 
-/// Strips a trailing `git describe` suffix (`-dirty`, `-<n>-g<hex>`) from a pre-release string.
+/// Strips a trailing `git describe` suffix (`-dirty`, `<n>-g<hex>`, `-<n>-g<hex>`) from a pre-release string.
 fn strip_git_describe_tail(mut pre: &str) -> &str {
     if let Some(stripped) = pre.strip_suffix("-dirty") {
         pre = stripped;
@@ -769,6 +769,9 @@ fn strip_git_describe_tail(mut pre: &str) -> &str {
     }
     if let Some((before_g, hex)) = pre.rsplit_once("-g") {
         if hex.len() >= 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !before_g.is_empty() && before_g.bytes().all(|b| b.is_ascii_digit()) {
+                return "";
+            }
             if let Some((before_n, n)) = before_g.rsplit_once('-') {
                 if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) {
                     return before_n;
@@ -779,7 +782,7 @@ fn strip_git_describe_tail(mut pre: &str) -> &str {
     pre
 }
 
-/// First `digits.digits.digits` (plus optional SemVer pre-release suffix like `-beta.1`) in `s`,
+/// First `digits.digits.digits` (plus optional SemVer pre-release suffix like `-beta.1` or `-1`) in `s`,
 /// matching `tools/analyze_reports.py`'s `normalize_version`.
 fn extract_semver(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
@@ -804,7 +807,7 @@ fn extract_semver(s: &str) -> Option<String> {
             }
             if dots == 2 && part_len > 0 {
                 let core = &s[start..end];
-                if end + 1 < bytes.len() && bytes[end] == b'-' && bytes[end + 1].is_ascii_alphabetic() {
+                if end + 1 < bytes.len() && bytes[end] == b'-' && bytes[end + 1].is_ascii_alphanumeric() {
                     let pre_start = end + 1;
                     let mut pre_end = pre_start;
                     while pre_end < bytes.len() {
@@ -1648,9 +1651,13 @@ mod tests {
         assert_eq!(ping_build_id("", None, "0.6.0"), "0.6.0");
         assert_eq!(ping_build_id("fefw 0.6.1 (v0.6.1)", None, "0.6.0"), "0.6.1");
         assert_eq!(ping_build_id("fefw 0.6.1-beta.1 (v0.6.0-12-gabcdef0)", None, "0.6.1-beta.1"), "0.6.1-beta.1");
+        assert_eq!(ping_build_id("fefw 0.6.1-1 (v0.6.0-12-gabcdef0)", None, "0.6.1-1"), "0.6.1-1");
+        assert_eq!(ping_build_id("", None, "0.6.1-1.2"), "0.6.1-1.2");
+        assert_eq!(ping_build_id("v0.6.1-1-3-gabcdef0-dirty", None, "dev"), "0.6.1-1");
         assert_eq!(ping_build_id("", None, "0.6.1-rc.2"), "0.6.1-rc.2");
         assert_eq!(ping_build_id("v0.6.1-beta.1-3-gabcdef0-dirty", None, "dev"), "0.6.1-beta.1");
         assert_eq!(ping_build_id("v0.6.0-42-gabcdef0", None, "dev"), "0.6.0");
+        assert_eq!(ping_build_id("v0.6.0-42-gabcdef0-dirty", None, "dev"), "0.6.0");
         assert_eq!(ping_build_id("v0.6.0-dirty", None, "dev"), "0.6.0");
         assert_eq!(ping_build_id("fefw 0.6.0 (fork-abc1234)", Some("fork-abc1234"), "0.6.0"), "0.6.0");
         assert_eq!(ping_build_id("", Some("fork-abc1234"), "0.6.0"), "0.6.0");
