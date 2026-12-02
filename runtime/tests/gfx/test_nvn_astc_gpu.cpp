@@ -157,10 +157,14 @@ bool fill_and_decode(Tex& x, const std::vector<uint8_t>& pool, std::vector<std::
 }
 
 // Every level and layer of the image as the GPU holds it (RGBA8 texels, or 16-byte blocks of a BC7 image), level after level, layer after layer.
-bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::vector<std::vector<uint8_t>>& out) {
+// `drop`: top NVN levels omitted from the image (0 for a full image, 1 after a single demotion / texture_detail = half).
+bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::vector<std::vector<uint8_t>>& out, uint32_t drop = 0) {
+    if (drop >= L.levels) return false;
+    const uint32_t img_levels = L.levels - drop;
     std::vector<uint64_t> off, size;
     uint64_t total = 0;
-    for (const tegra::LevelLayout& lv : L.layout.levels) {
+    for (uint32_t l = 0; l < img_levels; ++l) {
+        const tegra::LevelLayout& lv = L.layout.levels[l + drop];
         const uint64_t n = blocks ? static_cast<uint64_t>((lv.width + 3) / 4) * ((lv.height + 3) / 4) * 16 : static_cast<uint64_t>(lv.width) * lv.height * 4;
         off.push_back(total);
         size.push_back(n);
@@ -173,8 +177,8 @@ bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::v
         const VkImageLayout prev = gpu::tex_layout(t);
         gpu::tex_transition(t, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         std::vector<VkBufferImageCopy> regions;
-        for (uint32_t l = 0; l < L.levels; ++l) {
-            const tegra::LevelLayout& lv = L.layout.levels[l];
+        for (uint32_t l = 0; l < img_levels; ++l) {
+            const tegra::LevelLayout& lv = L.layout.levels[l + drop];
             VkBufferImageCopy r = {};
             r.bufferOffset = off[l];
             r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, L.layers};
@@ -187,7 +191,7 @@ bool read_image(Device& dev, Texture* t, const TexLayout& L, bool blocks, std::v
     if (!rb) return false;
     dev.invalidate_buffer(rb);
     const uint8_t* p = static_cast<const uint8_t*>(rb.mapped);
-    for (uint32_t l = 0; l < L.levels; ++l)
+    for (uint32_t l = 0; l < img_levels; ++l)
         for (uint32_t layer = 0; layer < L.layers; ++layer) out.emplace_back(p + off[l] + size[l] * layer, p + off[l] + size[l] * (layer + 1));
     dev.destroy_buffer(rb);
     return true;
@@ -841,20 +845,24 @@ NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
     }
     if (gpu_path(r)) {
         Tex a, b;
-        std::vector<std::vector<uint8_t>> expect;
+        std::vector<std::vector<uint8_t>> expect, expect_b_init, got_a, got_b_before, got_b;
         if (make_tex(a, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(a, valid_blocks(8, 8, true, 13, false), expect) &&
-            make_tex(b, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB)) {
-            b.lin = a.lin;
-            b.mem = a.mem;
-            b.t->mem = b.mem.data();
-            // Create a's image, demote it once to drop == 1 (256x256, 9 levels — matching texture_detail = half), clear the cache dir,
-            // then force a fresh GPU upload at drop == 1 so only the drop-1 entry is written.
-            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
-            bool demoted = false;
-            gpu::run_frame_sync([&](Frame& f) { demoted = gpu::tex_demote_for_test(a.t.get(), f); });
-            CHECK(demoted);
+            make_tex(b, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(b, valid_blocks(8, 8, true, 99, false), expect_b_init)) {
+            // Create both images and demote each once to drop == 1 (256x256, 9 levels — matching texture_detail = half).
+            gpu::run_frame_sync([&](Frame& f) {
+                gpu::tex_ensure_current(a.t.get(), f);
+                gpu::tex_ensure_current(b.t.get(), f);
+            });
+            bool demoted_a = false, demoted_b = false;
+            gpu::run_frame_sync([&](Frame& f) {
+                demoted_a = gpu::tex_demote_for_test(a.t.get(), f);
+                demoted_b = gpu::tex_demote_for_test(b.t.get(), f);
+            });
+            CHECK(demoted_a && demoted_b);
             CHECK_EQ(gpu::tex_level_drop(a.t.get()), 1u);
-            // Flush any initial full-detail write, then wipe cache_dir so we prove the drop-1 upload writes its own cache file.
+            CHECK_EQ(gpu::tex_level_drop(b.t.get()), 1u);
+            CHECK(read_image(*r.dev, b.t.get(), b.L, true, got_b_before, 1));
+            // Flush any initial full-detail writes, then wipe cache_dir so only a's drop-1 upload writes a cache file.
             for (int i = 0; i < 20; ++i) {
                 gpu::run_frame_sync([](Frame&) {});
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -863,15 +871,26 @@ NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
             for (const auto& de : std::filesystem::directory_iterator(r.cache_dir, ec)) std::filesystem::remove_all(de.path(), ec);
             a.t->cpu_dirty.store(true);
             gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+            CHECK(read_image(*r.dev, a.t.get(), a.L, true, got_a, 1));
+            CHECK_EQ(got_a.size(), static_cast<size_t>(9));
+            auto count_cache_files = [&] {
+                size_t n = 0;
+                for (const auto& de : std::filesystem::recursive_directory_iterator(r.cache_dir, ec))
+                    if (de.is_regular_file(ec) && de.path().extension() == ".bc7") ++n;
+                return n;
+            };
             size_t files = 0;
             for (int i = 0; i < 200 && files == 0; ++i) {
                 gpu::run_frame_sync([](Frame&) {});
-                for (const auto& de : std::filesystem::recursive_directory_iterator(r.cache_dir, ec))
-                    if (de.is_regular_file(ec) && de.path().extension() == ".bc7") ++files;
+                files = count_cache_files();
                 if (files == 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             CHECK_EQ(files, static_cast<size_t>(1));
-            // A drop-1 preparation hits the drop-1 cache entry (9 levels starting at 256x256); a full (drop-0) preparation does not.
+            // Give b the same storage as a, verify prepare_texture hits the drop-1 cache with matching pixels,
+            // and verify a full (drop-0) preparation does not read the drop-1 entry.
+            b.lin = a.lin;
+            b.mem = a.mem;
+            b.t->mem = b.mem.data();
             be::TexCaps caps_drop1;
             caps_drop1.cache_only = true;
             caps_drop1.level_drop = 1;
@@ -880,13 +899,38 @@ NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
             CHECK(prep1.from_cache && !prep1.gpu_astc);
             CHECK_EQ(prep1.level_drop, 1u);
             CHECK_EQ(prep1.levels, 9u);
+            CHECK_EQ(prep1.level.size(), static_cast<size_t>(9));
             CHECK_EQ(prep1.level[0].width, 256u);
+            std::vector<uint8_t> all_a;
+            for (const auto& lvl : got_a) all_a.insert(all_a.end(), lvl.begin(), lvl.end());
+            CHECK(prep1.data == all_a);
+            double worst = 99.0;
+            bool decoded = true;
+            for (size_t i = 0; i < prep1.level.size() && i + 1 < expect.size(); ++i) {
+                const be::PreparedLevel& pl = prep1.level[i];
+                const std::vector<uint8_t> lvl_blocks(prep1.data.begin() + static_cast<std::ptrdiff_t>(pl.offset),
+                                                      prep1.data.begin() + static_cast<std::ptrdiff_t>(pl.offset + pl.size));
+                CHECK(lvl_blocks == got_a[i]);
+                const Quality q = bc7_quality(lvl_blocks, expect[i + 1], pl.width, pl.height);
+                decoded = decoded && q.decoded;
+                worst = std::min(worst, q.db);
+            }
+            if (decoded) CHECK_MSG(worst >= 25.0, "a cached drop-1 mip level does not match expect[1..]");
             be::TexCaps caps_full;
             caps_full.cache_only = true;
             caps_full.level_drop = 0;
             be::PreparedTexture prep0;
             CHECK(!be::prepare_texture(*b.t, caps_full, prep0));
-            std::printf("    512x512 (drop 1 -> 256x256, 9 levels): %zu drop-1 cache file written and read back cleanly\n", files);
+            // Upload b from the drop-1 cache hit into its drop-1 GPU image and verify every mip level matches got_a.
+            b.t->prep_gen.fetch_add(1);
+            b.t->cpu_dirty.store(true);
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(b.t.get(), f); });
+            CHECK(read_image(*r.dev, b.t.get(), b.L, true, got_b, 1));
+            CHECK(got_b == got_a);
+            CHECK(got_b != got_b_before);
+            CHECK_EQ(count_cache_files(), static_cast<size_t>(1));
+            std::printf("    512x512 (drop 1 -> 256x256, 9 levels): %zu drop-1 cache file, cached upload identical (lowest PSNR %.1f dB)\n",
+                        files, decoded ? worst : 0.0);
         } else {
             CHECK(false);
         }
