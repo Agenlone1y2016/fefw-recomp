@@ -14,6 +14,7 @@
 #include "test_framework.h"
 #include "project_root.h"
 
+#include "extras/hdr_nvn.h"
 #include "extras/hdr_tonemap_patch.h"
 #include "post_patch_spirv.inc"
 
@@ -270,6 +271,11 @@ MaxCensus max_census(const std::vector<uint32_t>& w) {
 }
 
 }  // namespace
+
+NXTEST(scene_upscaling_recognizes_gt_tonemap) {
+    CHECK(hdr::hdr_is_tonemap(words_of(kGt3Clamps), "test-gt-tonemap"));
+    CHECK(!hdr::hdr_is_tonemap({}, "test-empty-tonemap"));
+}
 
 NXTEST(gt_keep_wide_drops_the_three_output_clamps) {
     const std::vector<uint32_t> in = words_of(kGt3Clamps);
