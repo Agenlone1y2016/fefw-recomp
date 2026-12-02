@@ -99,9 +99,20 @@ struct AstcRateWindow {
 
 enum class AstcKind : uint8_t { Rgba = 0, Bc7 = 1, Bc1 = 2, Count = 3 };
 
+constexpr uint8_t astc_kind_bit(AstcKind kind) { return static_cast<uint8_t>(1u << static_cast<unsigned>(kind)); }
+constexpr uint8_t kAstcKindAll = astc_kind_bit(AstcKind::Rgba) | astc_kind_bit(AstcKind::Bc7) | astc_kind_bit(AstcKind::Bc1);
+
+// Default [gfx] astc_gpu_handoff_ms (ms per M texel) when not explicitly configured:
+//   * Linux / Wine on integrated GPUs (e.g. Steam Deck RADV VANGOGH, where BC7 runs at ~13-18 ms/M texel at 15 W and ~25-30 ms/M texel
+//     at low TDP, there is no Windows 2 s WDDM TDR, and CPU fallback costs 0.6-2 s per texture): 60.0 ms/M texel.
+//   * Elsewhere (Windows WDDM 2 s TDR safeguard for slow GPUs like Maxwell GTX 960/970 at 36-200 ms/M texel): 25.0 ms/M texel.
+inline double astc_gpu_default_handoff_ms(bool integrated_gpu, bool wine) {
+    return (integrated_gpu && wine) ? 60.0 : 25.0;
+}
+
 // Per-output-format rate state: BC1 and BC7 can differ by two orders of magnitude on the same GPU (e.g. Maxwell GTX 960: BC1 ~1.5 ms per
 // M texel, BC7 ~150-200 ms per M texel). Keeping each format's window and smoothed rate separate stops fast BC1 passes from masking slow
-// BC7 passes in cost estimates, band sizing, cache decisions and the slow-GPU hand-back to the CPU (#248).
+// BC7 passes in cost estimates, band sizing, cache decisions and the slow-GPU hand-back to the CPU (#248, #315).
 struct AstcRateTracker {
     static constexpr size_t kKinds = static_cast<size_t>(AstcKind::Count);
     struct Entry {
@@ -132,34 +143,34 @@ struct AstcRateTracker {
         return check_handoff && handoff_ms > 0.0 && e.win.slow_for(handoff_ms / slow, now_ns, hold_ns);
     }
 
-    // Speed class for [nvn] bc7_cache choices: 0 unmeasured, 1 fast, 2 slow (any measured BC7/BC1 kind whose median is slower than
-    // cache_rate). Integrated GPUs start in slow (2) and stay slow until BC7 itself is measured fast, so fast BC1 passes never disable
-    // caching before BC7 is timed.
-    int cache_speed(double slow, double cache_rate, bool integrated = false) const {
+    // Speed class for [nvn] bc7_cache choices: 0 unmeasured, 1 fast, 2 slow (any active measured BC7/BC1 kind whose median is slower than
+    // cache_rate). Integrated GPUs start in slow (2) and stay slow until BC7 itself is measured fast (while BC7 is still active on the GPU),
+    // so fast BC1 passes never disable caching before BC7 is timed. Kinds handed back to the CPU are excluded via `active_mask`.
+    int cache_speed(double slow, double cache_rate, bool integrated = false, uint8_t active_mask = kAstcKindAll) const {
         bool any = false;
         for (size_t i = 0; i < kKinds; ++i) {
-            if (i == static_cast<size_t>(AstcKind::Rgba) || k[i].samples < 6) continue;
+            if (i == static_cast<size_t>(AstcKind::Rgba) || (active_mask & static_cast<uint8_t>(1u << i)) == 0 || k[i].samples < 6) continue;
             any = true;
             if (k[i].win.median() / slow < cache_rate) return 2;
         }
-        if (integrated) return at(AstcKind::Bc7).samples >= 6 ? 1 : 2;
+        if (integrated && (active_mask & astc_kind_bit(AstcKind::Bc7)) != 0) return at(AstcKind::Bc7).samples >= 6 ? 1 : 2;
         return any ? 1 : 0;
     }
 
-    // True when `kind` is keeping cache_speed() in the slow/cached class (2): either its median is slower than cache_rate, or
-    // (integrated GPU) it is BC7 and does not have 6 samples yet.
-    bool holds_cached(AstcKind kind, double slow, double cache_rate, bool integrated = false) const {
-        if (kind == AstcKind::Rgba) return false;
+    // True when `kind` is keeping cache_speed() in the slow/cached class (2): active on the GPU and either its median is slower than
+    // cache_rate, or (integrated GPU) it is BC7 and does not have 6 samples yet.
+    bool holds_cached(AstcKind kind, double slow, double cache_rate, bool integrated = false, uint8_t active_mask = kAstcKindAll) const {
+        if (kind == AstcKind::Rgba || (active_mask & astc_kind_bit(kind)) == 0) return false;
         const Entry& e = at(kind);
         if (e.samples >= 6) return e.win.median() / slow < cache_rate;
         return integrated && kind == AstcKind::Bc7;
     }
 
     // Bitmask of AstcKind values currently keeping cache_speed() in class 2 (used to target periodic cache probes).
-    uint8_t cached_kind_mask(double slow, double cache_rate, bool integrated = false) const {
+    uint8_t cached_kind_mask(double slow, double cache_rate, bool integrated = false, uint8_t active_mask = kAstcKindAll) const {
         uint8_t mask = 0;
         for (size_t i = 0; i < kKinds; ++i)
-            if (holds_cached(static_cast<AstcKind>(i), slow, cache_rate, integrated)) mask |= static_cast<uint8_t>(1u << i);
+            if (holds_cached(static_cast<AstcKind>(i), slow, cache_rate, integrated, active_mask)) mask |= static_cast<uint8_t>(1u << i);
         return mask;
     }
 };
@@ -250,9 +261,11 @@ inline double astc_gpu_budget_ms(double budget_ms, double frame_ms, bool loading
     return b;
 }
 
-// Any thread. True when the GPU path is on for this device. The first caller with wait builds the pipelines and runs the self-test (0.1 s
-// with the driver's shader cache, 1.4 to 2.3 s at a first start; background jobs call it so); without wait the answer is false until that
-// has happened (the render thread).
+// Any thread. Bitmask of AstcKind formats currently enabled on the GPU (0 when off or all formats handed back to CPU).
+// The first caller with wait builds the pipelines and runs the self-test (0.1 s with the driver's shader cache, 1.4 to 2.3 s at a first
+// start; background jobs call it so); without wait the answer is 0 until that has happened (the render thread).
+uint8_t astc_gpu_enabled_mask(bool wait);
+// Any thread. True when at least one ASTC output format is handled on the GPU.
 bool astc_gpu_enabled(bool wait);
 // The back end is up on a device: the pipelines and the self-test start on a thread of their own, so the first texture does not wait for them.
 void astc_gpu_start();

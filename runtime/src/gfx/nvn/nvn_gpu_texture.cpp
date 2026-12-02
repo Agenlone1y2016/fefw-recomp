@@ -1895,6 +1895,14 @@ VkExtent3D tex_image_extent(Texture* t, uint32_t level) {
 
 uint32_t tex_level_drop(Texture* t) { return (t && t->gpu && !t->gpu->failed) ? t->gpu->drop : 0; }
 
+uint32_t tex_expected_level_drop(const Texture* t) {
+    if (!t || !t->fmt || !t->fmt->astc || device().features().astc_ldr || t->vpool) return 0;
+    const Shape s = shape_of(*t);
+    if (s.type != VK_IMAGE_TYPE_2D || s.samples != 1 || s.levels < 2 || std::max(s.base.width, s.base.height) < kDropMinSize) return 0;
+    const TextureDetailMode td = texture_detail_mode();
+    return nxrt::nvn::should_drop_top_mip(true, false, td.auto_half, td.explicit_half, false) ? 1u : 0u;
+}
+
 float tex_scale_wanted(Texture* t) {
     TexGpu* g = tex_or_null(t);
     if (!g || g->scale_blocked || g->transcoded || is_block_format(g->format)) return g ? g->scale : 1.0f;
@@ -3199,10 +3207,11 @@ void tex_ensure_current(Texture* t, Frame& f) {
     caps.upgrade = true;
     caps.bc1 = astc_bc1_active_impl();
     caps.image_format = g->format;
-    caps.gpu_astc = astc_gpu_enabled(false);   // [gfx] astc_gpu: a texture without a cache entry comes as its ASTC blocks, transcoded below
-    if (caps.gpu_astc) {
+    caps.level_drop = g->drop;
+    caps.gpu_astc_mask = astc_gpu_enabled_mask(false);   // [gfx] astc_gpu: a texture without a cache entry comes as its ASTC blocks, transcoded below
+    if (caps.gpu_astc_mask) {
         caps.upgrade = astc_gpu_upgrade();
-        caps.skip_entries = astc_gpu_skip_entries();   // [gfx] astc_gpu_cache_read: a fast GPU transcodes again rather than read BC7 / BC1 entries
+        caps.skip_entries_mask = astc_gpu_skip_entries() ? caps.gpu_astc_mask : 0;   // [gfx] astc_gpu_cache_read: a fast GPU transcodes again rather than read BC7 / BC1 entries
         caps.skip_entry_probe = astc_gpu_probe_entry;
     }
     // Reused from upload to upload (render thread): prepare_texture writes into the data buffer it already has, so a first visit's hundreds
@@ -3233,11 +3242,11 @@ void tex_ensure_current(Texture* t, Frame& f) {
     }
     if (took) {     // prepared in the background from the current storage content (nvn_texprep.h)
         if (to_f16) r11g11b10f_to_f16(prep);
-        if (prep.format == g->format) {
+        if (prep.format == g->format && prep.level_drop <= g->drop) {
             content_hash = take_hash;
             have_hash = true;
             ok = from_job = true;
-        } else {                               // another image format than the one it was made for (a fallback format): prepare it again
+        } else {                               // another image format or missing top mips (level_drop > g->drop): prepare it again
             reset_prep();
             if (staged) device().destroy_buffer(staged);
             staged = gfx::Buffer{};
@@ -3319,8 +3328,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
         gpu_queued = r == AstcGpu::Deferred;
         reset_prep();
         from_job = false;
-        caps.gpu_astc = false;
-        caps.skip_entries = caps.skip_entries && gpu_queued;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
+        caps.gpu_astc_mask = 0;
+        caps.skip_entries_mask = gpu_queued ? caps.skip_entries_mask : 0;   // the stand-in of a queued transcode, as with no cache; Failed: the CPU path reads entries again
         caps.skip_entry_probe = nullptr;
         caps.provisional = gpu_queued || texprep::wants_provisional(t);
         ok = prepare_texture(*t, caps, prep);
@@ -3334,7 +3343,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
                     static_cast<unsigned long long>(t->storage_size >> 10), t->vpool ? " sparse" : "", static_cast<unsigned>(t->prep_sched.load()), static_cast<unsigned>(t->prep_gen.load()),
                     from_job ? "background" : "render thread", static_cast<double>(ft::now_ns() - t_prep0) * 1e-6);
     }
-    if (!ok || prep.format != g->format || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+    if (!ok || prep.format != g->format || prep.level_drop > g->drop || !(g->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         NXLOG_E(kTag, "texture %u: not uploaded (%s): the image is cleared", t->id,
                 !ok ? prep.error.c_str() : "the image format differs from the storage format or the image cannot be written");
         if (staged) device().destroy_buffer(staged);
@@ -3361,7 +3370,8 @@ void tex_ensure_current(Texture* t, Frame& f) {
     nxrt::hitch_phase_add(nxrt::kHpRenderTexStaging, nxrt::hitch_ticks() - t_stage0);
     std::vector<VkBufferImageCopy> regions;
     regions.reserve(prep.level.size());
-    for (uint32_t i = g->drop; i < prep.level.size() && i - g->drop < g->levels; ++i) {   // the levels the image has ([gfx] texture_detail)
+    const uint32_t skip = g->drop - prep.level_drop;
+    for (uint32_t i = skip; i < prep.level.size() && i - skip < g->levels; ++i) {   // the levels the image has ([gfx] texture_detail)
         const PreparedLevel& pl = prep.level[i];
         if (!pl.rows.empty()) {                  // a compact stand-in level: each block row from its (shared) row of blocks
             const uint32_t bh = (pl.height + 3) / 4;
@@ -3369,7 +3379,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
                 for (uint32_t by = 0; by < bh; ++by) {
                     VkBufferImageCopy r = {};
                     r.bufferOffset = st.offset + pl.rows[static_cast<size_t>(layer) * bh + by];
-                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, layer, 1};
+                    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - skip, layer, 1};
                     r.imageOffset = {0, static_cast<int32_t>(by * 4), 0};
                     r.imageExtent = {pl.width, std::min<uint32_t>(4, pl.height - by * 4), 1};
                     regions.push_back(r);
@@ -3383,7 +3393,7 @@ void tex_ensure_current(Texture* t, Frame& f) {
         for (uint32_t layer = 0; layer < copies; ++layer) {
             VkBufferImageCopy r = {};
             r.bufferOffset = st.offset + pl.offset + static_cast<uint64_t>(layer) * layer_bytes;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - g->drop, layer, split ? 1u : g->layers};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i - skip, layer, split ? 1u : g->layers};
             r.imageExtent = {pl.width, pl.height, pl.depth};
             regions.push_back(r);
         }

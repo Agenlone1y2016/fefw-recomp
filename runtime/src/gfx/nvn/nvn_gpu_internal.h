@@ -390,6 +390,8 @@ VkImageAspectFlags tex_aspect(Texture* t);
 VkExtent3D tex_extent(Texture* t, uint32_t level = 0);
 uint32_t tex_levels(Texture* t);
 uint32_t tex_level_drop(Texture* t);   // NVN levels the image leaves out at the top ([gfx] texture_detail; 0 for nearly every texture)
+// Any thread: expected top-mip drop for an ASTC texture under [gfx] texture_detail (without touching t->gpu).
+uint32_t tex_expected_level_drop(const Texture* t);
 uint32_t tex_layers(Texture* t);
 bool tex_is_depth(Texture* t);
 // Readiness aligned with supported uploads; retains layout dependencies.

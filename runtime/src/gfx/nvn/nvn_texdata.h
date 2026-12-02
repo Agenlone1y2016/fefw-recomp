@@ -25,6 +25,12 @@
 
 namespace nxrt::nvn::be {
 
+// Bitmask of ASTC output formats handled by the GPU path (matches gpu::AstcKind).
+constexpr uint8_t kGpuAstcRgba = 1u << 0;
+constexpr uint8_t kGpuAstcBc7 = 1u << 1;
+constexpr uint8_t kGpuAstcBc1 = 1u << 2;
+constexpr uint8_t kGpuAstcAll = kGpuAstcRgba | kGpuAstcBc7 | kGpuAstcBc1;
+
 struct TexCaps {
     bool bc = true;              // the GPU samples BCn; BCn data is passed through
     bool astc = false;           // the GPU samples ASTC; ASTC data is kept
@@ -42,12 +48,17 @@ struct TexCaps {
                                     // as one row of blocks per distinct source row (PreparedLevel::rows) instead of whole: the caller copies each
                                     // block row into the image from its row, a tenth of the bytes and none of the filling of a whole 2048x2048 level.
     bool bc1 = false;            // [gfx] astc_bc = bc1 in effect (astc_bc1_active): an opaque ASTC texture comes out as BC1 when image_format allows it
-    bool gpu_astc = false;       // [gfx] astc_gpu in effect (nvn_astc_gpu.h): a 2D ASTC texture without a usable cache entry is not transcoded here; it comes out as
-                                 // its untiled ASTC blocks (PreparedTexture::gpu_astc) for the GPU layer to decode and encode. Wins over cache_only and provisional.
-    bool skip_entries = false;   // [gfx] astc_gpu_cache_read (gpu::astc_gpu_skip_entries): BC7 and BC1 entries of the disk cache are not read (RGBA8 and BC5 entries
-                                 // still are); with gpu_astc the texture goes to the GPU, without it (a queued GPU transcode's stand-in) the quick transcode is made
-    bool (*skip_entry_probe)(bool is_bc1, uint64_t texels) = nullptr;   // optional (gpu::astc_gpu_probe_entry): when !skip_entries && gpu_astc,
-                                                                        // occasionally bypass a BC7/BC1 cache hit to re-time the GPU
+    uint8_t gpu_astc_mask = 0;   // [gfx] astc_gpu in effect (nvn_astc_gpu.h), bitmask of kGpuAstc*: a 2D ASTC texture of an enabled format without a usable
+                                 // cache entry leaves here as its untiled ASTC blocks (PreparedTexture::gpu_astc) for the GPU layer to decode and encode.
+                                 // Wins over cache_only and provisional.
+    uint8_t skip_entries_mask = 0;   // [gfx] astc_gpu_cache_read (gpu::astc_gpu_skip_entries), bitmask of kGpuAstc*: BC7 / BC1 entries of the disk cache are
+                                     // not read for formats with their bit set (RGBA8 and BC5 entries still are); with gpu_astc_mask set the texture goes
+                                     // to the GPU, without it (a queued GPU transcode's stand-in) the quick transcode is made. Formats handed back to the
+                                     // CPU have their bit cleared so they still read disk cache entries.
+    bool (*skip_entry_probe)(bool is_bc1, uint64_t texels) = nullptr;   // optional (gpu::astc_gpu_probe_entry): when skip_entries_mask is clear & gpu_astc_mask
+                                                                        // includes the format, occasionally bypass a BC7/BC1 cache hit to re-time the GPU
+    uint32_t level_drop = 0;     // NVN mip levels omitted at the top of the target image ([gfx] texture_detail = half): allows reading a drop-1
+                                 // GPU cache entry directly (4x smaller) and sizes cache re-probes against the top uploaded level
 };
 
 struct PreparedLevel {
@@ -72,10 +83,13 @@ struct PreparedTexture {
     // TexCaps::gpu_astc: data holds the untiled ASTC blocks, not `format`. level[] then describes the source (offset and size of a level's blocks in
     // data, all layers; row_blocks = ASTC blocks per row); format / block_w / block_h / block_bytes say what the GPU layer is to make of it.
     bool gpu_astc = false;
+    uint32_t level_drop = 0;             // first NVN mip level present in level[] (0: full chain; 1: top mip omitted, GPU drop-1 cache entry)
     uint32_t src_block_w = 0, src_block_h = 0;   // the ASTC footprint
     bool src_srgb = false;
     uint64_t gpu_cache_key = 0;          // where the encoded result may be kept (cache_store_encoded); empty file: not cached
     std::string gpu_cache_file;
+    uint64_t gpu_drop1_cache_key = 0;    // GPU cache entry with level 0 omitted ([gfx] texture_detail = half, drop == 1); empty when levels < 2
+    std::string gpu_drop1_cache_file;
     std::vector<PreparedLevel> level;
     std::vector<uint8_t> data;
     std::string error;                   // set when prepare_texture returns false

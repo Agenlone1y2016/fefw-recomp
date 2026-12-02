@@ -716,7 +716,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 const VkFormat ef = cand[i].ef;
                 if (ef == rgba8_format && (want == VK_FORMAT_UNDEFINED || want == rgba8_format)) { mode = Mode::Rgba8; chosen = i; }
                 else if (ef == bc5_format && !fmt.srgb && (want == VK_FORMAT_UNDEFINED || want == bc5_format)) { mode = Mode::Bc5; chosen = i; }
-                else if (ef == bc7_format && !caps.skip_entries && (want == VK_FORMAT_UNDEFINED || want == bc7_format)) { mode = Mode::Bc7; chosen = i; }
+                else if (ef == bc7_format && (caps.skip_entries_mask & kGpuAstcBc7) == 0 && (want == VK_FORMAT_UNDEFINED || want == bc7_format)) { mode = Mode::Bc7; chosen = i; }
             }
             entry_applies = chosen >= 0;
             if (t_entry_hook) t_entry_hook(t_entry_hook_ctx, entry_applies && (mode == Mode::Rgba8 || mode == Mode::Bc5) ? (mode == Mode::Bc5 ? bc5_format : rgba8_format)
@@ -758,7 +758,7 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
                 key = bkey;
                 cache_file = bpath;
                 entry_format = bef;
-                entry_applies = bef == bc1_format && !caps.skip_entries;
+                entry_applies = bef == bc1_format && (caps.skip_entries_mask & kGpuAstcBc1) == 0;
                 upgrade_possible = false;
             }
         }
@@ -868,16 +868,20 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     const bool bc1 = mode == Mode::Bc1;
     const int quality = bc7 ? bc7_quality() : 0;
     // ---- [gfx] astc_gpu (nvn_astc_gpu.h) ------------------------------------------------------------------------------------
-    // An entry the GPU encoders stored (their own key) serves like any other, also with the GPU path off. Without one, and with caps.gpu_astc,
-    // the texture leaves here as its untiled ASTC blocks: the GPU layer decodes and encodes them and may store the result under that key.
+    // An entry the GPU encoders stored (their own key) serves like any other, also with the GPU path off. Without one, and with
+    // caps.gpu_astc_mask enabling this format, the texture leaves here as its untiled ASTC blocks: the GPU layer decodes and encodes them
+    // and may store the result under that key.
     // Not for sparse or 3D textures or textures a host pixel edit matches (as [gfx] astc_bc), nor BC5 images (the setup tool's entries).
-    const bool gpu_kind = fmt.astc && !caps.astc && !edit_make && !t.vpool && geo[0].d == 1 && t.b.target != NVN_TEXTURE_TARGET_3D &&
-                          (bc7 || bc1 || mode == Mode::Rgba8);
-    const uint64_t top_texels = static_cast<uint64_t>(geo[0].w) * geo[0].h * L.layers;
+    const uint8_t gpu_kind_bit = bc7 ? kGpuAstcBc7 : bc1 ? kGpuAstcBc1 : mode == Mode::Rgba8 ? kGpuAstcRgba : 0;
+    const bool gpu_kind = fmt.astc && !caps.astc && !edit_make && !t.vpool && geo[0].d == 1 && t.b.target != NVN_TEXTURE_TARGET_3D && gpu_kind_bit != 0;
+    const bool gpu_kind_on = gpu_kind && (caps.gpu_astc_mask & gpu_kind_bit) != 0;
+    const bool skip_this = (caps.skip_entries_mask & gpu_kind_bit) != 0;
+    const uint32_t probe_lvl = caps.level_drop < geo.size() ? caps.level_drop : 0;
+    const uint64_t top_texels = static_cast<uint64_t>(geo[probe_lvl].w) * geo[probe_lvl].h * L.layers;
     bool probe_skip = false;
     auto maybe_probe = [&]() -> bool {
         if (probe_skip) return true;
-        if (!caps.skip_entry_probe || !caps.gpu_astc || !gpu_kind || !(bc7 || bc1)) return false;
+        if (!caps.skip_entry_probe || !gpu_kind_on || !(bc7 || bc1)) return false;
         probe_skip = caps.skip_entry_probe(bc1, top_texels);
         return probe_skip;
     };
@@ -902,18 +906,50 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
     }
     uint64_t gpu_key = 0;
     std::string gpu_file;
+    uint64_t gpu_drop1_key = 0;
+    std::string gpu_drop1_file;
     if (gpu_kind && (bc7 || bc1) && !cache_dir().empty() && (entry_format == VK_FORMAT_UNDEFINED || entry_format == out.format)) {
         gpu_key = cache_key_of(t.storage_size, src_mem, L, geo, fmt, (bc1 ? 0x300 : 0x200) + kGpuEncoderVersion);
         gpu_file = bc7_cache_path(t, gpu_key);
+        if (geo.size() >= 2) {
+            const uint64_t drop1_tag[2] = {gpu_key, 0x64726f7031ull};   // "drop1": top mip omitted ([gfx] texture_detail = half)
+            gpu_drop1_key = hash_bytes(drop1_tag, sizeof drop1_tag);
+            gpu_drop1_file = bc7_cache_path(t, gpu_drop1_key);
+        }
         // (standin_now: no file is opened on the render thread; the GPU transcodes, or the background job reads the entry behind a stand-in)
-        if (!caps.skip_entries && !probe_skip && !standin_now && cache_peek_format(gpu_file, gpu_key) == out.format && !maybe_probe() && cache_read(gpu_file, gpu_key, out)) {
-            out.from_cache = true;
-            NXLOG_I(kTag, "texture %u: %s data (GPU encoded) from cache %s", t.id, bc1 ? "BC1" : "BC7", gpu_file.c_str());
-            if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());
-            return true;
+        if (!skip_this && !probe_skip && !standin_now) {
+            if (caps.level_drop >= 1 && !gpu_drop1_file.empty() && cache_peek_format(gpu_drop1_file, gpu_drop1_key) == out.format && !maybe_probe()) {
+                PreparedTexture half_out;
+                half_out.format = out.format;
+                half_out.levels = L.levels - 1;
+                half_out.layers = out.layers;
+                half_out.block_w = out.block_w;
+                half_out.block_h = out.block_h;
+                half_out.block_bytes = out.block_bytes;
+                half_out.transcoded = out.transcoded;
+                half_out.level_drop = 1;
+                half_out.data = std::move(out.data);
+                half_out.data.clear();
+                const std::vector<LevelGeom> sub_geo(geo.begin() + 1, geo.end());
+                build_level_table(mode, sub_geo, L.layers, half_out);
+                if (cache_read(gpu_drop1_file, gpu_drop1_key, half_out)) {
+                    half_out.from_cache = true;
+                    out = std::move(half_out);
+                    NXLOG_I(kTag, "texture %u: %s data (GPU encoded, drop 1) from cache %s", t.id, bc1 ? "BC1" : "BC7", gpu_drop1_file.c_str());
+                    if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());
+                    return true;
+                }
+                out.data = std::move(half_out.data);
+            }
+            if (!probe_skip && cache_peek_format(gpu_file, gpu_key) == out.format && !maybe_probe() && cache_read(gpu_file, gpu_key, out)) {
+                out.from_cache = true;
+                NXLOG_I(kTag, "texture %u: %s data (GPU encoded) from cache %s", t.id, bc1 ? "BC1" : "BC7", gpu_file.c_str());
+                if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());
+                return true;
+            }
         }
     }
-    if (gpu_kind && caps.gpu_astc) {
+    if (gpu_kind_on) {
         std::vector<uint8_t> blocks;
         if (!make_linear(L, geo, fmt, src_mem, blocks)) return fail("untile failed");
         build_level_table(Mode::Passthrough, geo, L.layers, out);   // the levels of the ASTC source
@@ -924,6 +960,8 @@ bool prepare_texture(const Texture& t, const TexCaps& caps, PreparedTexture& out
         out.src_srgb = fmt.srgb;
         out.gpu_cache_key = gpu_key;
         out.gpu_cache_file = gpu_file;
+        out.gpu_drop1_cache_key = gpu_drop1_key;
+        out.gpu_drop1_cache_file = gpu_drop1_file;
         if (upgrade_possible) schedule_upgrade(t, src_mem, upgrade_key, upgrade_quality, cache_dir());   // only when the GPU layer asks for it (caps.upgrade)
         return true;
     }
