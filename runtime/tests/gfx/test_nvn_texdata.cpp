@@ -634,6 +634,7 @@ NXTEST(standin_copy_equals_block_by_block) {
         {NVN_TEXTURE_TARGET_2D, 512, 512, 1, 1, NVN_FORMAT_RGBA_ASTC_8x8_SRGB, true},
     };
     for (const Case& c : cases) {
+        if (c.bc1 && !bc1_encoder_available()) continue;
         const TextureBuilderInfo info = make_info(c.target, c.w, c.h, c.depth, c.levels, c.format);
         Built bt;
         CHECK_MSG(begin_block_linear(bt, info), "layout");
