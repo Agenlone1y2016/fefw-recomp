@@ -389,6 +389,7 @@ bool tex_hdr_promoted(Texture* t);   // an 8-bit sRGB render target kept as RGBA
 VkImageAspectFlags tex_aspect(Texture* t);
 VkExtent3D tex_extent(Texture* t, uint32_t level = 0);
 uint32_t tex_levels(Texture* t);
+uint32_t tex_image_levels(Texture* t);   // Vulkan image mip levels (tex_levels - tex_level_drop once created; 0 when no image)
 uint32_t tex_level_drop(Texture* t);   // NVN levels the image leaves out at the top ([gfx] texture_detail; 0 for nearly every texture)
 // Any thread: expected top-mip drop for an ASTC texture under [gfx] texture_detail (without touching t->gpu).
 uint32_t tex_expected_level_drop(const Texture* t);

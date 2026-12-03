@@ -3485,6 +3485,8 @@ VkExtent3D tex_extent(Texture* t, uint32_t level) { return level_extent(shape_of
 
 uint32_t tex_levels(Texture* t) { return t->levels; }
 
+uint32_t tex_image_levels(Texture* t) { return (t && t->gpu && !t->gpu->failed) ? t->gpu->levels : 0; }
+
 uint32_t tex_layers(Texture* t) { return t->layers; }
 
 bool tex_is_depth(Texture* t) { return t->fmt && t->fmt->aspect != kAspectColor; }

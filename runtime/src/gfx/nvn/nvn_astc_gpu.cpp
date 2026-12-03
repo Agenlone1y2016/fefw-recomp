@@ -1106,8 +1106,8 @@ bool build_work(Texture* t, PreparedTexture& prep, gfx::Buffer& staged, Work& w)
     w.j.bh = prep.src_block_h;
     w.j.srgb = prep.src_srgb;
     if (!kind_ok || w.j.bw < 4 || w.j.bh < 4 || w.j.bw > 12 || w.j.bh > 12 || prep.level.empty() || !prep.layers) return false;
-    const uint32_t drop = tex_level_drop(t), levels = tex_levels(t);
-    if (tex_layers(t) != prep.layers || tex_vk_format(t) != prep.format) return false;
+    const uint32_t drop = tex_level_drop(t), levels = tex_image_levels(t);
+    if (!levels || tex_layers(t) != prep.layers || tex_vk_format(t) != prep.format) return false;
     // a band is about 2 ms of GPU time at the measured rate, and whole rows of both block sizes (ASTC rows of bh texels, BC rows of 4)
     const uint64_t band_texels = static_cast<uint64_t>(std::clamp(rate_now(w.j.kind) * 2.0, static_cast<double>(kAstcMinTimedTexels), 4194304.0));
     w.texels = 0;

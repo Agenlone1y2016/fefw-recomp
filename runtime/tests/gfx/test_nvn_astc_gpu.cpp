@@ -852,11 +852,11 @@ NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
         std::vector<std::vector<uint8_t>> expect, expect_b_init, got_a, got_b_before, got_b;
         if (make_tex(a, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(a, valid_blocks(8, 8, true, 13, false), expect) &&
             make_tex(b, NVN_TEXTURE_TARGET_2D, 512, 512, 1, 10, NVN_FORMAT_RGBA_ASTC_8x8_SRGB) && fill_and_decode(b, valid_blocks(8, 8, true, 99, false), expect_b_init)) {
-            // Create both images and demote each once to drop == 1 (256x256, 9 levels — matching texture_detail = half).
-            gpu::run_frame_sync([&](Frame& f) {
-                gpu::tex_ensure_current(a.t.get(), f);
-                gpu::tex_ensure_current(b.t.get(), f);
-            });
+            // Create both images (in separate presents so neither can defer under the per-present budget)
+            // and demote each once to drop == 1 (256x256, 9 levels — matching texture_detail = half).
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
+            gpu::counters().presents.fetch_add(1);
+            gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(b.t.get(), f); });
             bool demoted_a = false, demoted_b = false;
             gpu::run_frame_sync([&](Frame& f) {
                 demoted_a = gpu::tex_demote_for_test(a.t.get(), f);
@@ -874,6 +874,7 @@ NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
             std::error_code ec;
             for (const auto& de : std::filesystem::directory_iterator(r.cache_dir, ec)) std::filesystem::remove_all(de.path(), ec);
             a.t->cpu_dirty.store(true);
+            gpu::counters().presents.fetch_add(1);
             gpu::run_frame_sync([&](Frame& f) { gpu::tex_ensure_current(a.t.get(), f); });
             CHECK(read_image(*r.dev, a.t.get(), a.L, true, got_a, 1));
             CHECK_EQ(got_a.size(), static_cast<size_t>(9));
@@ -904,7 +905,7 @@ NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
             CHECK_EQ(prep1.level_drop, 1u);
             CHECK_EQ(prep1.levels, 9u);
             CHECK_EQ(prep1.level.size(), static_cast<size_t>(9));
-            CHECK_EQ(prep1.level[0].width, 256u);
+            if (!prep1.level.empty()) CHECK_EQ(prep1.level[0].width, 256u);
             std::vector<uint8_t> all_a;
             for (const auto& lvl : got_a) all_a.insert(all_a.end(), lvl.begin(), lvl.end());
             CHECK(prep1.data == all_a);
@@ -912,9 +913,13 @@ NXTEST(encoded_blocks_reach_the_cache_when_top_mip_dropped) {
             bool decoded = true;
             for (size_t i = 0; i < prep1.level.size() && i + 1 < expect.size(); ++i) {
                 const be::PreparedLevel& pl = prep1.level[i];
+                if (!prep1.from_cache || pl.offset + pl.size > prep1.data.size()) {
+                    decoded = false;
+                    break;
+                }
                 const std::vector<uint8_t> lvl_blocks(prep1.data.begin() + static_cast<std::ptrdiff_t>(pl.offset),
                                                       prep1.data.begin() + static_cast<std::ptrdiff_t>(pl.offset + pl.size));
-                CHECK(lvl_blocks == got_a[i]);
+                CHECK(i < got_a.size() && lvl_blocks == got_a[i]);
                 const Quality q = bc7_quality(lvl_blocks, expect[i + 1], pl.width, pl.height);
                 decoded = decoded && q.decoded;
                 worst = std::min(worst, q.db);
