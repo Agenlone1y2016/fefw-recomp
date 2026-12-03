@@ -301,7 +301,7 @@ NXTEST(compute_gaps_filled_for_contiguous_spec_compliant_binds) {
     uint64_t ds2[kDescSetCount] = {0, 0x12, 0, 0x32, 0x41};
     const uint64_t expect2[kDescSetCount] = {0, 0x12, 0, 0x32, 0x41};
     bool need_empty[kDescSetCount] = {};
-    plan_compute_desc_gaps(cs2.has_set, ds2, true, need_empty);
+    CHECK(plan_compute_desc_gaps(cs2.has_set, ds2, true, need_empty));
     CHECK(!need_empty[0] && !need_empty[1] && need_empty[2] && !need_empty[3] && !need_empty[4]);
     cb.push_set0(cs2, 0xC002);
     for (uint32_t g = 0; g < kDescSetCount; ++g)
@@ -313,12 +313,16 @@ NXTEST(compute_gaps_filled_for_contiguous_spec_compliant_binds) {
     const LayoutDesc cs3 = make_layout(0, 0, 0x20, 0, 0x41, 0, false);
     uint64_t ds3[kDescSetCount] = {0, 0x13, 0, 0x33, 0};
     const uint64_t expect3[kDescSetCount] = {0, 0x13, 0, 0x33, 0};
-    plan_compute_desc_gaps(cs3.has_set, ds3, false, need_empty);
+    CHECK(plan_compute_desc_gaps(cs3.has_set, ds3, false, need_empty));
     CHECK(need_empty[0] && !need_empty[1] && need_empty[2] && !need_empty[3] && !need_empty[4]);
     for (uint32_t g = 0; g < kDescSetCount; ++g)
         if (need_empty[g]) ds3[g] = kEmptyDs;
     cb.bind_range(cs3, 0, 4, ds3);
     CHECK(cb.verify_draw(cs3, false, 0, expect3));
+
+    // Dispatch 4: missing required non-empty set -> plan_compute_desc_gaps returns false so dispatch is skipped.
+    const uint64_t ds_missing[kDescSetCount] = {0, 0, 0, 0x33, 0};
+    CHECK(!plan_compute_desc_gaps(cs3.has_set, ds_missing, false, need_empty));
 }
 
 NXTEST(incomplete_or_alloc_failure_resets_state_cleanly) {
@@ -331,7 +335,7 @@ NXTEST(incomplete_or_alloc_failure_resets_state_cleanly) {
     st.ds[1] = 0x101;
     st.ds[2] = 0x201;
 
-    // Missing required non-empty set 1 (e.g. build_set OOM) while binding set 2 -> state_incomplete.
+    // Missing required non-empty lower set (e.g. build_set OOM) while binding set 2 -> state_incomplete.
     const LayoutDesc pl = make_layout(0, 0x10, 0x21, 0x31, 0, 0, true);
     const uint64_t ds_missing[kDescSetCount] = {0, 0, 0x202, 0, 0};
     const GfxDescBindPlan plan = plan_gfx_desc_bind(st, pl.push_key, pl.sets, pl.has_set, ds_missing, true);
@@ -339,7 +343,12 @@ NXTEST(incomplete_or_alloc_failure_resets_state_cleanly) {
     CHECK(apply_gfx_desc_bind(st, plan, pl.push_key, pl.sets, ds_missing, true, true, false));
     CHECK_EQ(st.valid_mask, uint8_t{0});
 
-    // Empty-set allocation failure also forces a clean state reset.
+    // Missing required highest non-empty set (s >= max_bind) also marks state_incomplete.
+    const uint64_t ds_missing_hi[kDescSetCount] = {0, 0x102, 0, 0, 0};
+    const GfxDescBindPlan p_hi = plan_gfx_desc_bind(st, pl.push_key, pl.sets, pl.has_set, ds_missing_hi, true);
+    CHECK(p_hi.state_incomplete);
+
+    // Empty-set allocation failure also forces a clean state reset when passed to apply_gfx_desc_bind.
     st.valid_mask = 0x07;
     const LayoutDesc pl_gap = make_layout(0, 0x10, 0, 0x31, 0, 0, true);
     const uint64_t ds_gap[kDescSetCount] = {0, 0, 0x202, 0, 0};

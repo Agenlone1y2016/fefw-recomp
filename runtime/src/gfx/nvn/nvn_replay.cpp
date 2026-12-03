@@ -3703,7 +3703,7 @@ bool push_set0(VkPipelineBindPoint bp, const ProgLayout& pl, std::vector<VkWrite
     return true;
 }
 
-void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
+bool bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     VkDescriptorSet ds[kPoolSet + 1] = {};
     if (g_push_stack.size() <= g_bind_depth) g_push_stack.push_back(std::make_unique<PushSet0>());
     PushSet0& push0 = *g_push_stack[g_bind_depth];
@@ -3723,18 +3723,27 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     if (pl.has_set[kPoolSet]) ds[kPoolSet] = pool_set(S.tpool.get(), S.spool.get(), *F);   // the texture and sampler pools as arrays (nvn_pipeline.cpp)
     if (bp != VK_PIPELINE_BIND_POINT_GRAPHICS) {
         const bool will_push0 = push0.ready && !push0.writes.empty();
-        if (will_push0) {   // a push of no writes is not allowed
-            push_set0(bp, pl, push0.writes);
-            push0.ready = false;
-        }
         uint64_t ds_u64[kDescSetCount] = {};
         for (uint32_t s = 0; s < kDescSetCount; ++s) ds_u64[s] = reinterpret_cast<uint64_t>(ds[s]);
         bool need_empty[kDescSetCount] = {};
-        plan_compute_desc_gaps(pl.has_set, ds_u64, will_push0, need_empty);
+        if (!plan_compute_desc_gaps(pl.has_set, ds_u64, will_push0, need_empty)) {
+            NVN_LOG_ONCE("desc-set-alloc", "descriptor set allocation failed: skipping draw/dispatch to avoid unbound descriptors");
+            push0.ready = false;
+            return false;
+        }
         for (uint32_t g = 0; g < kDescSetCount; ++g) {
-            if (need_empty[g]) {
-                if (VkDescriptorSet eds = empty_ds_for(pl.sets[g])) ds[g] = eds;
+            if (!need_empty[g]) continue;
+            VkDescriptorSet eds = empty_ds_for(pl.sets[g]);
+            if (!eds) {
+                NVN_LOG_ONCE("desc-gap-alloc", "empty descriptor set allocation failed: skipping draw/dispatch to avoid disturbing lower sets");
+                push0.ready = false;
+                return false;
             }
+            ds[g] = eds;
+        }
+        if (will_push0) {   // a push of no writes is not allowed
+            push_set0(bp, pl, push0.writes);
+            push0.ready = false;
         }
         // consecutive sets in one call (bound sets are command buffer state: the copies build_set may record in between do not touch them)
         for (uint32_t i = 0; i <= kPoolSet;) {
@@ -3744,7 +3753,7 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
             vkCmdBindDescriptorSets(F->cb, bp, pl.layout, i, j - i, ds + i, 0, nullptr);
             i = j;
         }
-        return;
+        return true;
     }
     // Graphics bind point: elide redundant vkCmdBindDescriptorSets when a set is already bound on F->cb with a compatible
     // pipeline layout (same push constant ranges and identical VkDescriptorSetLayouts for sets 0..s; Vulkan 1.3 section 14.2.2).
@@ -3758,19 +3767,24 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
     }
     const bool will_push0 = push0.ready && !push0.writes.empty();
     GfxDescBindPlan plan = plan_gfx_desc_bind(g_bound_gfx.state, pkey, pl_sets, pl.has_set, ds_u64, will_push0);
-    g_desc_sets_elided += plan.elided;
-    bool empty_alloc_failed = false;
+    if (plan.state_incomplete) {
+        NVN_LOG_ONCE("desc-set-alloc", "descriptor set allocation failed: skipping draw/dispatch to avoid unbound descriptors");
+        push0.ready = false;
+        return false;
+    }
     for (uint32_t g = 0; g < kDescSetCount; ++g) {
         if (!plan.need_empty[g]) continue;
-        if (VkDescriptorSet eds = empty_ds_for(pl.sets[g])) {
-            ds[g] = eds;
-            ds_u64[g] = reinterpret_cast<uint64_t>(eds);
-        } else {
-            plan.need_bind[g] = false;
-            empty_alloc_failed = true;
+        VkDescriptorSet eds = empty_ds_for(pl.sets[g]);
+        if (!eds) {
+            NVN_LOG_ONCE("desc-gap-alloc", "empty descriptor set allocation failed: skipping draw/dispatch to avoid disturbing lower sets");
+            push0.ready = false;
+            return false;
         }
+        ds[g] = eds;
+        ds_u64[g] = reinterpret_cast<uint64_t>(eds);
     }
-    if (plan.invalidate_push0 || plan.state_incomplete || empty_alloc_failed) g_pushed0.cb = VK_NULL_HANDLE;
+    g_desc_sets_elided += plan.elided;
+    if (plan.invalidate_push0) g_pushed0.cb = VK_NULL_HANDLE;
     bool pushed = false;
     if (will_push0) {
         pushed = push_set0(bp, pl, push0.writes);
@@ -3786,13 +3800,14 @@ void bind_sets(const ProgLayout& pl, VkPipelineBindPoint bp) {
             i = j;
         }
     }
-    if (pushed || plan.any_bind || plan.state_incomplete || empty_alloc_failed) {
+    if (pushed || plan.any_bind) {
         g_bound_gfx.cb = F->cb;
-        if (apply_gfx_desc_bind(g_bound_gfx.state, plan, pkey, pl_sets, ds_u64, will_push0, pushed, empty_alloc_failed)) {
+        if (apply_gfx_desc_bind(g_bound_gfx.state, plan, pkey, pl_sets, ds_u64, will_push0, pushed, false)) {
             g_bound_gfx.cb = VK_NULL_HANDLE;
             g_pushed0.cb = VK_NULL_HANDLE;
         }
     }
+    return true;
 }
 
 // ---- draws -------------------------------------------------------------------------------------------------------------------
@@ -4833,7 +4848,10 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
     }
     if (g_dirty & kDesc) {
         support_for_draw(*pl, false);
-        bind_sets(*pl, VK_PIPELINE_BIND_POINT_GRAPHICS);
+        if (!bind_sets(*pl, VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+            g_dirty |= kDesc;
+            return false;
+        }
         g_sets_pl = pl;
         g_sets_cb = F->cb;
     }
@@ -5813,7 +5831,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
             if (indirect) NVN_LOG_ONCE("cs-c0-indirect", "indirect dispatch of an NVN2 compute shader that reads c[0]: its work-group counts there read 0");
         }
     }
-    bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE);
+    const bool bound_cs = bind_sets(*pl, VK_PIPELINE_BIND_POINT_COMPUTE);
     g_int_pl = nullptr;
     if (g_sh_copied) {
         VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -5826,6 +5844,13 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
         di.pMemoryBarriers = &mb;
         vkCmdPipelineBarrier2(F->cb, &di);     // copies into shadows / pool copy before the dispatch (and later tracked draws) read them
         gstamp("shadow in");
+    }
+    if (!bound_cs) {
+        g_shadow_uses.clear();
+        g_shadowing = false;
+        g_cs_c0 = UploadAlloc();
+        g_dirty = kAllDirty;
+        return;
     }
     cs_before_dispatch(*pl, indirect);
     {   // Fixed 64-slot ring flushed by freeze and device-lost dumps (gpu_diag.cpp).

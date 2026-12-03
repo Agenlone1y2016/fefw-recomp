@@ -55,7 +55,10 @@ inline GfxDescBindPlan plan_gfx_desc_bind(const GfxDescState& st, uint64_t push_
         }
     }
     for (uint32_t s = 0; s < kDescSetCount; ++s) {
-        if (!ds[s]) continue;
+        if (!ds[s]) {
+            if (has_set[s] && !(s == 0 && will_push0)) p.state_incomplete = true;
+            continue;
+        }
         if (s < p.compat && st.ds[s] == ds[s]) {
             ++p.elided;
         } else {
@@ -114,19 +117,26 @@ inline bool apply_gfx_desc_bind(GfxDescState& st, const GfxDescBindPlan& p, uint
 
 // Computes which empty set slots below the highest bound set on the compute bind point need an empty
 // 0-binding descriptor set so vkCmdBindDescriptorSets binds a contiguous range with no incompatible gaps.
-inline void plan_compute_desc_gaps(const bool has_set[kDescSetCount], const uint64_t ds[kDescSetCount],
+// Returns false if any required non-empty set is missing (e.g. descriptor allocation failure).
+inline bool plan_compute_desc_gaps(const bool has_set[kDescSetCount], const uint64_t ds[kDescSetCount],
                                    bool will_push0, bool out_need_empty[kDescSetCount]) {
     int max_bind = -1;
+    bool complete = true;
     for (uint32_t s = 0; s < kDescSetCount; ++s) {
         out_need_empty[s] = false;
-        if (ds[s]) max_bind = static_cast<int>(s);
+        if (ds[s]) {
+            max_bind = static_cast<int>(s);
+        } else if (has_set[s] && !(s == 0 && will_push0)) {
+            complete = false;
+        }
     }
-    if (max_bind <= 0) return;
+    if (!complete || max_bind <= 0) return complete;
     for (uint32_t g = 0; g < static_cast<uint32_t>(max_bind); ++g) {
         if (ds[g]) continue;
         if (g == 0 && will_push0) continue;
         if (!has_set[g]) out_need_empty[g] = true;
     }
+    return true;
 }
 
 }  // namespace nxrt::nvn::be::gpu

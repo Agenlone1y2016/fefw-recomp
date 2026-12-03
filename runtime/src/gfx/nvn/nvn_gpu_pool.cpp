@@ -80,13 +80,20 @@ struct PoolGpu {
     bool shadow_watch_tried = false;
     bool has_copy_chunk = false;    // true when any chunk or span currently uses a copy fallback buffer
     std::atomic<bool> direct_import{false};   // at least one chunk/span imported at its primary address (c.view == nullptr)
+    std::atomic<bool> retiring{false};        // set in ~MemoryPool before deferred destruction; prevents out_exact/reuse races
 };
 
 MemoryPool::~MemoryPool() {
     lifetime_pool_freed(this);
-    if (gpu) gpu::destroy_pool_gpu(gpu);
+    if (gpu) {
+        gpu->retiring.store(true, std::memory_order_release);
+        gpu::destroy_pool_gpu(gpu);
+    }
     gpu = nullptr;
-    if (PoolGpu* pf = prefetched.exchange(nullptr)) gpu::destroy_pool_gpu(pf);   // imported in the background and never used
+    if (PoolGpu* pf = prefetched.exchange(nullptr)) {
+        pf->retiring.store(true, std::memory_order_release);
+        gpu::destroy_pool_gpu(pf);   // imported in the background and never used
+    }
 }
 
 namespace gpu {
@@ -869,7 +876,7 @@ void pool_gpu_destroy(PoolGpu* p) {
         if (!was_live && !p->failed) return;   // already destroyed by pool_shutdown
         if (p_size) {
             for (const PoolGpu* q : g_live) {
-                if (!q || q->failed || !q->base || !q->size) continue;
+                if (!q || q->failed || q->retiring.load(std::memory_order_acquire) || !q->base || !q->size) continue;
                 const uint64_t qb = reinterpret_cast<uint64_t>(q->base);
                 const uint64_t qs = static_cast<uint64_t>(q->size);
                 if (shadow_bytes_overlap(p_base, p_size, qb, qs)) live_overlaps.push_back(PoolAddrRange{qb, qs});
@@ -2809,12 +2816,20 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
     size_t& memo = recent[((addr >> 8) ^ (size * 0x9e3779b97f4a7c15ull >> 40)) % 64];
     auto again = [&](OutEntry& e) {
         const bool was_inactive = (e.flushed && !e.pending) || e.mirror_stale;
+        const bool mirror_changed = m != e.m;
         e.pending = true;
         // Preserve e.batched when already set by an earlier unsubmitted command buffer in g->batch:
         // if flush_batch() fires mid-submission (e.g., sparse bind), out_flush_batched still copies the prior submission's result.
         e.mirror_stale = false;
         e.mbuf = mbuf; e.moff = moff; e.hbuf = host.buffer; e.hoff = host.offset;
-        if (!e.guarded && m != e.m) {
+        if (mirror_changed) {
+            // Move the refreshed entry off the old mirror even when it was guarded (e.g. a new pool reused the
+            // guest address before the old pool retired), settling the old mirror's guard/gpu_new bits so
+            // mirror_destroy(old_pool) cannot later drop this refreshed live entry via out_unregister(old_mirror).
+            Mirror* old_m = e.m;
+            const uint64_t old_first = e.first, old_last = e.last;
+            const bool was_guarded = e.guarded;
+            e.guarded = false;
             e.m = m;
             if (m) {
                 const uint64_t base = reinterpret_cast<uint64_t>(m->pg->base);
@@ -2823,10 +2838,14 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
             } else {
                 e.first = e.last = 0;
             }
+            if (old_m && (was_guarded || !is_shadow)) settle(old_m, old_first, old_last);
+            if (was_guarded) {
+                e.flushed = 0;
+                e.serial = 0;
+            }
         }
         if (e.m && !is_shadow) bits_set(e.m->gpu_new.get(), e.first, e.last, true);        // a copy-back recorded earlier in this submission cleared them
-        if (was_inactive) { ++g_out_gen; out_grew(e.addr, e.size); }   // live again (out_overlaps)
-        if (was_inactive) recompute_bounds();
+        if (was_inactive || mirror_changed) { ++g_out_gen; out_grew(e.addr, e.size); recompute_bounds(); }   // live again (out_overlaps)
         return true;
     };
     if (memo < g_out.size() && g_out[memo].addr == addr && g_out[memo].size == size && g_out[memo].is_shadow == is_shadow)
@@ -2864,7 +2883,8 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
 bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* off, bool* is_shadow, bool* has_watch) {
     if (!out_any()) return false;
     std::lock_guard<std::mutex> lk(g_out_mu);
-    for (const OutEntry& e : g_out)
+    for (const OutEntry& e : g_out) {
+        if (e.m && e.m->pg && e.m->pg->retiring.load(std::memory_order_acquire)) continue;
         if (e.addr == addr && e.size == size && e.mbuf && !e.mirror_stale) {
             // a copy-back recorded in this submission (flushed) leaves the copy as current as the pool unless a later host write invalidated it
             *buf = e.mbuf;
@@ -2873,6 +2893,7 @@ bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* of
             if (has_watch) *has_watch = e.m != nullptr;
             return true;
         }
+    }
     return false;
 }
 
