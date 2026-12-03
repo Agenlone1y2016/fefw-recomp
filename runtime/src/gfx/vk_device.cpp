@@ -30,6 +30,7 @@
 #include <unordered_map>
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
+#include "extras/streamline_policy.h"
 #include "extras/temporal.h"
 
 #include <vk_mem_alloc.h>
@@ -275,6 +276,7 @@ struct Device::Impl {
     std::mutex once_mu;
     VkCommandPool once_pool = VK_NULL_HANDLE;
     VkFence once_fence = VK_NULL_HANDLE;
+    bool allow_streamline = true;                    // cleared on retry if Streamline must be bypassed natively
 };
 
 namespace {
@@ -628,6 +630,120 @@ int video_sysram_usage_percent() {
     return pct;
 }
 
+// Probes native Vulkan (already loaded via volkInitialize) with a bare VkInstance to determine which physical device
+// pick_gpu() will select before loading sl.interposer.dll. When windowed (!headless), creates a temporary surface to check
+// vkGetPhysicalDeviceSurfaceSupportKHR with the exact same presentation eligibility as Device::init() so a higher-VRAM
+// non-NVIDIA GPU that cannot present never causes Streamline to be skipped for a usable NVIDIA GPU.
+namespace {
+extras::StreamlineGateDecision probe_streamline_gate(const std::string& app_name, const std::string& gpu_want, bool headless) {
+    std::vector<const char*> probe_exts;
+    if (!headless) {
+        uint32_t cnt = 0;
+        const char* const* pe = platform::vulkan_instance_extensions(&cnt);
+        for (uint32_t i = 0; pe && i < cnt; ++i) probe_exts.push_back(pe[i]);
+    }
+    VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = app_name.c_str();
+    app.applicationVersion = 1;
+    app.pEngineName = "nxrt";
+    app.engineVersion = 1;
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = static_cast<uint32_t>(probe_exts.size());
+    ici.ppEnabledExtensionNames = probe_exts.data();
+    VkInstance inst = VK_NULL_HANDLE;
+    if (!vkCreateInstance || vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS || !inst) return {};
+
+    auto load_inst = [&](const char* name) { return vkGetInstanceProcAddr(inst, name); };
+    auto p_enum_devs = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(load_inst("vkEnumeratePhysicalDevices"));
+    auto p_get_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(load_inst("vkGetPhysicalDeviceProperties"));
+    auto p_get_mem = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(load_inst("vkGetPhysicalDeviceMemoryProperties"));
+    auto p_get_f2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(load_inst("vkGetPhysicalDeviceFeatures2"));
+    auto p_enum_exts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(load_inst("vkEnumerateDeviceExtensionProperties"));
+    auto p_get_qf = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(load_inst("vkGetPhysicalDeviceQueueFamilyProperties"));
+    auto p_surf_support = !headless ? reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(load_inst("vkGetPhysicalDeviceSurfaceSupportKHR"))
+                                    : nullptr;
+    auto p_destroy = reinterpret_cast<PFN_vkDestroyInstance>(load_inst("vkDestroyInstance"));
+
+    uint64_t probe_surf_u64 = 0;
+    VkSurfaceKHR probe_surf = VK_NULL_HANDLE;
+    if (!headless) {
+        if (!p_surf_support || !platform::create_vulkan_surface(inst, &probe_surf_u64)) {
+            if (p_destroy) p_destroy(inst, nullptr);
+            // Presentation support could not be checked in the probe: do not skip Streamline prematurely; the real
+            // instance path either reports the surface error or gates on vendor after real surface checks.
+            extras::StreamlineGateDecision inconclusive;
+            inconclusive.allow_streamline = true;
+            return inconclusive;
+        }
+        probe_surf = reinterpret_cast<VkSurfaceKHR>(probe_surf_u64);
+    }
+
+    std::vector<extras::StreamlineGpuCandidate> cands;
+    uint32_t ndev = 0;
+    if (p_enum_devs && p_get_props && p_get_mem && p_enum_exts && p_get_qf &&
+        p_enum_devs(inst, &ndev, nullptr) == VK_SUCCESS && ndev > 0) {
+        std::vector<VkPhysicalDevice> devs(ndev);
+        if (p_enum_devs(inst, &ndev, devs.data()) == VK_SUCCESS) {
+            cands.reserve(ndev);
+            for (uint32_t i = 0; i < ndev; ++i) {
+                VkPhysicalDeviceProperties p{};
+                p_get_props(devs[i], &p);
+                extras::StreamlineGpuCandidate c;
+                c.name = p.deviceName;
+                c.vendor_id = p.vendorID;
+                c.type = static_cast<int>(p.deviceType);
+                VkPhysicalDeviceMemoryProperties mp{};
+                p_get_mem(devs[i], &mp);
+                for (uint32_t h = 0; h < mp.memoryHeapCount; ++h)
+                    if (mp.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                        c.vram_bytes = std::max<uint64_t>(c.vram_bytes, mp.memoryHeaps[h].size);
+
+                if (p.apiVersion < VK_API_VERSION_1_3) c.eligible = false;
+                if (c.eligible && p_get_f2) {
+                    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+                    VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13};
+                    p_get_f2(devs[i], &f2);
+                    if (!f13.dynamicRendering || !f13.synchronization2) c.eligible = false;
+                }
+                if (c.eligible && !headless) {
+                    uint32_t ne = 0;
+                    p_enum_exts(devs[i], nullptr, &ne, nullptr);
+                    std::vector<VkExtensionProperties> ex(ne);
+                    if (ne) p_enum_exts(devs[i], nullptr, &ne, ex.data());
+                    bool sw = false;
+                    for (const auto& e : ex)
+                        if (!std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) { sw = true; break; }
+                    if (!sw) c.eligible = false;
+                }
+                if (c.eligible) {
+                    uint32_t nq = 0;
+                    p_get_qf(devs[i], &nq, nullptr);
+                    std::vector<VkQueueFamilyProperties> qf(nq);
+                    if (nq) p_get_qf(devs[i], &nq, qf.data());
+                    bool has_q = false;
+                    for (uint32_t q = 0; q < nq; ++q) {
+                        if (!(qf[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !(qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+                        if (!headless) {
+                            VkBool32 present = VK_FALSE;
+                            if (p_surf_support(devs[i], q, probe_surf, &present) != VK_SUCCESS || !present) continue;
+                        }
+                        has_q = true;
+                        break;
+                    }
+                    if (!has_q) c.eligible = false;
+                }
+                cands.push_back(std::move(c));
+            }
+        }
+    }
+    if (probe_surf) platform::destroy_vulkan_surface(inst, probe_surf_u64);
+    if (p_destroy) p_destroy(inst, nullptr);
+    return extras::evaluate_streamline_gate(cands, gpu_want.c_str());
+}
+}  // namespace
+
 // ---- creation ---------------------------------------------------------------------------------------------------------
 std::unique_ptr<Device> Device::create(const DeviceDesc& desc, std::string* error) {
     std::unique_ptr<Device> d(new Device());
@@ -655,16 +771,84 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     const bool headless = desc.headless >= 0 ? desc.headless != 0 : config_get_bool("gfx", "headless", false);
     std::string gpu_want = !desc.gpu.empty() ? desc.gpu : config_get_str("gfx", "gpu", "");
 
+    auto reset_for_native_retry = [&] {
+        if (surface_) {
+            if (owns_platform_surface_) platform::destroy_vulkan_surface(instance_, reinterpret_cast<uint64_t>(surface_));
+            else vkDestroySurfaceKHR(instance_, surface_, nullptr);
+            surface_ = VK_NULL_HANDLE;
+            owns_platform_surface_ = false;
+        }
+        if (messenger_) {
+            vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
+            messenger_ = VK_NULL_HANDLE;
+        }
+        if (instance_) {
+            vkDestroyInstance(instance_, nullptr);
+            instance_ = VK_NULL_HANDLE;
+        }
+        extras::streamline_shutdown();
+        volkFinalize();
+        physical_ = VK_NULL_HANDLE;
+        queue_family_ = 0;
+        props_ = {};
+        features_ = {};
+        limits_ = {};
+        gpus_.clear();
+        gpu_index_ = 0;
+        gpu_override_matched_ = true;
+        validation_ = false;
+        debug_utils_ = false;
+        impl_->errors = impl_->warnings = impl_->infos = impl_->verbose = 0;
+        {
+            std::lock_guard<std::mutex> lk(impl_->first_error_mu);
+            impl_->first_error.clear();
+        }
+    };
+
     disable_overwolf_vulkan_layers();   // Overwolf's installed Vulkan layers collide with the driver hooks Streamline and NGX install
-    // DLSS / DLAA: Streamline must see the instance, device and swapchain calls, so the loader functions come from sl.interposer.dll
-    const PFN_vkGetInstanceProcAddr sl_gipa = extras::streamline_preinit();
+    if (!headless && !platform::has_window()) return fail("no platform window: create one (platform::create_window) or run headless");
+
+    // DLSS / DLAA / DLSS-G: Streamline must see the instance, device and swapchain calls, so the loader functions come from
+    // sl.interposer.dll — but only when the selected Vulkan physical device is NVIDIA (vendor 0x10de). Probe native Vulkan
+    // first so non-NVIDIA or hybrid systems that pick an AMD/Intel GPU skip Streamline cleanly instead of failing vkCreateDevice.
+    bool want_sl = impl_->allow_streamline && extras::streamline_requested();
+    bool volk_native_ready = false;
+    if (want_sl) {
+        bool override_allow = false;
+        if (extras::streamline_preprobe_override(&override_allow)) {
+            want_sl = override_allow;
+        } else {
+            if (volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found (vulkan-1.dll)");
+            volk_native_ready = true;
+            uint32_t probe_ver = 0;
+            if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&probe_ver);
+            if (probe_ver >= VK_API_VERSION_1_3) {
+                const extras::StreamlineGateDecision gate = probe_streamline_gate(desc.app_name, gpu_want, headless);
+                if (!gate.allow_streamline) {
+                    want_sl = false;
+                    if (gate.has_selected_gpu) {
+                        NXLOG_W(kTag, "Streamline disabled: selected GPU '%s' is not NVIDIA (vendor 0x%04x); DLSS and DLSS Frame Generation require an NVIDIA GPU",
+                                gate.selected_name.c_str(), gate.selected_vendor_id);
+                    }
+                }
+            } else {
+                want_sl = false;
+            }
+        }
+    }
+    PFN_vkGetInstanceProcAddr sl_gipa = nullptr;
+    if (want_sl) {
+        if (volk_native_ready) {
+            volkFinalize();
+            volk_native_ready = false;
+        }
+        sl_gipa = extras::streamline_preinit();
+    }
     if (sl_gipa) volkInitializeCustom(sl_gipa);
-    else if (volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found (vulkan-1.dll)");
+    else if (!volk_native_ready && volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found (vulkan-1.dll)");
     uint32_t inst_version = 0;
     vkEnumerateInstanceVersion(&inst_version);
     if (inst_version < VK_API_VERSION_1_3) return fail("Vulkan 1.3 is required; the loader offers less");
-
-    if (!headless && !platform::has_window()) return fail("no platform window: create one (platform::create_window) or run headless");
 
     // layers and extensions
     uint32_t n = 0;
@@ -860,7 +1044,14 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     NXLOG_I(kTag, "using GPU %zu: %s%s", pick, gpus_[pick].name.c_str(), gpu_want.empty() ? " (default rule)" : " (override)");
     vkGetPhysicalDeviceProperties(physical_, &props_);
 
-    extras::streamline_check_framegen(physical_);   // before device/swapchain hooks can allocate FG resources
+    if (sl_gipa && !extras::streamline_vendor_supported(props_.vendorID)) {
+        NXLOG_W(kTag, "selected GPU '%s' is not NVIDIA (vendor 0x%04x); shutting down Streamline and recreating Vulkan instance without Streamline",
+                props_.deviceName, props_.vendorID);
+        reset_for_native_retry();
+        impl_->allow_streamline = false;
+        return init(desc, error);
+    }
+    extras::streamline_check_framegen(physical_, props_.vendorID);   // before device/swapchain hooks can allocate FG resources
 
     // features: the NVN back end wants everything the GPU offers (translated Maxwell shaders use Float64, subgroup operations,
     // DrawParameters, image gather, non-uniform indexing, geometry stages ...), so the device is created with every core 1.0
@@ -1147,7 +1338,17 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.data();
     r = vkCreateDevice(physical_, &dci, nullptr, &device_);
-    if (r != VK_SUCCESS) return fail("vkCreateDevice failed (" + std::to_string(r) + ")");
+    if (r != VK_SUCCESS) {
+        if (extras::streamline_should_retry_without(sl_gipa != nullptr, static_cast<int>(r))) {
+            NXLOG_W(kTag, "vkCreateDevice failed with VK_ERROR_EXTENSION_NOT_PRESENT (%d) through Streamline on '%s' (vendor 0x%04x); "
+                          "shutting down Streamline and retrying without it",
+                    static_cast<int>(r), props_.deviceName, props_.vendorID);
+            reset_for_native_retry();
+            impl_->allow_streamline = false;
+            return init(desc, error);
+        }
+        return fail("vkCreateDevice failed (" + std::to_string(r) + ")");
+    }
     {   // What the device was created with, in the log rather than only in a report:
         // a driver that drops an extension, or a run whose swapchain extension was
         // never enabled, is one line to see.
