@@ -110,6 +110,7 @@ Sl& sl_state() {
     static Sl s;
     return s;
 }
+const StreamlineTestHooks* g_test_hooks = nullptr;
 
 // The Streamline plugins (sl.*.dll, nvngx_*.dll) that are loaded in this process: logged once after slInit and once at the first DLSS mode,
 // so a log shows which of the DLLs beside sl.interposer.dll Streamline really loads.
@@ -412,6 +413,7 @@ bool streamline_framegen_files() {
 // The NVN2 DLSS API's host upscaler (src/gfx/nvn/api_dlss_replay.cpp) wants Streamline with [dlss] upscaler = dlss, and with auto when the
 // DLLs are there.
 bool streamline_requested() {
+    if (g_test_hooks && g_test_hooks->requested) return g_test_hooks->requested();
     const UpscaleMode m = settings().upscale.mode;
     if (m == UpscaleMode::Dlss || m == UpscaleMode::Dlaa || framegen_dlss()) return true;
     std::string u = config_get_str("dlss", "upscaler", "taau");
@@ -419,12 +421,22 @@ bool streamline_requested() {
     return streamline_settings_want_init(false, u.c_str(), u == "auto" && temporal_dlss_available(), false);
 }
 
+void streamline_set_test_hooks(const StreamlineTestHooks* hooks) { g_test_hooks = hooks; }
+
+bool streamline_preprobe_override(bool* allow) {
+    if (!g_test_hooks || !g_test_hooks->allow_preprobe) return false;
+    if (allow) *allow = g_test_hooks->allow_preprobe();
+    return true;
+}
+
 void* streamline_proc(const char* name) {
+    if (g_test_hooks && g_test_hooks->proc) return g_test_hooks->proc(name);
     Sl& s = sl_state();
     return s.started && s.mod ? reinterpret_cast<void*>(GetProcAddress(s.mod, name)) : nullptr;
 }
 
 PFN_vkGetInstanceProcAddr streamline_preinit() {
+    if (g_test_hooks && g_test_hooks->preinit) return g_test_hooks->preinit();
     if (!streamline_requested()) return nullptr;
     Sl& s = sl_state();
     const std::wstring dir = sl_dir();
@@ -545,6 +557,10 @@ void streamline_check_framegen(VkPhysicalDevice physical, uint32_t vendor_id) {
 }
 
 void streamline_shutdown() {
+    if (g_test_hooks && g_test_hooks->shutdown) {
+        g_test_hooks->shutdown();
+        return;
+    }
     Sl& s = sl_state();
     if (!s.started) return;
     auto shutdown = reinterpret_cast<PFun_slShutdown*>(streamline_proc("slShutdown"));

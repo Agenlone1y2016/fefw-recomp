@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Vulkan device layer: GPU choice (default discrete, override honoured), image-format checks before creation, validation as an
 // oracle (it really reports), buffers and one-shot submits, leak-free create/destroy.
+#include <windows.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -8,6 +10,8 @@
 #include <cstring>
 #include <vector>
 
+#include "extras/streamline_policy.h"
+#include "extras/temporal.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "test_framework.h"
@@ -513,4 +517,139 @@ NXTEST(streamline_preprobe_and_fallback_creates_working_device) {
     bool ran = false;
     CHECK(dev->submit_once([&](VkCommandBuffer) { ran = true; }));
     CHECK(ran);
+}
+
+namespace {
+struct FakeStreamlineInterposer {
+    HMODULE vk_mod = nullptr;
+    PFN_vkGetInstanceProcAddr real_gipa = nullptr;
+    PFN_vkGetPhysicalDeviceProperties real_get_props = nullptr;
+    uint32_t spoof_vendor_id = 0;
+    bool fail_create_device_ext_missing = false;
+    bool active = false;
+    int preinit_calls = 0;
+    int create_device_calls = 0;
+    int shutdown_calls = 0;
+};
+
+FakeStreamlineInterposer* g_fake_sl = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL fake_sl_get_props(VkPhysicalDevice pd, VkPhysicalDeviceProperties* props) {
+    if (g_fake_sl && g_fake_sl->real_get_props) g_fake_sl->real_get_props(pd, props);
+    if (props && g_fake_sl && g_fake_sl->spoof_vendor_id) props->vendorID = g_fake_sl->spoof_vendor_id;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL fake_sl_create_device(VkPhysicalDevice, const VkDeviceCreateInfo*, const VkAllocationCallbacks*, VkDevice* out) {
+    if (g_fake_sl) ++g_fake_sl->create_device_calls;
+    if (out) *out = VK_NULL_HANDLE;
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fake_sl_gipa(VkInstance inst, const char* name) {
+    if (!g_fake_sl || !g_fake_sl->real_gipa) return nullptr;
+    if (name && g_fake_sl->fail_create_device_ext_missing && !std::strcmp(name, "vkCreateDevice"))
+        return reinterpret_cast<PFN_vkVoidFunction>(&fake_sl_create_device);
+    if (name && g_fake_sl->spoof_vendor_id && !std::strcmp(name, "vkGetPhysicalDeviceProperties")) {
+        if (inst && !g_fake_sl->real_get_props) {
+            g_fake_sl->real_get_props =
+                reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(g_fake_sl->real_gipa(inst, "vkGetPhysicalDeviceProperties"));
+        }
+        return reinterpret_cast<PFN_vkVoidFunction>(&fake_sl_get_props);
+    }
+    return g_fake_sl->real_gipa(inst, name);
+}
+
+bool fake_sl_requested() { return true; }
+bool fake_sl_allow_preprobe() { return true; }
+PFN_vkGetInstanceProcAddr fake_sl_preinit() {
+    if (!g_fake_sl) return nullptr;
+    ++g_fake_sl->preinit_calls;
+    g_fake_sl->active = true;
+    return &fake_sl_gipa;
+}
+void fake_sl_shutdown() {
+    if (!g_fake_sl || !g_fake_sl->active) return;
+    g_fake_sl->active = false;
+    ++g_fake_sl->shutdown_calls;
+}
+
+struct ScopedFakeStreamline {
+    FakeStreamlineInterposer state;
+    nxrt::extras::StreamlineTestHooks hooks;
+    ScopedFakeStreamline(uint32_t spoof_vendor_id, bool fail_ext_missing) {
+        state.vk_mod = LoadLibraryA("vulkan-1.dll");
+        if (state.vk_mod)
+            state.real_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(state.vk_mod, "vkGetInstanceProcAddr"));
+        state.spoof_vendor_id = spoof_vendor_id;
+        state.fail_create_device_ext_missing = fail_ext_missing;
+        hooks.requested = &fake_sl_requested;
+        hooks.allow_preprobe = &fake_sl_allow_preprobe;
+        hooks.preinit = &fake_sl_preinit;
+        hooks.shutdown = &fake_sl_shutdown;
+        g_fake_sl = &state;
+        nxrt::extras::streamline_set_test_hooks(&hooks);
+    }
+    ~ScopedFakeStreamline() {
+        nxrt::extras::streamline_set_test_hooks(nullptr);
+        g_fake_sl = nullptr;
+        if (state.vk_mod) FreeLibrary(state.vk_mod);
+    }
+};
+}  // namespace
+
+NXTEST(streamline_extension_mismatch_retries_natively_once) {
+    // Inject a controlled VK_ERROR_EXTENSION_NOT_PRESENT (-7) from vkCreateDevice while Streamline is active,
+    // verifying shutdown runs during retry, exactly one native retry occurs, device state is cleanly reset, and
+    // the resulting native device can submit GPU work.
+    size_t baseline_gpu_count = 0;
+    uint32_t baseline_vendor_id = 0;
+    {
+        auto baseline = make_device("", 0);
+        REQUIRE(baseline != nullptr);
+        baseline_gpu_count = baseline->gpus().size();
+        baseline_vendor_id = baseline->properties().vendorID;
+    }
+    ScopedFakeStreamline fake(nxrt::extras::kVendorNvidia, true);
+    REQUIRE(fake.state.real_gipa != nullptr);
+    auto dev = make_device("", 0);
+    REQUIRE(dev != nullptr);
+    CHECK_EQ(fake.state.preinit_calls, 1);
+    CHECK_EQ(fake.state.create_device_calls, 1);
+    CHECK_EQ(fake.state.shutdown_calls, 1);
+    CHECK(!fake.state.active);
+    CHECK_EQ(dev->gpus().size(), baseline_gpu_count);
+    CHECK_EQ(dev->properties().vendorID, baseline_vendor_id);
+    bool ran = false;
+    CHECK(dev->submit_once([&](VkCommandBuffer) { ran = true; }));
+    CHECK(ran);
+    dev.reset();
+    CHECK_EQ(fake.state.shutdown_calls, 1);
+}
+
+NXTEST(streamline_non_nvidia_post_selection_retries_natively_once) {
+    // Spoof a non-NVIDIA vendor after Streamline starts (simulating a post-surface fallback to an AMD GPU),
+    // verifying shutdown + native retry happens before vkCreateDevice is even called through Streamline.
+    size_t baseline_gpu_count = 0;
+    uint32_t baseline_vendor_id = 0;
+    {
+        auto baseline = make_device("", 0);
+        REQUIRE(baseline != nullptr);
+        baseline_gpu_count = baseline->gpus().size();
+        baseline_vendor_id = baseline->properties().vendorID;
+    }
+    ScopedFakeStreamline fake(nxrt::extras::kVendorAmd, true);
+    REQUIRE(fake.state.real_gipa != nullptr);
+    auto dev = make_device("", 0);
+    REQUIRE(dev != nullptr);
+    CHECK_EQ(fake.state.preinit_calls, 1);
+    CHECK_EQ(fake.state.create_device_calls, 0);
+    CHECK_EQ(fake.state.shutdown_calls, 1);
+    CHECK(!fake.state.active);
+    CHECK_EQ(dev->gpus().size(), baseline_gpu_count);
+    CHECK_EQ(dev->properties().vendorID, baseline_vendor_id);
+    bool ran = false;
+    CHECK(dev->submit_once([&](VkCommandBuffer) { ran = true; }));
+    CHECK(ran);
+    dev.reset();
+    CHECK_EQ(fake.state.shutdown_calls, 1);
 }

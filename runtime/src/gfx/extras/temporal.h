@@ -98,4 +98,16 @@ bool streamline_framegen_available();
 void streamline_check_framegen(VkPhysicalDevice physical, uint32_t vendor_id);
 void streamline_shutdown();   // after swapchains/resources, before destroying the Vulkan device; keep interposer mapped
 
+// Internal test hooks (gfx_device tests): lets tests inject a fake Streamline interposer to exercise the post-selection
+// non-NVIDIA downgrade and VK_ERROR_EXTENSION_NOT_PRESENT (-7) native retry paths without Streamline DLLs.
+struct StreamlineTestHooks {
+    bool (*requested)() = nullptr;
+    bool (*allow_preprobe)() = nullptr;
+    PFN_vkGetInstanceProcAddr (*preinit)() = nullptr;
+    void* (*proc)(const char* name) = nullptr;
+    void (*shutdown)() = nullptr;
+};
+void streamline_set_test_hooks(const StreamlineTestHooks* hooks);
+bool streamline_preprobe_override(bool* allow);
+
 }  // namespace nxrt::extras

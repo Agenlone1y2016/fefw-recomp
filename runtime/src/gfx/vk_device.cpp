@@ -631,11 +631,17 @@ int video_sysram_usage_percent() {
 }
 
 // Probes native Vulkan (already loaded via volkInitialize) with a bare VkInstance to determine which physical device
-// pick_gpu() will select before loading sl.interposer.dll. Avoids running slInit() or routing Vulkan through Streamline
-// on non-NVIDIA GPUs, where Streamline's vkCreateDevice hook fails with VK_ERROR_EXTENSION_NOT_PRESENT (-7) if a loaded
-// plugin requires NVIDIA-only device extensions (such as VK_NVX_binary_import).
+// pick_gpu() will select before loading sl.interposer.dll. When windowed (!headless), creates a temporary surface to check
+// vkGetPhysicalDeviceSurfaceSupportKHR with the exact same presentation eligibility as Device::init() so a higher-VRAM
+// non-NVIDIA GPU that cannot present never causes Streamline to be skipped for a usable NVIDIA GPU.
 namespace {
 extras::StreamlineGateDecision probe_streamline_gate(const std::string& app_name, const std::string& gpu_want, bool headless) {
+    std::vector<const char*> probe_exts;
+    if (!headless) {
+        uint32_t cnt = 0;
+        const char* const* pe = platform::vulkan_instance_extensions(&cnt);
+        for (uint32_t i = 0; pe && i < cnt; ++i) probe_exts.push_back(pe[i]);
+    }
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = app_name.c_str();
     app.applicationVersion = 1;
@@ -644,6 +650,8 @@ extras::StreamlineGateDecision probe_streamline_gate(const std::string& app_name
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = static_cast<uint32_t>(probe_exts.size());
+    ici.ppEnabledExtensionNames = probe_exts.data();
     VkInstance inst = VK_NULL_HANDLE;
     if (!vkCreateInstance || vkCreateInstance(&ici, nullptr, &inst) != VK_SUCCESS || !inst) return {};
 
@@ -654,7 +662,23 @@ extras::StreamlineGateDecision probe_streamline_gate(const std::string& app_name
     auto p_get_f2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(load_inst("vkGetPhysicalDeviceFeatures2"));
     auto p_enum_exts = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(load_inst("vkEnumerateDeviceExtensionProperties"));
     auto p_get_qf = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(load_inst("vkGetPhysicalDeviceQueueFamilyProperties"));
+    auto p_surf_support = !headless ? reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(load_inst("vkGetPhysicalDeviceSurfaceSupportKHR"))
+                                    : nullptr;
     auto p_destroy = reinterpret_cast<PFN_vkDestroyInstance>(load_inst("vkDestroyInstance"));
+
+    uint64_t probe_surf_u64 = 0;
+    VkSurfaceKHR probe_surf = VK_NULL_HANDLE;
+    if (!headless) {
+        if (!p_surf_support || !platform::create_vulkan_surface(inst, &probe_surf_u64)) {
+            if (p_destroy) p_destroy(inst, nullptr);
+            // Presentation support could not be checked in the probe: do not skip Streamline prematurely; the real
+            // instance path either reports the surface error or gates on vendor after real surface checks.
+            extras::StreamlineGateDecision inconclusive;
+            inconclusive.allow_streamline = true;
+            return inconclusive;
+        }
+        probe_surf = reinterpret_cast<VkSurfaceKHR>(probe_surf_u64);
+    }
 
     std::vector<extras::StreamlineGpuCandidate> cands;
     uint32_t ndev = 0;
@@ -700,10 +724,13 @@ extras::StreamlineGateDecision probe_streamline_gate(const std::string& app_name
                     if (nq) p_get_qf(devs[i], &nq, qf.data());
                     bool has_q = false;
                     for (uint32_t q = 0; q < nq; ++q) {
-                        if ((qf[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
-                            has_q = true;
-                            break;
+                        if (!(qf[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !(qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT)) continue;
+                        if (!headless) {
+                            VkBool32 present = VK_FALSE;
+                            if (p_surf_support(devs[i], q, probe_surf, &present) != VK_SUCCESS || !present) continue;
                         }
+                        has_q = true;
+                        break;
                     }
                     if (!has_q) c.eligible = false;
                 }
@@ -711,6 +738,7 @@ extras::StreamlineGateDecision probe_streamline_gate(const std::string& app_name
             }
         }
     }
+    if (probe_surf) platform::destroy_vulkan_surface(inst, probe_surf_u64);
     if (p_destroy) p_destroy(inst, nullptr);
     return extras::evaluate_streamline_gate(cands, gpu_want.c_str());
 }
@@ -778,27 +806,34 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     };
 
     disable_overwolf_vulkan_layers();   // Overwolf's installed Vulkan layers collide with the driver hooks Streamline and NGX install
+    if (!headless && !platform::has_window()) return fail("no platform window: create one (platform::create_window) or run headless");
+
     // DLSS / DLAA / DLSS-G: Streamline must see the instance, device and swapchain calls, so the loader functions come from
     // sl.interposer.dll — but only when the selected Vulkan physical device is NVIDIA (vendor 0x10de). Probe native Vulkan
     // first so non-NVIDIA or hybrid systems that pick an AMD/Intel GPU skip Streamline cleanly instead of failing vkCreateDevice.
     bool want_sl = impl_->allow_streamline && extras::streamline_requested();
     bool volk_native_ready = false;
     if (want_sl) {
-        if (volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found (vulkan-1.dll)");
-        volk_native_ready = true;
-        uint32_t probe_ver = 0;
-        if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&probe_ver);
-        if (probe_ver >= VK_API_VERSION_1_3) {
-            const extras::StreamlineGateDecision gate = probe_streamline_gate(desc.app_name, gpu_want, headless);
-            if (!gate.allow_streamline) {
-                want_sl = false;
-                if (gate.has_selected_gpu) {
-                    NXLOG_W(kTag, "Streamline disabled: selected GPU '%s' is not NVIDIA (vendor 0x%04x); DLSS and DLSS Frame Generation require an NVIDIA GPU",
-                            gate.selected_name.c_str(), gate.selected_vendor_id);
-                }
-            }
+        bool override_allow = false;
+        if (extras::streamline_preprobe_override(&override_allow)) {
+            want_sl = override_allow;
         } else {
-            want_sl = false;
+            if (volkInitialize() != VK_SUCCESS) return fail("no Vulkan loader found (vulkan-1.dll)");
+            volk_native_ready = true;
+            uint32_t probe_ver = 0;
+            if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&probe_ver);
+            if (probe_ver >= VK_API_VERSION_1_3) {
+                const extras::StreamlineGateDecision gate = probe_streamline_gate(desc.app_name, gpu_want, headless);
+                if (!gate.allow_streamline) {
+                    want_sl = false;
+                    if (gate.has_selected_gpu) {
+                        NXLOG_W(kTag, "Streamline disabled: selected GPU '%s' is not NVIDIA (vendor 0x%04x); DLSS and DLSS Frame Generation require an NVIDIA GPU",
+                                gate.selected_name.c_str(), gate.selected_vendor_id);
+                    }
+                }
+            } else {
+                want_sl = false;
+            }
         }
     }
     PFN_vkGetInstanceProcAddr sl_gipa = nullptr;
@@ -814,8 +849,6 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
     uint32_t inst_version = 0;
     vkEnumerateInstanceVersion(&inst_version);
     if (inst_version < VK_API_VERSION_1_3) return fail("Vulkan 1.3 is required; the loader offers less");
-
-    if (!headless && !platform::has_window()) return fail("no platform window: create one (platform::create_window) or run headless");
 
     // layers and extensions
     uint32_t n = 0;

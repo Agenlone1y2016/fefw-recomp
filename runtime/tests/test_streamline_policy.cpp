@@ -235,4 +235,16 @@ NXTEST(dual_discrete_and_exact_name_matching) {
     CHECK_EQ(nv.selected_index, 2u);
     CHECK_EQ(nv.selected_vendor_id, kVendorNvidia);
     CHECK(nv.override_matched);
+
+    // Higher-VRAM AMD discrete GPU that cannot present (eligible=false) must not suppress Streamline for a usable NVIDIA GPU.
+    const std::vector<StreamlineGpuCandidate> amd_no_present = {
+        {"AMD Radeon RX 7900 XTX", kVendorAmd, 2, 24ull << 30, false},
+        nvidia_dgpu("NVIDIA GeForce RTX 4070", 12, true),
+    };
+    const StreamlineGateDecision present_pick = evaluate_streamline_gate(amd_no_present, "");
+    CHECK(present_pick.has_selected_gpu);
+    CHECK(present_pick.allow_streamline);
+    CHECK_EQ(present_pick.selected_index, 1u);
+    CHECK_EQ(present_pick.selected_vendor_id, kVendorNvidia);
+    CHECK(present_pick.override_matched);
 }
