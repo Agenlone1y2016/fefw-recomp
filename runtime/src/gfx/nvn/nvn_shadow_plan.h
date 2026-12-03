@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace nxrt::nvn::be::gpu {
@@ -162,6 +163,44 @@ inline bool plan_shadow_evictions(uint64_t live_bytes, uint64_t cap_bytes, uint6
         if (freed >= need_free) return true;
     }
     return false;
+}
+
+struct PoolAddrRange {
+    uint64_t base = 0;
+    uint64_t size = 0;
+};
+
+// Computes the maximal sub-ranges of [base, base + size) not covered by any range in `live`.
+// Used by pool_gpu_destroy() so deferred retirement of an old PoolGpu after a new pool has already
+// reused part or all of its guest address range never unregisters the newer pool's live compute
+// outputs or evicts its shadow buffers.
+inline void subtract_live_pool_ranges(uint64_t base, uint64_t size,
+                                      const std::vector<PoolAddrRange>& live,
+                                      std::vector<PoolAddrRange>& out) {
+    out.clear();
+    if (!size) return;
+    const uint64_t end = size >= UINT64_MAX - base ? UINT64_MAX : base + size;
+    std::vector<std::pair<uint64_t, uint64_t>> clipped;
+    clipped.reserve(live.size());
+    for (const PoolAddrRange& r : live) {
+        if (!r.size) continue;
+        const uint64_t r_end = r.size >= UINT64_MAX - r.base ? UINT64_MAX : r.base + r.size;
+        const uint64_t lo = std::max(base, r.base);
+        const uint64_t hi = std::min(end, r_end);
+        if (lo < hi) clipped.emplace_back(lo, hi);
+    }
+    if (clipped.empty()) {
+        out.push_back(PoolAddrRange{base, end - base});
+        return;
+    }
+    std::sort(clipped.begin(), clipped.end());
+    uint64_t cur = base;
+    for (const auto& iv : clipped) {
+        if (iv.first > cur) out.push_back(PoolAddrRange{cur, iv.first - cur});
+        if (iv.second > cur) cur = iv.second;
+        if (cur >= end) break;
+    }
+    if (cur < end) out.push_back(PoolAddrRange{cur, end - cur});
 }
 
 }  // namespace nxrt::nvn::be::gpu
