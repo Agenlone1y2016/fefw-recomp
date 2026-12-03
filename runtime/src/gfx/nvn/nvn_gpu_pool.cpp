@@ -817,6 +817,7 @@ void pool_copy_end() {
 void spare_shutdown();   // below: the mirror chunk made ahead
 void mirror_reset_lists();
 void out_unregister_range(uint64_t base, uint64_t size);
+void out_unregister_buffer(VkBuffer hbuf);
 
 void pool_shutdown() {
     {   // stop the importer first: a pool it is working on finishes, queued ones are dropped
@@ -859,19 +860,40 @@ uint64_t pool_imports() { return counters().pools_imported.load(); }
 void pool_gpu_destroy(PoolGpu* p) {
     if (!p) return;
     bool was_live = false;
+    const uint64_t p_base = p->base ? reinterpret_cast<uint64_t>(p->base) : 0;
+    const uint64_t p_size = p->base ? static_cast<uint64_t>(p->size) : 0;
+    std::vector<PoolAddrRange> live_overlaps;
     {
         std::lock_guard<std::mutex> lk(g_live_mu);
         was_live = g_live.erase(p) != 0;
         if (!was_live && !p->failed) return;   // already destroyed by pool_shutdown
+        if (p_size) {
+            for (const PoolGpu* q : g_live) {
+                if (!q || q->failed || !q->base || !q->size) continue;
+                const uint64_t qb = reinterpret_cast<uint64_t>(q->base);
+                const uint64_t qs = static_cast<uint64_t>(q->size);
+                if (shadow_bytes_overlap(p_base, p_size, qb, qs)) live_overlaps.push_back(PoolAddrRange{qb, qs});
+            }
+        }
     }
     if (was_live) g_gauge_pools_live.sub(1);
-    if (p->base && p->size) {
-        out_unregister_range(reinterpret_cast<uint64_t>(p->base), p->size);
-        shadows_on_pool_destroy(reinterpret_cast<uint64_t>(p->base), p->size);
+    if (p_size) {
+        // Only clean up guest ranges not already reclaimed by a newer live pool: deferred retirement of an old pool
+        // after guest address reuse must not drop the newer pool's live compute outputs or evict its shadows.
+        std::vector<PoolAddrRange> uncovered;
+        subtract_live_pool_ranges(p_base, p_size, live_overlaps, uncovered);
+        for (const PoolAddrRange& r : uncovered) {
+            out_unregister_range(r.base, r.size);
+            shadows_on_pool_destroy(r.base, r.size);
+        }
     }
     if (p->mirror) mirror_destroy(p);
-    for (PoolChunk& c : p->chunks) destroy_chunk(c);
-    for (PoolChunk& c : p->spans) destroy_chunk(c);
+    auto drop_chunk = [](PoolChunk& c) {
+        if (!c.backing && c.buffer && out_any()) out_unregister_buffer(c.buffer);
+        destroy_chunk(c);
+    };
+    for (PoolChunk& c : p->chunks) drop_chunk(c);
+    for (PoolChunk& c : p->spans) drop_chunk(c);
     delete p;
 }
 
@@ -3400,6 +3422,16 @@ void out_unregister_range(uint64_t base, uint64_t size) {
     std::vector<size_t> gone;
     for (size_t i = 0; i < g_out.size(); ++i)
         if (overlaps(g_out[i], lo, hi)) gone.push_back(i);
+    remove_entries(gone);
+}
+
+void out_unregister_buffer(VkBuffer hbuf) {
+    if (!hbuf || !out_any()) return;
+    std::lock_guard<std::mutex> lk(g_out_mu);
+    const OutChanged changed;
+    std::vector<size_t> gone;
+    for (size_t i = 0; i < g_out.size(); ++i)
+        if (g_out[i].hbuf == hbuf) gone.push_back(i);
     remove_entries(gone);
 }
 

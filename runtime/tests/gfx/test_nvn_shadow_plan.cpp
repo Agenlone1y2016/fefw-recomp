@@ -11,6 +11,7 @@
 
 NXTEST_GROUP(gfx_nvn_shadow_plan)
 
+using nxrt::nvn::be::gpu::PoolAddrRange;
 using nxrt::nvn::be::gpu::ShadowDirtySpan;
 using nxrt::nvn::be::gpu::ShadowEvictItem;
 using nxrt::nvn::be::gpu::ShadowKey;
@@ -22,6 +23,7 @@ using nxrt::nvn::be::gpu::shadow_bytes_overlap;
 using nxrt::nvn::be::gpu::shadow_pages_overlap;
 using nxrt::nvn::be::gpu::shadow_range_servable;
 using nxrt::nvn::be::gpu::shadow_whole_pages;
+using nxrt::nvn::be::gpu::subtract_live_pool_ranges;
 
 namespace {
 constexpr uint64_t kPg = 4096;
@@ -219,4 +221,54 @@ NXTEST(allow_copy_fill_skips_small_non_atomic_bindings) {
     // Threshold 0 enables copy-fill / shadowing for every size.
     CHECK(shadow_allow_copy_fill(1, 0, false));
     CHECK(shadow_allow_copy_fill(200, 0, false));
+}
+
+NXTEST(subtract_live_pool_ranges_protects_reused_addresses) {
+    const uint64_t base = 0x7100000000ull;
+    std::vector<PoolAddrRange> out;
+
+    // No live overlaps: entire range returned unchanged.
+    subtract_live_pool_ranges(base, 4 * kMiB, {}, out);
+    CHECK_EQ(out.size(), size_t{1});
+    CHECK_EQ(out[0].base, base);
+    CHECK_EQ(out[0].size, 4 * kMiB);
+
+    // Adjacent non-overlapping live pools at both edges: entire range still uncovered.
+    subtract_live_pool_ranges(base, 4 * kMiB,
+                              {{base - kMiB, kMiB}, {base + 4 * kMiB, kMiB}}, out);
+    CHECK_EQ(out.size(), size_t{1});
+    CHECK_EQ(out[0].base, base);
+    CHECK_EQ(out[0].size, 4 * kMiB);
+
+    // Exact or superset reuse by a newer live pool: nothing uncovered -> newer pool untouched.
+    subtract_live_pool_ranges(base, 4 * kMiB, {{base, 4 * kMiB}}, out);
+    CHECK(out.empty());
+    subtract_live_pool_ranges(base, 4 * kMiB, {{base - kMiB, 6 * kMiB}}, out);
+    CHECK(out.empty());
+
+    // Partial overlaps (unsorted, overlapping live ranges) leave only the exact gaps.
+    // Live covers [0.5, 1.5), [1.0, 2.0), and [3.0, 4.5) MiB -> uncovered: [0, 0.5) and [2.0, 3.0).
+    subtract_live_pool_ranges(base, 4 * kMiB,
+                              {{base + 3 * kMiB, 3 * kMiB / 2},
+                               {base + kMiB, kMiB},
+                               {base + kMiB / 2, kMiB},
+                               {base, 0}},
+                              out);
+    CHECK_EQ(out.size(), size_t{2});
+    CHECK_EQ(out[0].base, base);
+    CHECK_EQ(out[0].size, kMiB / 2);
+    CHECK_EQ(out[1].base, base + 2 * kMiB);
+    CHECK_EQ(out[1].size, kMiB);
+
+    // Middle hole only: live covers [1, 3) MiB -> uncovered: [0, 1) and [3, 4).
+    subtract_live_pool_ranges(base, 4 * kMiB, {{base + kMiB, 2 * kMiB}}, out);
+    CHECK_EQ(out.size(), size_t{2});
+    CHECK_EQ(out[0].base, base);
+    CHECK_EQ(out[0].size, kMiB);
+    CHECK_EQ(out[1].base, base + 3 * kMiB);
+    CHECK_EQ(out[1].size, kMiB);
+
+    // Zero size returns empty.
+    subtract_live_pool_ranges(base, 0, {{base, kMiB}}, out);
+    CHECK(out.empty());
 }
