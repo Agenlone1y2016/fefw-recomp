@@ -18,6 +18,7 @@
 #include <string>
 
 #include "extras/framegen.h"
+#include "extras/streamline_policy.h"
 #include "extras/temporal.h"
 #include "nxrt/boot_timeline.h"
 #include "nxrt/config.h"
@@ -410,10 +411,12 @@ bool streamline_framegen_files() {
 
 // The NVN2 DLSS API's host upscaler (src/gfx/nvn/api_dlss_replay.cpp) wants Streamline with [dlss] upscaler = dlss, and with auto when the
 // DLLs are there.
-static bool nvn_dlss_wants_streamline() {
+bool streamline_requested() {
+    const UpscaleMode m = settings().upscale.mode;
+    if (m == UpscaleMode::Dlss || m == UpscaleMode::Dlaa || framegen_dlss()) return true;
     std::string u = config_get_str("dlss", "upscaler", "taau");
     for (char& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return u == "dlss" || (u == "auto" && temporal_dlss_available()) || framegen_dlss();
+    return streamline_settings_want_init(false, u.c_str(), u == "auto" && temporal_dlss_available(), false);
 }
 
 void* streamline_proc(const char* name) {
@@ -422,8 +425,7 @@ void* streamline_proc(const char* name) {
 }
 
 PFN_vkGetInstanceProcAddr streamline_preinit() {
-    const UpscaleMode m = settings().upscale.mode;
-    if (m != UpscaleMode::Dlss && m != UpscaleMode::Dlaa && !nvn_dlss_wants_streamline()) return nullptr;
+    if (!streamline_requested()) return nullptr;
     Sl& s = sl_state();
     const std::wstring dir = sl_dir();
     const std::wstring dll = dir + L"sl.interposer.dll";
@@ -512,9 +514,14 @@ PFN_vkGetInstanceProcAddr streamline_preinit() {
 
 bool streamline_framegen_available() { return sl_state().started && sl_state().framegen; }
 
-void streamline_check_framegen(VkPhysicalDevice physical) {
+void streamline_check_framegen(VkPhysicalDevice physical, uint32_t vendor_id) {
     Sl& s = sl_state();
     if (!s.started || !s.framegen) return;
+    if (!streamline_vendor_supported(vendor_id)) {
+        NXLOG_W(kTag, "DLSS-G unavailable on non-NVIDIA GPU (vendor 0x%04x): using ordinary presentation", vendor_id);
+        s.framegen = false;
+        return;
+    }
     sl::AdapterInfo ai;
     ai.vkPhysicalDevice = reinterpret_cast<void*>(physical);
     const sl::Result r = s.supported(sl::kFeatureDLSS_G, ai);
@@ -556,11 +563,16 @@ TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa) {
     Sl& s = sl_state();
     if (!tried && gfx_device) {
         tried = true;
+        gfx::Device& dev = *static_cast<gfx::Device*>(gfx_device);
+        if (!streamline_vendor_supported(dev.properties().vendorID)) {
+            NXLOG_W(kTag, "DLSS is not supported on non-NVIDIA GPU %s (vendor 0x%04x): using fallback upscaler",
+                    dev.properties().deviceName, dev.properties().vendorID);
+            return nullptr;
+        }
         if (!s.started) {
             NXLOG_W(kTag, "DLSS needs Streamline from the start: choose DLSS or DLAA ([upscale] mode, or [dlss] upscaler for the NVN2 DLSS API) and restart (the DLLs must be in upscalers\\streamline next to the executable or in [upscale] dlss_dll)");
             return nullptr;
         }
-        gfx::Device& dev = *static_cast<gfx::Device*>(gfx_device);
         sl::AdapterInfo ai;
         ai.vkPhysicalDevice = reinterpret_cast<void*>(dev.physical());
         const sl::Result sup = s.supported(sl::kFeatureDLSS, ai);

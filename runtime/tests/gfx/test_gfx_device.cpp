@@ -503,3 +503,14 @@ NXTEST(repeated_device_create_and_destroy) {
         CHECK_EQ(dev->validation_stats().errors, 0ull);
     }
 }
+
+NXTEST(streamline_preprobe_and_fallback_creates_working_device) {
+    // Exercises the Streamline vendor pre-probe path (volkInitialize -> bare probe instance -> vendor gate ->
+    // volkFinalize -> streamline_preinit -> native fallback when DLLs are absent or GPU is non-NVIDIA).
+    EnvOverride e("NXRT_DLSS_UPSCALER", "dlss");
+    auto dev = make_device("", 0);
+    REQUIRE(dev != nullptr);
+    bool ran = false;
+    CHECK(dev->submit_once([&](VkCommandBuffer) { ran = true; }));
+    CHECK(ran);
+}
