@@ -45,6 +45,7 @@
 #include "nvn_pipeline.h"
 #include "nvn_present_pass.h"
 #include "nvn_texup.h"
+#include "render_throw_veh.h"
 #include "extras/output_pass.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -263,6 +264,7 @@ void retire() {
 }
 
 thread_local bool t_render_thread = false;
+thread_local bool t_in_render_throw_report = false;
 // [nvn] test_throw_every = N (tests only): every Nth recorded submission and every Nth present throws std::bad_alloc, to check that
 // a failed render job costs a frame and nothing else.
 void test_throw(std::atomic<uint64_t>& n) {
@@ -272,19 +274,19 @@ void test_throw(std::atomic<uint64_t>& n) {
 std::atomic<uint64_t> g_test_records{0}, g_test_presents{0};
 template <class Fn> struct OnExit { Fn fn; ~OnExit() { fn(); } };
 template <class Fn> OnExit<Fn> on_exit(Fn fn) { return OnExit<Fn>{std::move(fn)}; }
-std::atomic<int> g_render_throw_reports{0};
+RenderThrowState g_render_throw;
 
-// A C++ exception thrown on the render thread is caught by render_loop, which aborts that job; the first few are logged with
-// the throwing stack (the catch alone cannot say where it came from).
+std::string render_throw_build_report(void* ep) { return nxrt::crash_build_report(ep); }
+void render_throw_log_error(const char* prefix, const char* body) { NXLOG_E(kTag, "%s%s", prefix, body); }
+const char* render_throw_log_path() { return nxrt::log_path(); }
+
+// A C++ exception thrown on the render thread is caught by render_loop or submit_on_render_thread, which aborts that
+// job; the first few originating from our own binary are logged with the throwing stack (the catch alone cannot say
+// where it came from). Driver-internal C++ exceptions are ignored, and OOM/re-entrancy inside report generation falls
+// back to an allocation-free stack dump instead of recursing or replacing the original exception.
 LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
-    if (t_render_thread && ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == 0xE06D7363u &&
-        g_render_throw_reports.fetch_add(1) < 3) {
-        MEMORYSTATUSEX ms = {sizeof(ms)};
-        GlobalMemoryStatusEx(&ms);
-        NXLOG_E(kTag, "render thread C++ exception (system commit free %.1f GB of %.1f GB): %s", ms.ullAvailPageFile / 1073741824.0,
-                ms.ullTotalPageFile / 1073741824.0, nxrt::crash_build_report(ep).c_str());
-    }
-    return EXCEPTION_CONTINUE_SEARCH;
+    static constexpr RenderThrowCallbacks kCb{&render_throw_build_report, &render_throw_log_error, &render_throw_log_path};
+    return handle_render_throw(ep, t_render_thread, t_in_render_throw_report, g_render_throw, kCb);
 }
 
 // [sched] render_priority (default normal = left as created): the render thread's Windows priority. The process runs in the high priority
@@ -306,6 +308,7 @@ void apply_render_priority() {
 void render_loop() {
     t_render_thread = true;
     apply_render_priority();
+    g_render_throw.init_modules(reinterpret_cast<const void*>(&render_throw_report));
     static void* veh = AddVectoredExceptionHandler(0, render_throw_report);
     (void)veh;
     g->tid = std::this_thread::get_id();
@@ -346,7 +349,10 @@ void render_loop() {
         try {
             job();
         } catch (const std::exception& e) {
-            NXLOG_E(kTag, "render job threw: %s", e.what());
+            try {
+                NXLOG_E(kTag, "render job threw: %s", e.what());
+            } catch (...) {
+            }
         }
     }
 }
@@ -460,25 +466,32 @@ void flush_batch() {
     bool oom_flush = false;
     VkCommandBuffer fcb = record_batch_out_flush(*g->batch.back(), &oom_flush);
     const bool need_fallback = oom_flush && out_has_batched();
-    std::vector<VkCommandBufferSubmitInfo> cbi;
-    cbi.reserve(g->batch.size() + (fcb ? 1 : 0));
+    VkCommandBufferSubmitInfo cbi_stack[kSlots + 1];
+    std::vector<VkCommandBufferSubmitInfo> cbi_heap;
+    const size_t total_cbs = g->batch.size() + (fcb ? 1 : 0);
+    VkCommandBufferSubmitInfo* cbi_ptr = cbi_stack;
+    if (total_cbs > kSlots + 1) {
+        cbi_heap.resize(total_cbs);
+        cbi_ptr = cbi_heap.data();
+    }
+    size_t cbi_n = 0;
     for (Slot* s : g->batch) {
         VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         info.commandBuffer = s->cb;
-        cbi.push_back(info);
+        cbi_ptr[cbi_n++] = info;
     }
     if (fcb) {
         VkCommandBufferSubmitInfo info = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
         info.commandBuffer = fcb;
-        cbi.push_back(info);
+        cbi_ptr[cbi_n++] = info;
     }
     VkSemaphoreSubmitInfo sig = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     sig.semaphore = g->timeline;
     sig.value = serial;
     sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     VkSubmitInfo2 si = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
-    si.commandBufferInfoCount = static_cast<uint32_t>(cbi.size());
-    si.pCommandBufferInfos = cbi.data();
+    si.commandBufferInfoCount = static_cast<uint32_t>(cbi_n);
+    si.pCommandBufferInfos = cbi_ptr;
     // When recording the trailing flush CB failed, withhold the timeline signal until the submit_once copy-back completes
     // so no CPU thread waiting on `serial` can observe or reuse host pool memory before batched shadow writes land.
     if (!need_fallback) {
@@ -1220,15 +1233,18 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         s.cpu_t0 = ft::now_ns();
         s.frame = g->ctr.presents.load(std::memory_order_relaxed);
     }
-    if (!unsignalled) residency_begin_submit(f);   // [gfx] residency: the pool marks' readback, demotions and promotions (nvn_residency.h)
     bool aborted = false;
     try {
+        if (!unsignalled) residency_begin_submit(f);   // [gfx] residency: the pool marks' readback, demotions and promotions (nvn_residency.h)
         test_throw(g_test_records);
         record(f);
     } catch (const std::exception& e) {
         // An empty command buffer still signals the serial, so every wait for it (fences, the game's syncs, slot reuse) returns.
-        NXLOG_E(kTag, "submission %llu: recording threw (%s): its commands are dropped, an empty submission signals it",
-                static_cast<unsigned long long>(serial), e.what());
+        try {
+            NXLOG_E(kTag, "submission %llu: recording threw (%s): its commands are dropped, an empty submission signals it",
+                    static_cast<unsigned long long>(serial), e.what());
+        } catch (...) {
+        }
         replay_abort_submit();
         if (!s.split_used.empty()) {     // parts already handed to the GPU must finish before their pool is reset
             std::lock_guard<std::mutex> lk(g->dev->queue_mutex());
@@ -1701,6 +1717,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
     gp->rend = rend;
     gp->limiter = limiter;
     gp->keep_aspect = keep_aspect;
+    gp->batch.reserve(kSlots);
     {   // [nvn] submit_batch: auto = frame under Wine on non-NVIDIA GPUs (RADV/ANV kernel submission walks imported pools), 1 elsewhere.
         // frame: one kernel submission per frame, the present's; N: flush every N submissions and whenever the render thread idles.
         std::string b = nxrt::config_get_str("nvn", "submit_batch", "auto");
