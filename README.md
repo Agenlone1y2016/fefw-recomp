@@ -5,9 +5,9 @@ translated to C++ and compiled into a regular Windows program, which runs on a s
 software and draws with Vulkan. It is not an emulator. It also runs on Linux and handhelds through Proton.
 
 <p>
-<a href="https://recomplauncher.com/game/fefw-recomp"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 <a href="https://github.com/metrist38/fefw-recomp/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/windows-light.svg"><img alt="Download for Windows" src="docs/badges/windows-dark.svg" height="48"></picture></a>
 <a href="https://github.com/metrist38/fefw-recomp/releases/latest/download/fefw-recomp-install.desktop"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/handheld-light.svg"><img alt="Download for handhelds" src="docs/badges/handheld-dark.svg" height="48"></picture></a>
+<a href="https://github.com/metrist38/fefw-recomp/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/badges/linux-light.svg"><img alt="Download for Linux" src="docs/badges/linux-dark.svg" height="48"></picture></a>
 </p>
 
 **How to install:** [Windows](#windows) · [Steam Deck and other handhelds](#steam-deck-and-other-handhelds) · [desktop Linux](#linux)
