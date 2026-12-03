@@ -161,6 +161,14 @@ void destroy_contexts() {
     destroy_fg_context(f);
 }
 
+bool is_wine() {
+    static const bool v = [] {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        return nt && GetProcAddress(nt, "wine_get_version");
+    }();
+    return v;
+}
+
 // The swapchain's frame pacing ([dlss] frame_gen_pacing). AMD's default paces to the recent average frame time less a 0.1 ms margin and,
 // after a heavy stretch, can stay at the slow target (ffx_api_types.h: "gets stuck at targeting ~33ms"; the game then runs slower with
 // frame generation than without it). `game` (the default) sets AMD's "tuning set B" for that case: 0.01 ms margin, variance factor 0.3.
@@ -169,10 +177,7 @@ void destroy_contexts() {
 void tune_pacing(Ffx& f) {
     // Under Wine (Proton, RADV) the tuning made it worse: on a Ryzen Z1 Extreme, generated frames were dropped (1.75x the game's presents)
     // where AMD's defaults kept every one (2x).
-    static const bool wine = [] {
-        HMODULE nt = GetModuleHandleA("ntdll.dll");
-        return nt && GetProcAddress(nt, "wine_get_version");
-    }();
+    const bool wine = is_wine();
     static const std::string mode = config_get_str("dlss", "frame_gen_pacing", wine ? "amd" : "game");
     if (mode == "amd") {
         static bool told_amd = false;
@@ -551,7 +556,21 @@ bool is_hdr_format(VkFormat fmt) {
 }
 
 bool want_async() {
-    static const bool v = config_get_bool("dlss", "frame_gen_async", true);
+    static const bool v = [] {
+        // Under Wine/Proton, MangoHud's Vulkan overlay layer hooks vkQueuePresentKHR and conflicts with
+        // amd_fidelityfx_vk.dll's async compute interpolation thread, deadlocking it in vkWaitSemaphores (issue #320).
+        // Running interpolation serially on the present queue avoids the deadlock with full 2x output.
+        const bool mangohud = fgq::mangohud_layer_active(
+            is_wine(), std::getenv("MANGOHUD"), std::getenv("DISABLE_MANGOHUD"),
+            std::getenv("VK_INSTANCE_LAYERS"), std::getenv("VK_LOADER_LAYERS_ENABLE"),
+            std::getenv("VK_LOADER_LAYERS_DISABLE"));
+        const bool explicit_cfg = config_has("dlss", "frame_gen_async");
+        const bool on = config_get_bool("dlss", "frame_gen_async", !mangohud);
+        if (mangohud && !on && !explicit_cfg) {
+            NXLOG_I(kTag, "FSR 3 frame generation: async compute off (MangoHud Vulkan layer detected; [dlss] frame_gen_async = 1 overrides)");
+        }
+        return on;
+    }();
     return v;
 }
 

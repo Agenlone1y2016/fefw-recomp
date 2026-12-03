@@ -10,6 +10,7 @@
 // out (a protected queue needs a flag the device does not ask for).
 #pragma once
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -92,6 +93,42 @@ inline uint32_t queues_in(const Plan& p, uint32_t f, uint32_t game) {
     for (const Queue& q : {p.present, p.acquire, p.compute})
         if (q.family == f && q.index + 1 > n) n = q.index + 1;
     return n;
+}
+
+// Whether MangoHud's Vulkan overlay layer will load in this process under Wine/Proton.
+// MangoHud's implicit manifest enables VK_LAYER_MANGOHUD_overlay* when MANGOHUD=1 unless DISABLE_MANGOHUD=1 or
+// VK_LOADER_LAYERS_DISABLE excludes implicit layers / the layer itself; explicit layer env vars (VK_INSTANCE_LAYERS,
+// VK_LOADER_LAYERS_ENABLE) can also force it on.
+inline bool mangohud_layer_active(bool wine, const char* mangohud, const char* disable_mangohud, const char* vk_instance_layers,
+                                  const char* vk_loader_layers_enable, const char* vk_loader_layers_disable) {
+    if (!wine) return false;
+    auto has_token = [](const char* list, const char* needle, bool prefix) {
+        if (!list || !*list) return false;
+        const size_t nlen = std::strlen(needle);
+        const char* p = list;
+        while (*p) {
+            while (*p == ',' || *p == ':' || *p == ';' || *p == ' ' || *p == '\t') ++p;
+            const char* start = p;
+            while (*p && *p != ',' && *p != ':' && *p != ';' && *p != ' ' && *p != '\t') ++p;
+            const size_t len = static_cast<size_t>(p - start);
+            if (prefix ? (len >= nlen && std::strncmp(start, needle, nlen) == 0)
+                       : (len == nlen && std::strncmp(start, needle, nlen) == 0))
+                return true;
+        }
+        return false;
+    };
+    const bool disabled_explicit = has_token(vk_loader_layers_disable, "VK_LAYER_MANGOHUD", true) ||
+                                   has_token(vk_loader_layers_disable, "~all~", false) ||
+                                   has_token(vk_loader_layers_disable, "*all*", false);
+    if (disabled_explicit) return false;
+    if (has_token(vk_instance_layers, "VK_LAYER_MANGOHUD", true) ||
+        has_token(vk_loader_layers_enable, "VK_LAYER_MANGOHUD", true))
+        return true;
+    const bool disabled_implicit = (disable_mangohud && std::strcmp(disable_mangohud, "1") == 0) ||
+                                   has_token(vk_loader_layers_disable, "~implicit~", false) ||
+                                   has_token(vk_loader_layers_disable, "*implicit*", false);
+    if (disabled_implicit) return false;
+    return mangohud && std::strcmp(mangohud, "1") == 0;
 }
 
 }  // namespace nxrt::extras::fgq
