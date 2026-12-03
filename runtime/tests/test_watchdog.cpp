@@ -7,6 +7,7 @@
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
+#include "nxrt/log.h"
 #include "nxrt/symbols.h"
 
 #include <windows.h>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 NXTEST_GROUP(watchdog)
 
@@ -420,4 +422,273 @@ NXTEST(thread_dump_includes_named_unregistered_thread) {
     CHECK_MSG(has(d, "thread test-unreg-gpu tid="), "named unregistered thread missing from the dump");
     CHECK_MSG(has(d, "(unregistered)"), "unregistered marker missing from the dump");
     CHECK_MSG(has(d, "watchdog_test_spin"), "unregistered thread stack frame missing from the dump");
+}
+
+namespace {
+
+struct LogCapture {
+    std::mutex mu;
+    std::vector<std::string> lines;
+    nxrt::LogLevel saved_level;
+
+    static void sink(nxrt::LogLevel, const char* line, void* user) {
+        auto* self = static_cast<LogCapture*>(user);
+        std::lock_guard<std::mutex> lk(self->mu);
+        self->lines.emplace_back(line);
+    }
+
+    LogCapture() : saved_level(nxrt::log_level()) {
+        nxrt::log_set_level(nxrt::LogLevel::Info);
+        nxrt::log_set_sink(&LogCapture::sink, this);
+    }
+    ~LogCapture() {
+        nxrt::log_set_sink(nullptr, nullptr);
+        nxrt::log_set_level(saved_level);
+    }
+    bool has_line(const char* a, const char* b = "") {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const std::string& l : lines) {
+            if (l.find(a) != std::string::npos && l.find(b) != std::string::npos) return true;
+        }
+        return false;
+    }
+};
+
+}  // namespace
+
+NXTEST(recovered_freeze_clears_report_and_logs_recovery) {
+    nxrt::diag_frame_tick();
+    const std::string rep = temp_file("recovered");
+    std::remove(rep.c_str());
+
+    LogCapture logs;
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.3;
+    opt.poll_ms = 20;
+    opt.report_path = rep.c_str();
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 2000), "watchdog did not fire");
+    CHECK_MSG(file_exists(rep), "freeze report file was not created");
+
+    // Tick frames steadily past the recovery window (min(2.0, 0.3) = 0.3 s, >= 3 frames).
+    bool cleared = false;
+    const auto deadline = steady_clock::now() + milliseconds(2500);
+    while (steady_clock::now() < deadline) {
+        nxrt::diag_frame_tick();
+        std::this_thread::sleep_for(milliseconds(30));
+        if (!file_exists(rep)) {
+            cleared = true;
+            break;
+        }
+    }
+    nxrt::watchdog_stop();
+    CHECK_MSG(cleared, "freeze report file was not cleared after sustained frame recovery");
+    CHECK_MSG(!file_exists(rep), "freeze report file reappeared after stop");
+    CHECK_MSG(logs.has_line("watchdog: recovered after ", "cleared freeze report"),
+              "recovery log line missing");
+    std::remove(rep.c_str());
+}
+
+NXTEST(progress_heartbeats_do_not_clear_freeze_report) {
+    nxrt::diag_frame_tick();
+    const std::string rep = temp_file("progress_only");
+    std::remove(rep.c_str());
+
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.3;
+    opt.poll_ms = 20;
+    opt.report_path = rep.c_str();
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 2000), "watchdog did not fire");
+    CHECK_MSG(file_exists(rep), "freeze report file was not created");
+
+    // Non-frame heartbeats (e.g. minimized unfocused pause or background worker progress) keep the
+    // watchdog from refiring, but must never erase an active freeze report while no frames render.
+    const auto end = steady_clock::now() + milliseconds(700);
+    while (steady_clock::now() < end) {
+        nxrt::diag_progress();
+        std::this_thread::sleep_for(milliseconds(30));
+    }
+    nxrt::watchdog_stop();
+    CHECK_MSG(file_exists(rep), "progress heartbeats cleared the freeze report without real frames");
+    CHECK_MSG(has(read_file(rep), "FREEZE:"), "freeze report content lost");
+    std::remove(rep.c_str());
+}
+
+NXTEST(brief_burst_or_single_frame_keeps_freeze_report) {
+    nxrt::diag_frame_tick();
+    const std::string rep = temp_file("brief_burst");
+    std::remove(rep.c_str());
+
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.8;
+    opt.poll_ms = 20;
+    opt.report_path = rep.c_str();
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 3000), "watchdog did not fire");
+    CHECK_MSG(file_exists(rep), "freeze report file was not created");
+
+    // A quick catch-up burst followed by silence (simulating a user closing or killing a still-frozen
+    // process shortly after a few frames squeak out) must not clear the freeze report.
+    for (int i = 0; i < 5; ++i) nxrt::diag_frame_tick();
+    std::this_thread::sleep_for(milliseconds(300));
+    CHECK_MSG(file_exists(rep), "brief frame burst cleared the freeze report too early");
+    nxrt::watchdog_stop();
+    CHECK_MSG(file_exists(rep), "watchdog_stop cleared an unrecovered freeze report");
+    std::remove(rep.c_str());
+}
+
+NXTEST(stalled_gap_restarts_recovery_window) {
+    nxrt::diag_frame_tick();
+    const std::string rep = temp_file("gap_restart");
+    std::remove(rep.c_str());
+
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    // threshold_s > kRecoverySeconds (2.0 s) so a 2.2 s gap exceeds recovery_s without refiring the watchdog.
+    opt.seconds = 3.0;
+    opt.poll_ms = 25;
+    opt.report_path = rep.c_str();
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 5000), "watchdog did not fire");
+    CHECK_MSG(file_exists(rep), "freeze report file was not created");
+
+    // Initial burst of 4 frames, then stall for 2.2 s (> 2.0 s recovery_s), then 1 stray frame and stop.
+    // The 2.2 s stall must restart the recovery window so the stray frame does not clear the report.
+    for (int i = 0; i < 4; ++i) nxrt::diag_frame_tick();
+    std::this_thread::sleep_for(milliseconds(2200));
+    nxrt::diag_frame_tick();
+    std::this_thread::sleep_for(milliseconds(100));
+    nxrt::watchdog_stop();
+    CHECK_MSG(file_exists(rep), "stalled gap + single stray frame should not clear the freeze report");
+    std::remove(rep.c_str());
+}
+
+NXTEST(recovered_then_frozen_again_writes_fresh_report) {
+    nxrt::diag_frame_tick();
+    const std::string rep = temp_file("refreeze");
+    std::remove(rep.c_str());
+
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.3;
+    opt.poll_ms = 20;
+    opt.report_path = rep.c_str();
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+
+    // First transient freeze -> recovers and clears the report.
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 2000), "first freeze did not fire");
+    CHECK_MSG(file_exists(rep), "first freeze report was not created");
+    const auto deadline = steady_clock::now() + milliseconds(2500);
+    while (steady_clock::now() < deadline && file_exists(rep)) {
+        nxrt::diag_frame_tick();
+        std::this_thread::sleep_for(milliseconds(30));
+    }
+    CHECK_MSG(!file_exists(rep), "first freeze report was not cleared on recovery");
+
+    // Second genuine freeze -> stays frozen until stop, so the fresh report must remain on disk.
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 2; }, 2000), "second freeze did not fire");
+    nxrt::watchdog_stop();
+    CHECK_MSG(file_exists(rep), "second unrecovered freeze report missing");
+    CHECK_MSG(has(read_file(rep), "FREEZE:"), "second freeze report content missing");
+    std::remove(rep.c_str());
+}
+
+NXTEST(manual_dump_request_is_not_cleared_by_recovery) {
+    nxrt::diag_frame_tick();
+    const std::string req = exe_dir() + "\\dump_threads." + std::to_string(GetCurrentProcessId());
+    const std::string rep = temp_file("manual_after_freeze");
+    std::remove(req.c_str());
+    std::remove(rep.c_str());
+
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.3;
+    opt.poll_ms = 20;
+    opt.report_path = rep.c_str();
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 2000), "watchdog did not fire");
+    CHECK_MSG(file_exists(rep), "freeze report was not created");
+
+    // Overwrite report_path via a manual dump_threads request before recovery finishes.
+    FILE* f = std::fopen(req.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (f) std::fclose(f);
+    CHECK_MSG(wait_for([&] { return !file_exists(req) && has(read_file(rep), "THREAD DUMP REQUESTED"); }, 3000),
+              "manual dump request was not written");
+
+    // Recover frames well past the recovery window: the manually requested dump must stay on disk.
+    const auto end = steady_clock::now() + milliseconds(700);
+    while (steady_clock::now() < end) {
+        nxrt::diag_frame_tick();
+        std::this_thread::sleep_for(milliseconds(30));
+    }
+    nxrt::watchdog_stop();
+    CHECK_MSG(file_exists(rep), "recovery deleted a manually requested dump_threads file");
+    CHECK_MSG(has(read_file(rep), "THREAD DUMP REQUESTED"), "manual dump content missing");
+    std::remove(req.c_str());
+    std::remove(rep.c_str());
+}
+
+NXTEST(deferred_delete_retries_after_lock_release) {
+    nxrt::diag_frame_tick();
+    const std::string rep = temp_file("locked_recovery");
+    std::remove(rep.c_str());
+
+    LogCapture logs;
+    FireCapture cap;
+    nxrt::WatchdogOptions opt;
+    opt.seconds = 0.3;
+    opt.poll_ms = 20;
+    opt.report_path = rep.c_str();
+    opt.on_fire = capture_fire;
+    opt.user = &cap;
+    nxrt::watchdog_start(opt);
+
+    CHECK_MSG(wait_for([&] { return cap.calls.load() >= 1; }, 2000), "watchdog did not fire");
+    CHECK_MSG(file_exists(rep), "freeze report file was not created");
+
+    // Hold the freeze report open with no delete sharing (simulating a transient AV scan lock on Windows).
+    HANDLE lock_h = CreateFileA(rep.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK_MSG(lock_h != INVALID_HANDLE_VALUE, "could not lock freeze report file for test");
+
+    // Recover while locked: recovery should log (and defer deletion if OS enforced the share lock).
+    const auto recover_deadline = steady_clock::now() + milliseconds(2500);
+    while (steady_clock::now() < recover_deadline && !logs.has_line("watchdog: recovered after ")) {
+        nxrt::diag_frame_tick();
+        std::this_thread::sleep_for(milliseconds(30));
+    }
+    CHECK_MSG(logs.has_line("watchdog: recovered after "), "recovery did not trigger while file was locked");
+
+    if (lock_h != INVALID_HANDLE_VALUE) CloseHandle(lock_h);
+
+    // Once released, a subsequent poll must finish deleting the deferred freeze report.
+    const auto clear_deadline = steady_clock::now() + milliseconds(2000);
+    while (steady_clock::now() < clear_deadline && file_exists(rep)) {
+        nxrt::diag_frame_tick();
+        std::this_thread::sleep_for(milliseconds(30));
+    }
+    nxrt::watchdog_stop();
+    CHECK_MSG(!file_exists(rep), "deferred freeze report was not removed after lock release");
+    std::remove(rep.c_str());
 }
