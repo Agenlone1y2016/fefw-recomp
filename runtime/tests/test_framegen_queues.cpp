@@ -81,3 +81,22 @@ NXTEST(a_game_family_out_of_range_is_off) {
     const Plan p = plan({{kGfx, 16, true}}, 3);
     CHECK(!p.on);
 }
+
+NXTEST(mangohud_layer_detection_respects_wine_and_loader_env) {
+    // Native Windows never triggers
+    CHECK(!mangohud_layer_active(false, "1", nullptr, "VK_LAYER_MANGOHUD_overlay_x86_64", nullptr, nullptr));
+    // Wine without MangoHud
+    CHECK(!mangohud_layer_active(true, nullptr, nullptr, nullptr, nullptr, nullptr));
+    CHECK(!mangohud_layer_active(true, "0", nullptr, nullptr, nullptr, nullptr));
+    // Implicit MANGOHUD=1 and its disables
+    CHECK(mangohud_layer_active(true, "1", nullptr, nullptr, nullptr, nullptr));
+    CHECK(!mangohud_layer_active(true, "1", "1", nullptr, nullptr, nullptr));
+    CHECK(!mangohud_layer_active(true, "1", nullptr, nullptr, nullptr, "~implicit~"));
+    CHECK(!mangohud_layer_active(true, "1", nullptr, nullptr, nullptr, "*implicit*"));
+    CHECK(!mangohud_layer_active(true, "1", nullptr, nullptr, nullptr, "VK_LAYER_MANGOHUD_overlay_x86_64"));
+    // Explicit layer enable beats implicit disable, but loses to explicit/all disable
+    CHECK(mangohud_layer_active(true, nullptr, "1", "VK_LAYER_FOO:VK_LAYER_MANGOHUD_overlay_x86_64", nullptr, "~implicit~"));
+    CHECK(mangohud_layer_active(true, nullptr, nullptr, nullptr, "VK_LAYER_MANGOHUD_overlay", nullptr));
+    CHECK(!mangohud_layer_active(true, "1", nullptr, "VK_LAYER_MANGOHUD_overlay_x86_64", nullptr, "~all~"));
+    CHECK(!mangohud_layer_active(true, "1", nullptr, "VK_LAYER_MANGOHUD_overlay_x86_64", nullptr, "VK_LAYER_MANGOHUD_overlay*"));
+}
