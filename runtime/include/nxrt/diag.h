@@ -117,7 +117,9 @@ void prof_sampler_label(const char* label);
 // A thread checks every poll_ms whether diag_frame_tick() advanced; after `seconds` without a tick it dumps every registered
 // thread's host stack (SuspendThread, capture RIP/stack through RtlVirtualUnwind into a fixed buffer, ResumeThread: no
 // allocation while a thread is suspended), symbolised, plus guest lr / x29 chain, to the log and to the report file, then calls
-// on_fire. It fires once per freeze (re-arms after the next tick).
+// on_fire. It fires once per freeze (re-arms after the next tick). If frames resume and stay flowing after a transient stall,
+// it logs the recovery and clears the freeze report file it wrote (leaving the file intact if the process exits while still
+// frozen, and never removing a manually requested dump_threads report).
 struct WatchdogOptions {
     double seconds = 0;                  // 0 = [diag] watchdog_seconds (env NXRT_DIAG_WATCHDOG_SECONDS), default 10; < 0 = disabled
     const char* report_path = nullptr;   // nullptr: "<exe name>_freeze.txt" next to the exe; "" = no file
