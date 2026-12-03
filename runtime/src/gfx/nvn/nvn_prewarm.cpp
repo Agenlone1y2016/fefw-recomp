@@ -66,20 +66,30 @@ struct Job {
     std::shared_ptr<PipeUpgrade> up;        // a draw linked the key from parts meanwhile: the whole pipeline goes here and replaces that one
 };
 
-std::mutex g_mu;
-std::condition_variable g_cv;
-bool g_inited = false, g_enabled = true, g_stop = false;
-std::string g_path;
-std::vector<Rec> g_recs;
-std::vector<std::shared_ptr<Job>> g_rec_jobs;                // by index in g_recs (null: recorded this session, built at its draw)
-// Programs of one stage each (Pokopia binds a vertex program and a fragment program separately): a record is found by any of its stages.
-std::unordered_multimap<uint64_t, size_t> g_by_any;          // any stage's hash -> index in g_recs
-std::unordered_set<uint64_t> g_digests;                      // recorded keys
-std::deque<std::shared_ptr<Job>> g_queue;                    // a job can sit in it twice (moved ahead): the second visit skips it
-std::unordered_map<uint64_t, std::vector<std::shared_ptr<Job>>> g_jobs;   // by digest; a job leaves when a draw takes it or takes it over
-std::vector<std::thread> g_workers;
-std::thread g_saver;
-PrewarmStats g_stats;
+// Never destroyed: prewarm workers and the cache saver can still be active if the process exits through
+// ExitProcess / DLL_PROCESS_DETACH without calling prewarm_shutdown(). Destroying a joinable std::thread
+// there calls std::terminate(), while joining or locking under the loader lock can deadlock.
+struct State {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool inited = false, enabled = true, stop = false;
+    std::string path;
+    std::vector<Rec> recs;
+    std::vector<std::shared_ptr<Job>> rec_jobs;                // by index in recs (null: recorded this session, built at its draw)
+    // Programs of one stage each (Pokopia binds a vertex program and a fragment program separately): a record is found by any of its stages.
+    std::unordered_multimap<uint64_t, size_t> by_any;          // any stage's hash -> index in recs
+    std::unordered_set<uint64_t> digests;                      // recorded keys
+    std::deque<std::shared_ptr<Job>> queue;                    // a job can sit in it twice (moved ahead): the second visit skips it
+    std::unordered_map<uint64_t, std::vector<std::shared_ptr<Job>>> jobs;   // by digest; a job leaves when a draw takes it or takes it over
+    std::vector<std::thread> workers;
+    std::thread saver;
+    PrewarmStats stats;
+};
+
+State& S() {
+    static State* s = new State();
+    return *s;
+}
 
 uint64_t parse_hash(const std::string& hex) {
     uint64_t v = 0;
@@ -143,16 +153,16 @@ void queue_parts(const Rec& r, bool front) {
     gpl_prebuild([r](GraphicsKey& k, const ProgLayout*& pl) { return stub_key(r, k, pl); }, front);
 }
 
-void erase_job_locked(const std::shared_ptr<Job>& j) {
-    auto it = g_jobs.find(j->digest);
-    if (it == g_jobs.end()) return;
+void erase_job_locked(State& s, const std::shared_ptr<Job>& j) {
+    auto it = s.jobs.find(j->digest);
+    if (it == s.jobs.end()) return;
     auto& vec = it->second;
     vec.erase(std::remove(vec.begin(), vec.end(), j), vec.end());
-    if (vec.empty()) g_jobs.erase(it);
+    if (vec.empty()) s.jobs.erase(it);
 }
 
-void load_file() {
-    std::ifstream f(g_path, std::ios::binary);
+void load_file(State& s) {
+    std::ifstream f(s.path, std::ios::binary);
     if (!f) return;
     char magic[8];
     uint32_t size = 0, pad = 0;
@@ -160,29 +170,29 @@ void load_file() {
     f.read(reinterpret_cast<char*>(&size), 4);
     f.read(reinterpret_cast<char*>(&pad), 4);
     if (!f || std::memcmp(magic, kMagic, 8) != 0 || size != kRestBytes) {
-        NXLOG_W(kTag, "%s is not a key file of this build (the record layout changed): ignored, a new one is started", g_path.c_str());
+        NXLOG_W(kTag, "%s is not a key file of this build (the record layout changed): ignored, a new one is started", s.path.c_str());
         f.close();
         std::error_code ec;
-        std::filesystem::remove(g_path, ec);                 // so the next record writes a fresh header
+        std::filesystem::remove(s.path, ec);                 // so the next record writes a fresh header
         return;
     }
     Rec r;
-    while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
-        if (!g_digests.insert(digest_of(r.h, r.rest)).second) continue;
+    while (s.recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
+        if (!s.digests.insert(digest_of(r.h, r.rest)).second) continue;
         for (uint64_t h : r.h)
-            if (h) g_by_any.emplace(h, g_recs.size());
-        g_recs.push_back(r);
+            if (h) s.by_any.emplace(h, s.recs.size());
+        s.recs.push_back(r);
     }
-    g_stats.loaded = g_recs.size();
+    s.stats.loaded = s.recs.size();
 }
 
-void append_record(const Rec& r) {
+void append_record(const State& s, const Rec& r) {
     bool fresh = false;
     {
-        std::ifstream t(g_path, std::ios::binary | std::ios::ate);
+        std::ifstream t(s.path, std::ios::binary | std::ios::ate);
         fresh = !t || t.tellg() < 16;
     }
-    std::ofstream f(g_path, std::ios::binary | std::ios::app);
+    std::ofstream f(s.path, std::ios::binary | std::ios::app);
     if (!f) return;
     if (fresh) {
         const uint32_t size = static_cast<uint32_t>(kRestBytes), pad = 0;
@@ -196,15 +206,16 @@ void append_record(const Rec& r) {
 void worker_main() {
     log_set_thread_name("nvn-prewarm");
     set_compile_thread_priority();
+    State& s = S();
     for (;;) {
         std::shared_ptr<Job> j;
         bool urgent = false;                   // moved ahead: the game set one of its programs, a draw is near
         {
-            std::unique_lock<std::mutex> lk(g_mu);
-            g_cv.wait(lk, [] { return g_stop || !g_queue.empty(); });
-            if (g_stop) return;
-            j = std::move(g_queue.front());
-            g_queue.pop_front();
+            std::unique_lock<std::mutex> lk(s.mu);
+            s.cv.wait(lk, [&] { return s.stop || !s.queue.empty(); });
+            if (s.stop) return;
+            j = std::move(s.queue.front());
+            s.queue.pop_front();
             if (j->state != 0) continue;       // built already (it was moved ahead) or a draw took it over
             j->state = 1;
             urgent = j->promoted;
@@ -218,14 +229,14 @@ void worker_main() {
         }
         bool next_urgent = false;
         {
-            std::lock_guard<std::mutex> lk(g_mu);
+            std::lock_guard<std::mutex> lk(s.mu);
             j->state = 2;
-            for (const auto& n : g_queue) {    // the next job this thread would take: no sleep before one a draw is near
+            for (const auto& n : s.queue) {    // the next job this thread would take: no sleep before one a draw is near
                 if (n->state != 0) continue;
                 next_urgent = n->promoted;
                 break;
             }
-            if (p) ++g_stats.built; else ++g_stats.failed;
+            if (p) ++s.stats.built; else ++s.stats.failed;
             if (j->up) {                       // a draw linked it meanwhile: this one replaces the linked one (gpl_take_upgrade)
                 j->up->pipe = p;
                 j->up->state.store(1, std::memory_order_release);
@@ -234,13 +245,13 @@ void worker_main() {
                 j->pipe = p;
             }
         }
-        g_cv.notify_all();
+        s.cv.notify_all();
         if (!urgent && !next_urgent) pace_shader_work();   // a key-file pipeline built ahead: nothing waits for it yet
     }
 }
 
 // The summary line every 30 s: what was deferred, built at the draw and built in the background since the last one (session totals in brackets).
-void log_summary_locked() {
+void log_summary_locked(const State& s) {
     struct Snap { uint64_t deferred = 0, linked = 0, whole_draw = 0, whole_bg = 0, parts_bg = 0, upgrades = 0; };
     static Snap last;
     const GplStats g = gpl_stats();
@@ -248,11 +259,11 @@ void log_summary_locked() {
     now.deferred = g.draws_deferred;
     now.linked = g.linked;
     now.whole_draw = pipelines_built_at_draw();
-    now.whole_bg = g_stats.built;
+    now.whole_bg = s.stats.built;
     now.parts_bg = g.parts_ahead;
     now.upgrades = g.upgrades_done;
     size_t waiting = 0;
-    for (const auto& j : g_rec_jobs)
+    for (const auto& j : s.rec_jobs)
         if (j && j->state <= 1) ++waiting;
     auto d = [](uint64_t a, uint64_t b) { return static_cast<unsigned long long>(a - b); };
     auto u = [](uint64_t a) { return static_cast<unsigned long long>(a); };
@@ -260,36 +271,37 @@ void log_summary_locked() {
                         "background builds %llu (%llu): whole %llu, parts %llu, upgrades %llu; keys known %zu (%llu from the file, %llu new), %zu still to build",
             d(now.deferred, last.deferred), u(now.deferred), d(now.linked, last.linked), u(now.linked), d(now.whole_draw, last.whole_draw), u(now.whole_draw),
             d(now.whole_bg + now.parts_bg + now.upgrades, last.whole_bg + last.parts_bg + last.upgrades), u(now.whole_bg + now.parts_bg + now.upgrades),
-            d(now.whole_bg, last.whole_bg), d(now.parts_bg, last.parts_bg), d(now.upgrades, last.upgrades), g_recs.size(), u(g_stats.loaded), u(g_stats.recorded),
+            d(now.whole_bg, last.whole_bg), d(now.parts_bg, last.parts_bg), d(now.upgrades, last.upgrades), s.recs.size(), u(s.stats.loaded), u(s.stats.recorded),
             waiting);
     last = now;
 }
 
 void saver_main() {
     log_set_thread_name("nvn-cache-save");
-    std::unique_lock<std::mutex> lk(g_mu);
+    State& s = S();
+    std::unique_lock<std::mutex> lk(s.mu);
     uint64_t logged = 0;
     auto next_summary = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!g_stop) {
-        g_cv.wait_for(lk, std::chrono::seconds(2), [] { return g_stop; });
-        if (g_stop) break;
-        const uint64_t sig = g_stats.recorded + g_stats.queued * 3 + g_stats.built * 5 + g_stats.taken * 7 + g_stats.waited * 11 + g_stats.claimed * 13 +
-                             g_stats.linked_meanwhile * 17 + g_stats.promoted * 19 + g_stats.skipped_busy * 23;
+    while (!s.stop) {
+        s.cv.wait_for(lk, std::chrono::seconds(2), [&] { return s.stop; });
+        if (s.stop) break;
+        const uint64_t sig = s.stats.recorded + s.stats.queued * 3 + s.stats.built * 5 + s.stats.taken * 7 + s.stats.waited * 11 + s.stats.claimed * 13 +
+                             s.stats.linked_meanwhile * 17 + s.stats.promoted * 19 + s.stats.skipped_busy * 23;
         if (sig != logged) {                       // the process may end without a shutdown: say what the prewarm did while it runs
             logged = sig;
             NXLOG_I(kTag, "prewarm so far: %llu recorded, %llu loaded, %llu queued (%llu moved ahead), %llu built ahead (%llu failed), %llu taken by draws (%llu waited %.1f ms), "
                           "%llu linked from parts while building, %llu built by the draw itself, %llu draws skipped while their build ran",
-                    static_cast<unsigned long long>(g_stats.recorded), static_cast<unsigned long long>(g_stats.loaded), static_cast<unsigned long long>(g_stats.queued),
-                    static_cast<unsigned long long>(g_stats.promoted), static_cast<unsigned long long>(g_stats.built), static_cast<unsigned long long>(g_stats.failed),
-                    static_cast<unsigned long long>(g_stats.taken), static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms,
-                    static_cast<unsigned long long>(g_stats.linked_meanwhile), static_cast<unsigned long long>(g_stats.claimed),
-                    static_cast<unsigned long long>(g_stats.skipped_busy));
+                    static_cast<unsigned long long>(s.stats.recorded), static_cast<unsigned long long>(s.stats.loaded), static_cast<unsigned long long>(s.stats.queued),
+                    static_cast<unsigned long long>(s.stats.promoted), static_cast<unsigned long long>(s.stats.built), static_cast<unsigned long long>(s.stats.failed),
+                    static_cast<unsigned long long>(s.stats.taken), static_cast<unsigned long long>(s.stats.waited), s.stats.wait_ms,
+                    static_cast<unsigned long long>(s.stats.linked_meanwhile), static_cast<unsigned long long>(s.stats.claimed),
+                    static_cast<unsigned long long>(s.stats.skipped_busy));
         }
         gpl_progress_log();
         compute_progress_log();
         if (std::chrono::steady_clock::now() >= next_summary) {
             next_summary += std::chrono::seconds(30);
-            log_summary_locked();
+            log_summary_locked(s);
         }
         if (pipeline_cache_dirty()) {
             lk.unlock();
@@ -302,84 +314,87 @@ void saver_main() {
 }  // namespace
 
 void prewarm_init() {
+    State& s = S();
     std::vector<Rec> parts;
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (g_inited) return;
-        g_inited = true;
-        g_stop = false;
-        g_enabled = config_get_bool("nvn", "prewarm", true);
-        g_path = config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin");
-        if (!g_enabled || g_path.empty()) {
-            g_enabled = false;
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.inited) return;
+        s.inited = true;
+        s.stop = false;
+        s.enabled = config_get_bool("nvn", "prewarm", true);
+        s.path = config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin");
+        if (!s.enabled || s.path.empty()) {
+            s.enabled = false;
             return;
         }
-        load_file();
+        load_file(s);
         // [nvn] prewarm_boot = false: a key waits until the game sets one of its shaders (the old behaviour)
         const bool boot = config_get_bool("nvn", "prewarm_boot", true);
-        g_rec_jobs.resize(g_recs.size());
-        for (size_t i = 0; i < g_recs.size(); ++i) {
+        s.rec_jobs.resize(s.recs.size());
+        for (size_t i = 0; i < s.recs.size(); ++i) {
             auto j = std::make_shared<Job>();
-            j->rec = g_recs[i];
+            j->rec = s.recs[i];
             j->digest = digest_of(j->rec.h, j->rec.rest);
-            g_rec_jobs[i] = j;
-            g_jobs[j->digest].push_back(j);
+            s.rec_jobs[i] = j;
+            s.jobs[j->digest].push_back(j);
             if (boot) {
                 j->in_queue = true;
-                g_queue.push_back(j);
+                s.queue.push_back(j);
                 parts.push_back(j->rec);
             }
         }
-        g_stats.queued = boot ? g_recs.size() : 0;
+        s.stats.queued = boot ? s.recs.size() : 0;
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const int64_t want = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 4, 1, 6));   // was hw / 6, 1 to 4 (2 on 16 threads)
-        for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
-        g_saver = std::thread(saver_main);
-        NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s, %zu worker threads; %s", g_recs.size(), g_path.c_str(), g_workers.size(),
+        for (int64_t i = 0; i < want; ++i) s.workers.emplace_back(worker_main);
+        s.saver = std::thread(saver_main);
+        NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s, %zu worker threads; %s", s.recs.size(), s.path.c_str(), s.workers.size(),
                 boot ? "all queued from boot, in the order they were first used" : "each queued when the game sets one of its shaders ([nvn] prewarm_boot is false)");
     }
-    for (const Rec& r : parts) queue_parts(r, false);           // outside g_mu: the pipeline-library side takes its own lock
+    for (const Rec& r : parts) queue_parts(r, false);           // outside s.mu: the pipeline-library side takes its own lock
 }
 
 void prewarm_record(const GraphicsKey& key) {
     Rec r;
     if (!rec_of(key, &r)) return;                               // the record has no room for tessellation stages
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (!g_enabled) return;
-    if (g_recs.size() >= kMaxRecords || !g_digests.insert(digest_of(r.h, r.rest)).second) return;
-    g_recs.push_back(r);
-    g_rec_jobs.push_back(nullptr);                              // built or linked at its draw this session
-    ++g_stats.recorded;
-    append_record(r);
+    State& s = S();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.enabled) return;
+    if (s.recs.size() >= kMaxRecords || !s.digests.insert(digest_of(r.h, r.rest)).second) return;
+    s.recs.push_back(r);
+    s.rec_jobs.push_back(nullptr);                              // built or linked at its draw this session
+    ++s.stats.recorded;
+    append_record(s, r);
 }
 
 size_t prewarm_program(const ShaderInfo* const stages[6]) {
     if (!stages || stages[3] || stages[4]) return 0;            // tessellated programs are not recorded
     prewarm_init();
+    State& s = S();
     std::vector<Rec> ahead;
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_enabled || g_stop) return 0;
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.enabled || s.stop) return 0;
         // The game is about to draw with these shaders: every recorded key that has one of them goes first in line.
         for (int i = 0; i < 3; ++i) {
             if (!stages[i]) continue;
-            auto range = g_by_any.equal_range(parse_hash(stages[i]->hash));
+            auto range = s.by_any.equal_range(parse_hash(stages[i]->hash));
             for (auto it = range.first; it != range.second; ++it) {
-                const std::shared_ptr<Job>& j = g_rec_jobs[it->second];
+                const std::shared_ptr<Job>& j = s.rec_jobs[it->second];
                 if (!j || j->state != 0 || j->promoted) continue;
                 j->promoted = true;
                 if (!j->in_queue) {
                     j->in_queue = true;
-                    ++g_stats.queued;
+                    ++s.stats.queued;
                 }
-                g_queue.push_front(j);
-                ++g_stats.promoted;
+                s.queue.push_front(j);
+                ++s.stats.promoted;
                 ahead.push_back(j->rec);
             }
         }
     }
     if (ahead.empty()) return 0;
-    g_cv.notify_all();
+    s.cv.notify_all();
     for (const Rec& r : ahead) queue_parts(r, true);
     return ahead.size();
 }
@@ -389,12 +404,13 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
     Rec want;
     if (!rec_of(key, &want)) return false;
     const uint64_t digest = digest_of(want.h, want.rest);
-    std::unique_lock<std::mutex> lk(g_mu);
-    if (!g_enabled) return false;
+    State& s = S();
+    std::unique_lock<std::mutex> lk(s.mu);
+    if (!s.enabled) return false;
     std::shared_ptr<Job> j;
     {
-        auto it = g_jobs.find(digest);
-        if (it == g_jobs.end()) return false;
+        auto it = s.jobs.find(digest);
+        if (it == s.jobs.end()) return false;
         for (const auto& e : it->second)
             if (std::memcmp(&e->rec, &want, sizeof want) == 0) { j = e; break; }
     }
@@ -402,11 +418,11 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
     bool asked = false;
     for (;;) {
         if (j->state == 2) {
-            erase_job_locked(j);
+            erase_job_locked(s, j);
             if (!j->pipe) return false;                          // the build failed: the draw tries itself
             *out = j->pipe;
             j->pipe = VK_NULL_HANDLE;
-            ++g_stats.taken;
+            ++s.stats.taken;
             return true;
         }
         if (j->state == 3) return false;
@@ -419,20 +435,20 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
             if (link) {
                 j->up = std::make_shared<PipeUpgrade>();
                 *later = j->up;
-                erase_job_locked(j);
-                ++g_stats.linked_meanwhile;
+                erase_job_locked(s, j);
+                ++s.stats.linked_meanwhile;
                 return false;
             }
         }
         if (j->state == 0) {                                     // still queued: build it here instead of behind the others
             j->state = 3;
-            erase_job_locked(j);
-            ++g_stats.claimed;
+            erase_job_locked(s, j);
+            ++s.stats.claimed;
             return false;
         }
         if (busy) {                                              // being built and not linkable: the draw is skipped, the next one asks again
             *busy = true;
-            ++g_stats.skipped_busy;
+            ++s.stats.skipped_busy;
             return false;
         }
         const auto t0 = std::chrono::steady_clock::now();        // being built: wait for it
@@ -440,51 +456,54 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
         const uint64_t hp0 = on_rt ? nxrt::hitch_ticks() : 0;
         {
             NXFT("prewarm.wait");
-            g_cv.wait(lk, [&] { return j->state == 2 || g_stop; });
+            s.cv.wait(lk, [&] { return j->state == 2 || s.stop; });
         }
         if (on_rt) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - hp0);
-        g_stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        ++g_stats.waited;
+        s.stats.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++s.stats.waited;
         if (j->state != 2) return false;
     }
 }
 
 void prewarm_shutdown() {
+    State& s = S();
     std::vector<std::thread> workers;
     std::thread saver;
     {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (!g_inited) return;
-        g_stop = true;
-        workers.swap(g_workers);
-        saver = std::move(g_saver);
-        g_queue.clear();
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.inited) return;
+        s.stop = true;
+        workers.swap(s.workers);
+        saver = std::move(s.saver);
+        s.queue.clear();
     }
-    g_cv.notify_all();
-    for (auto& t : workers) t.join();
+    s.cv.notify_all();
+    for (auto& t : workers)
+        if (t.joinable()) t.join();
     if (saver.joinable()) saver.join();
-    std::lock_guard<std::mutex> lk(g_mu);
-    for (auto& [h, vec] : g_jobs)
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (auto& [h, vec] : s.jobs)
         for (auto& j : vec)
             if (j->state == 2 && j->pipe) vkDestroyPipeline(vkdev(), j->pipe, nullptr);     // built and never used
-    g_jobs.clear();
+    s.jobs.clear();
     NXLOG_I(kTag, "prewarm: %llu recorded, %llu loaded, %llu queued, %llu built ahead (%llu failed), %llu taken (%llu waited %.1f ms), %llu linked from parts while building, "
                   "%llu taken over by a draw",
-            static_cast<unsigned long long>(g_stats.recorded), static_cast<unsigned long long>(g_stats.loaded), static_cast<unsigned long long>(g_stats.queued),
-            static_cast<unsigned long long>(g_stats.built), static_cast<unsigned long long>(g_stats.failed), static_cast<unsigned long long>(g_stats.taken),
-            static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms, static_cast<unsigned long long>(g_stats.linked_meanwhile),
-            static_cast<unsigned long long>(g_stats.claimed));
-    g_inited = false;
-    g_stats = PrewarmStats{};
-    g_recs.clear();
-    g_rec_jobs.clear();
-    g_by_any.clear();
-    g_digests.clear();
+            static_cast<unsigned long long>(s.stats.recorded), static_cast<unsigned long long>(s.stats.loaded), static_cast<unsigned long long>(s.stats.queued),
+            static_cast<unsigned long long>(s.stats.built), static_cast<unsigned long long>(s.stats.failed), static_cast<unsigned long long>(s.stats.taken),
+            static_cast<unsigned long long>(s.stats.waited), s.stats.wait_ms, static_cast<unsigned long long>(s.stats.linked_meanwhile),
+            static_cast<unsigned long long>(s.stats.claimed));
+    s.inited = false;
+    s.stats = PrewarmStats{};
+    s.recs.clear();
+    s.rec_jobs.clear();
+    s.by_any.clear();
+    s.digests.clear();
 }
 
 PrewarmStats prewarm_stats() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    return g_stats;
+    State& s = S();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.stats;
 }
 
 // The game set a program's shaders: its recorded pipelines go first in line. Programs with both a vertex and a fragment shader also get
@@ -496,37 +515,36 @@ void prewarm_program_shaders(const ShaderInfo* const stages[6]) {
 
 void flush_caches() { pipeline_cache_flush(); }
 
-// Gauges (nxrt/gauge.h). The callbacks take g_mu; they are removed before the containers they read are destroyed.
+// Gauges (nxrt/gauge.h). State is never destroyed, so the callbacks stay valid for the life of the process.
 namespace {
-struct PrewarmGauges {
-    PrewarmGauges() {
-        nxrt::gauge_register("nvn.prewarm.records", [] {
-            std::lock_guard<std::mutex> lk(g_mu);
-            return static_cast<int64_t>(g_recs.size());
-        });
-        nxrt::gauge_register("nvn.prewarm.records.bytes", [] {
-            std::lock_guard<std::mutex> lk(g_mu);
-            return static_cast<int64_t>(g_recs.size() * sizeof(Rec));
-        });
-        nxrt::gauge_register("nvn.prewarm.digests", [] {
-            std::lock_guard<std::mutex> lk(g_mu);
-            return static_cast<int64_t>(g_digests.size());
-        });
-        nxrt::gauge_register("nvn.prewarm.queue", [] {
-            std::lock_guard<std::mutex> lk(g_mu);
-            return static_cast<int64_t>(g_queue.size());
-        });
-        nxrt::gauge_register("nvn.prewarm.jobs", [] {
-            std::lock_guard<std::mutex> lk(g_mu);
-            return static_cast<int64_t>(g_jobs.size());
-        });
-    }
-    ~PrewarmGauges() {
-        for (const char* n : {"nvn.prewarm.records", "nvn.prewarm.records.bytes", "nvn.prewarm.digests", "nvn.prewarm.queue", "nvn.prewarm.jobs"})
-            nxrt::gauge_unregister(n);
-    }
-};
-PrewarmGauges g_prewarm_gauges;
+const bool g_prewarm_gauges = [] {
+    nxrt::gauge_register("nvn.prewarm.records", [] {
+        State& s = S();
+        std::lock_guard<std::mutex> lk(s.mu);
+        return static_cast<int64_t>(s.recs.size());
+    });
+    nxrt::gauge_register("nvn.prewarm.records.bytes", [] {
+        State& s = S();
+        std::lock_guard<std::mutex> lk(s.mu);
+        return static_cast<int64_t>(s.recs.size() * sizeof(Rec));
+    });
+    nxrt::gauge_register("nvn.prewarm.digests", [] {
+        State& s = S();
+        std::lock_guard<std::mutex> lk(s.mu);
+        return static_cast<int64_t>(s.digests.size());
+    });
+    nxrt::gauge_register("nvn.prewarm.queue", [] {
+        State& s = S();
+        std::lock_guard<std::mutex> lk(s.mu);
+        return static_cast<int64_t>(s.queue.size());
+    });
+    nxrt::gauge_register("nvn.prewarm.jobs", [] {
+        State& s = S();
+        std::lock_guard<std::mutex> lk(s.mu);
+        return static_cast<int64_t>(s.jobs.size());
+    });
+    return true;
+}();
 }  // namespace
 
 }  // namespace nxrt::nvn::be::gpu
