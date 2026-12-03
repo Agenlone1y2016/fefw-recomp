@@ -190,8 +190,11 @@ inline size_t format_throw_fallback(const EXCEPTION_POINTERS* ep, const MEMORYST
 }
 
 // Last-resort output when NXLOG_E itself throws (e.g. zero commit free or original throw occurred while holding the
-// async log queue mutex): writes directly to stderr and appends to the open log file without allocating or locking.
-inline void write_raw_throw_fallback(const char* msg, size_t len, const char* log_file_path) noexcept {
+// async log queue mutex): writes directly to stderr and coordinates with the open log stream via `write_raw` so
+// subsequent log writes advance past this line instead of overwriting it. Only if the log stream is busy/unavailable
+// does it fall back to a separate `<log_file_path>.oom.txt` sidecar file.
+inline void write_raw_throw_fallback(const char* msg, size_t len, bool (*write_raw)(const char*, size_t),
+                                     const char* log_file_path) noexcept {
     if (!msg || len == 0) return;
     char line[2304];
     const size_t clamped = len < 2048 ? len : 2048;
@@ -201,14 +204,25 @@ inline void write_raw_throw_fallback(const char* msg, size_t len, const char* lo
     const size_t wlen = static_cast<size_t>(wn) < sizeof line ? static_cast<size_t>(wn) : sizeof line - 1;
     std::fwrite(line, 1, wlen, stderr);
     std::fflush(stderr);
-    if (log_file_path && log_file_path[0]) {
-        HANDLE h = CreateFileA(log_file_path, FILE_APPEND_DATA,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            DWORD written = 0;
-            WriteFile(h, line, static_cast<DWORD>(wlen), &written, nullptr);
-            CloseHandle(h);
+    bool wrote_log = false;
+    if (write_raw) {
+        try {
+            wrote_log = write_raw(line, wlen);
+        } catch (...) {
+        }
+    }
+    if (!wrote_log && log_file_path && log_file_path[0]) {
+        char oom_path[1024];
+        const int pn = std::snprintf(oom_path, sizeof oom_path, "%s.oom.txt", log_file_path);
+        if (pn > 0 && static_cast<size_t>(pn) < sizeof oom_path) {
+            HANDLE h = CreateFileA(oom_path, FILE_APPEND_DATA,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                WriteFile(h, line, static_cast<DWORD>(wlen), &written, nullptr);
+                CloseHandle(h);
+            }
         }
     }
 }
@@ -216,6 +230,7 @@ inline void write_raw_throw_fallback(const char* msg, size_t len, const char* lo
 struct RenderThrowCallbacks {
     std::string (*build_report)(void* ep) = nullptr;
     void (*log_error)(const char* prefix, const char* body) = nullptr;
+    bool (*write_raw)(const char* data, size_t len) = nullptr;
     const char* (*get_log_path)() = nullptr;
 };
 
@@ -298,7 +313,7 @@ inline LONG handle_render_throw(EXCEPTION_POINTERS* ep, bool on_render, bool& in
                 } catch (...) {
                 }
             }
-            write_raw_throw_fallback(buf, n, lp);
+            write_raw_throw_fallback(buf, n, cb.write_raw, lp);
         }
     }
     return EXCEPTION_CONTINUE_SEARCH;

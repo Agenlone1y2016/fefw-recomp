@@ -273,6 +273,17 @@ const char* log_path() {
     return g_path.c_str();  // valid until the next log_init or log_shutdown
 }
 
+bool log_write_raw_emergency(const char* data, size_t len) noexcept {
+    if (!data || len == 0) return false;
+    // Try-lock g_fmu (recursive: succeeds if this thread already holds it; never blocks or deadlocks if another
+    // thread holds it) and write straight through g_file so the stream position advances past this line.
+    std::unique_lock<std::recursive_mutex> f(g_fmu, std::try_to_lock);
+    if (!f.owns_lock() || !g_file) return false;
+    const size_t written = std::fwrite(data, 1, len, g_file);
+    std::fflush(g_file);
+    return written == len;
+}
+
 void log_set_thread_name(const char* name) {
     std::snprintf(t_name, sizeof t_name, "%s", name ? name : "");
     // Also the Windows thread description, so the [diag] budget thread table and external profilers see the runtime's worker names.

@@ -36,6 +36,7 @@ struct Harness {
     bool build_throws_under_mutex = false;
     bool log_throws_deadlock = false;
     bool log_throws_bad_alloc = false;
+    bool use_real_log_raw = false;
     int build_calls = 0;
     int log_calls = 0;
 };
@@ -68,6 +69,11 @@ void harness_log_error(const char* prefix, const char* body) {
     h.logs.push_back(std::move(line));
 }
 
+bool harness_write_raw(const char* data, size_t len) {
+    if (!g_h || !g_h->use_real_log_raw) return false;
+    return nxrt::log_write_raw_emergency(data, len);
+}
+
 const char* harness_log_path() { return g_h ? g_h->raw_log_path.c_str() : ""; }
 
 LONG WINAPI harness_veh(EXCEPTION_POINTERS* ep) {
@@ -82,6 +88,7 @@ struct ScopedHarness {
     ScopedHarness() {
         h.cb.build_report = &harness_build_report;
         h.cb.log_error = &harness_log_error;
+        h.cb.write_raw = &harness_write_raw;
         h.cb.get_log_path = &harness_log_path;
         h.state.init_modules(reinterpret_cast<const void*>(&harness_veh));
         g_h = &h;
@@ -237,20 +244,25 @@ NXTEST(oom_inside_report_builder_does_not_deadlock_or_replace_exception) {
 NXTEST(double_failure_writes_raw_fallback_to_open_log_file) {
     namespace fs = std::filesystem;
     const std::string tmp_path = (fs::temp_directory_path() / "nxrt_render_throw_veh_raw_test.log").string();
+    const std::string oom_path = tmp_path + ".oom.txt";
     std::remove(tmp_path.c_str());
-    {
-        std::ofstream seed(tmp_path, std::ios::binary);
-        seed << "[  0.000000 I t0 test] seed line\n";
-    }
-    // Keep the log file open via C stdio fopen (just like nxrt::log_init) while verifying CreateFileA append works.
-    FILE* open_fp = std::fopen(tmp_path.c_str(), "a");
-    REQUIRE(open_fp != nullptr);
+    std::remove(oom_path.c_str());
+
+    // Open the real logger in production ("w") mode so g_file uses its own stream position.
+    nxrt::LogOptions lo;
+    lo.path = tmp_path.c_str();
+    lo.level = nxrt::LogLevel::Info;
+    lo.to_stderr = false;
+    lo.keep_previous = false;
+    nxrt::log_init(lo);
+    NXLOG_E("test", "before-oom seed line");
 
     {
         ScopedHarness sh;
         sh.h.on_render = true;
         sh.h.build_throws_under_mutex = true;
         sh.h.log_throws_deadlock = true;
+        sh.h.use_real_log_raw = true;
         sh.h.raw_log_path = tmp_path;
 
         bool caught_bad_alloc = false;
@@ -267,14 +279,82 @@ NXTEST(double_failure_writes_raw_fallback_to_open_log_file) {
         CHECK(!sh.h.in_handler);
     }
 
-    std::fclose(open_fp);
+    // Subsequent normal logging through g_file ("w") must advance after the emergency line, not overwrite it.
+    NXLOG_E("test", "after-oom follow-up line");
+    nxrt::log_flush();
+    nxrt::log_shutdown();
+
     const std::string content = read_text(tmp_path);
     std::remove(tmp_path.c_str());
+    std::remove(oom_path.c_str());
 
-    CHECK(contains(content, "raw-oom E"));
+    const size_t p_before = content.find("before-oom seed line");
+    const size_t p_raw = content.find("raw-oom E");
+    const size_t p_after = content.find("after-oom follow-up line");
+    CHECK(p_before != std::string::npos);
+    CHECK(p_raw != std::string::npos);
+    CHECK(p_after != std::string::npos);
+    CHECK(p_before < p_raw && p_raw < p_after);
     CHECK(contains(content, "low-memory fallback"));
     CHECK(contains(content, "HOST EXCEPTION 0xE06D7363"));
     CHECK(contains(content, "+0x"));
+
+    // Leave global logger cleanly attached to no file for subsequent test groups.
+    nxrt::LogOptions clean;
+    clean.path = "";
+    clean.to_stderr = false;
+    nxrt::log_init(clean);
+}
+
+NXTEST(busy_log_stream_writes_separate_oom_file_without_corrupting_log) {
+    namespace fs = std::filesystem;
+    const std::string tmp_path = (fs::temp_directory_path() / "nxrt_render_throw_veh_sidecar_test.log").string();
+    const std::string oom_path = tmp_path + ".oom.txt";
+    std::remove(tmp_path.c_str());
+    std::remove(oom_path.c_str());
+
+    // Simulate production "w" stream held by another thread: write_raw returns false so the fallback must use
+    // a separate sidecar file rather than writing through an uncoordinated second handle to tmp_path.
+    FILE* open_fp = std::fopen(tmp_path.c_str(), "w");
+    REQUIRE(open_fp != nullptr);
+    std::fputs("[  0.000000 I t0 test] primary-before\n", open_fp);
+    std::fflush(open_fp);
+
+    {
+        ScopedHarness sh;
+        sh.h.on_render = true;
+        sh.h.build_throws_under_mutex = true;
+        sh.h.log_throws_deadlock = true;
+        sh.h.use_real_log_raw = false;   // simulates g_fmu contended by another thread
+        sh.h.raw_log_path = tmp_path;
+
+        bool caught_bad_alloc = false;
+        try {
+            throw std::bad_alloc();
+        } catch (const std::bad_alloc&) {
+            caught_bad_alloc = true;
+        } catch (const std::exception&) {
+        }
+        CHECK(caught_bad_alloc);
+        CHECK_EQ(sh.h.state.reports.load(), 1);
+        CHECK_EQ(sh.h.state.fallback_used.load(), 1u);
+    }
+
+    std::fputs("[  0.001000 I t0 test] primary-after\n", open_fp);
+    std::fclose(open_fp);
+
+    const std::string primary = read_text(tmp_path);
+    const std::string sidecar = read_text(oom_path);
+    std::remove(tmp_path.c_str());
+    std::remove(oom_path.c_str());
+
+    CHECK(contains(primary, "primary-before"));
+    CHECK(contains(primary, "primary-after"));
+    CHECK(!contains(primary, "raw-oom E"));
+    CHECK(contains(sidecar, "raw-oom E"));
+    CHECK(contains(sidecar, "low-memory fallback"));
+    CHECK(contains(sidecar, "HOST EXCEPTION 0xE06D7363"));
+    CHECK(contains(sidecar, "+0x"));
 }
 
 NXTEST(non_render_thread_and_non_cxx_exceptions_are_ignored) {

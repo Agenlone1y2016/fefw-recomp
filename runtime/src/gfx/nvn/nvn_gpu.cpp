@@ -278,6 +278,7 @@ RenderThrowState g_render_throw;
 
 std::string render_throw_build_report(void* ep) { return nxrt::crash_build_report(ep); }
 void render_throw_log_error(const char* prefix, const char* body) { NXLOG_E(kTag, "%s%s", prefix, body); }
+bool render_throw_write_raw(const char* data, size_t len) { return nxrt::log_write_raw_emergency(data, len); }
 const char* render_throw_log_path() { return nxrt::log_path(); }
 
 // A C++ exception thrown on the render thread is caught by render_loop or submit_on_render_thread, which aborts that
@@ -285,7 +286,8 @@ const char* render_throw_log_path() { return nxrt::log_path(); }
 // where it came from). Driver-internal C++ exceptions are ignored, and OOM/re-entrancy inside report generation falls
 // back to an allocation-free stack dump instead of recursing or replacing the original exception.
 LONG WINAPI render_throw_report(EXCEPTION_POINTERS* ep) {
-    static constexpr RenderThrowCallbacks kCb{&render_throw_build_report, &render_throw_log_error, &render_throw_log_path};
+    static constexpr RenderThrowCallbacks kCb{&render_throw_build_report, &render_throw_log_error,
+                                              &render_throw_write_raw, &render_throw_log_path};
     return handle_render_throw(ep, t_render_thread, t_in_render_throw_report, g_render_throw, kCb);
 }
 
@@ -403,9 +405,23 @@ VkCommandBuffer record_batch_out_flush(Slot& s, bool* oom_fallback = nullptr) {
     if (!out_has_batched()) return VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (!s.split_free.empty()) {
+        try {
+            s.split_used.reserve(s.split_used.size() + 1);
+        } catch (const std::bad_alloc&) {
+            if (oom_fallback) *oom_fallback = true;
+            return VK_NULL_HANDLE;
+        }
         cb = s.split_free.back();
         s.split_free.pop_back();
     } else {
+        try {
+            // Reserve both vectors before allocating so returning split_used to split_free on reset/abort cannot allocate.
+            s.split_free.reserve(s.split_used.size() + 1);
+            s.split_used.reserve(s.split_used.size() + 1);
+        } catch (const std::bad_alloc&) {
+            if (oom_fallback) *oom_fallback = true;
+            return VK_NULL_HANDLE;
+        }
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = s.pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -556,9 +572,21 @@ bool split_submission(Frame& f) {
     nxrt::HitchTimer split_timer(nxrt::kHpRenderSplit);   // the budget's "split submissions" per frame
     VkCommandBuffer next = VK_NULL_HANDLE;     // the buffer for the rest first: without one nothing is split
     if (!s.split_free.empty()) {
+        try {
+            s.split_used.reserve(s.split_used.size() + 1);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
         next = s.split_free.back();
         s.split_free.pop_back();
     } else {
+        try {
+            // Reserve both vectors before allocating so returning split_used to split_free on reset/abort cannot allocate.
+            s.split_free.reserve(s.split_used.size() + 1);
+            s.split_used.reserve(s.split_used.size() + 1);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ai.commandPool = s.pool;
         ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;

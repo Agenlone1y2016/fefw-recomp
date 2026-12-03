@@ -4,6 +4,7 @@
 //   seconds since log_init, level letter (E W I D T), host thread id, guest/host thread name (log_set_thread_name).
 #pragma once
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 
 namespace nxrt {
@@ -28,6 +29,9 @@ void log_set_level(LogLevel l);
 LogLevel log_level();
 bool log_enabled(LogLevel l);          // l <= current level
 const char* log_path();                // path of the file actually open ("" when none)
+// Allocation-free emergency write straight into the open log stream (for VEH / OOM paths when NXLOG_E cannot
+// allocate or acquire the async queue lock). Returns false if the file lock is busy or no log file is open.
+bool log_write_raw_emergency(const char* data, size_t len) noexcept;
 double log_uptime();                   // seconds since log_init, as in each line's prefix (0 before it)
 void log_set_thread_name(const char* name);   // copied; shown in the line prefix of this thread
 const char* log_thread_name();
