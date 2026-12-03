@@ -61,3 +61,19 @@ TEST_MOD_EXPORT int nxmod_init_v6(const NxModApi* api, const char*) {
     if (api->get_interface(api, nullptr, 0) != nullptr) return 30;
     return 0;
 }
+
+// Throws and rethrows C++ exceptions entirely inside this DLL (simulating a third-party driver DLL).
+TEST_MOD_EXPORT int nxmod_test_cxx_throw_and_rethrow() {
+    int caught = 0;
+    try {
+        try {
+            throw 42;
+        } catch (...) {
+            ++caught;
+            throw;
+        }
+    } catch (...) {
+        ++caught;
+    }
+    return caught;
+}

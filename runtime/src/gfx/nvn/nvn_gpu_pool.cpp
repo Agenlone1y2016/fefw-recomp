@@ -2681,25 +2681,37 @@ bool overlaps(const OutEntry& e, uint64_t lo, uint64_t hi) {      // page granul
 
 // After entries of m covering [first, last] were removed or changed (lock held): pages no non-stale entry covers any more are not newer
 // in the copy; pages no guarded entry covers lose their guard.
+void settle_live(Mirror* m, uint64_t first, uint64_t last, size_t live_count) {
+    if (!m || first > last) return;
+    constexpr uint64_t kChunk = 4096;
+    uint8_t cov[kChunk];   // 1: some non-stale mirror-chunk entry, 2: some guarded entry
+    for (uint64_t chunk_first = first; chunk_first <= last;) {
+        const uint64_t count = std::min<uint64_t>(kChunk, last - chunk_first + 1);
+        const uint64_t chunk_last = chunk_first + count - 1;
+        std::memset(cov, 0, static_cast<size_t>(count));
+        for (size_t i = 0; i < live_count; ++i) {
+            const OutEntry& e = g_out[i];
+            if (e.m != m || e.last < chunk_first || e.first > chunk_last) continue;
+            const uint64_t a = std::max(e.first, chunk_first), b = std::min(e.last, chunk_last);
+            const uint8_t bits = static_cast<uint8_t>(((!e.mirror_stale && !e.is_shadow) ? 1 : 0) | (e.guarded ? 2 : 0));
+            for (uint64_t p = a; p <= b; ++p) cov[static_cast<size_t>(p - chunk_first)] |= bits;
+        }
+        for (uint64_t p = chunk_first; p <= chunk_last; ++p)
+            if (!(cov[static_cast<size_t>(p - chunk_first)] & 1)) bits_set(m->gpu_new.get(), p, p, false);
+        for (uint64_t p = chunk_first; p <= chunk_last;) {
+            if (cov[static_cast<size_t>(p - chunk_first)] & 2) { ++p; continue; }
+            uint64_t q = p + 1;
+            while (q <= chunk_last && !(cov[static_cast<size_t>(q - chunk_first)] & 2)) ++q;
+            mem::ww::unguard(m->ww, p, q - p);
+            p = q;
+        }
+        if (chunk_last == UINT64_MAX) break;
+        chunk_first = chunk_last + 1;
+    }
+}
+
 void settle(Mirror* m, uint64_t first, uint64_t last) {
-    if (!m) return;
-    const uint64_t n = last - first + 1;
-    std::vector<uint8_t> cov(static_cast<size_t>(n), 0);     // 1: some non-stale mirror-chunk entry, 2: some guarded entry
-    for (const OutEntry& e : g_out) {
-        if (e.m != m || e.last < first || e.first > last) continue;
-        const uint64_t a = std::max(e.first, first), b = std::min(e.last, last);
-        const uint8_t bits = static_cast<uint8_t>(((!e.mirror_stale && !e.is_shadow) ? 1 : 0) | (e.guarded ? 2 : 0));
-        for (uint64_t p = a; p <= b; ++p) cov[static_cast<size_t>(p - first)] |= bits;
-    }
-    for (uint64_t p = first; p <= last; ++p)
-        if (!(cov[static_cast<size_t>(p - first)] & 1)) bits_set(m->gpu_new.get(), p, p, false);
-    for (uint64_t p = first; p <= last;) {
-        if (cov[static_cast<size_t>(p - first)] & 2) { ++p; continue; }
-        uint64_t q = p + 1;
-        while (q <= last && !(cov[static_cast<size_t>(q - first)] & 2)) ++q;
-        mem::ww::unguard(m->ww, p, q - p);
-        p = q;
-    }
+    settle_live(m, first, last, g_out.size());
 }
 
 void recompute_bounds() {
@@ -3277,22 +3289,28 @@ void out_abort_serial(uint64_t serial) {
     if (!serial || !out_any()) return;
     std::lock_guard<std::mutex> lk(g_out_mu);
     const OutChanged changed;
-    std::vector<size_t> gone;
+    // Partition in place with zero heap allocations: OOM submission recovery (replay_abort_submit) must never
+    // throw before the empty submission is queued and g->recording is cleared.
+    size_t keep = 0;
     for (size_t i = 0; i < g_out.size(); ++i) {
         OutEntry& e = g_out[i];
         if (e.first_serial == serial) {
             // Remove unconditionally even if out_end_submit already transitioned this newly-created entry
-            // to guarded or batched before throwing; remove_entries() settles and unguards its pages.
+            // to guarded or batched before throwing; settle_live() settles and unguards its pages below.
             e.guarded = false;
             e.batched = false;
-            gone.push_back(i);
         } else {
             if (e.pending) e.pending = false;
             if (e.flushed == serial) e.flushed = 0;
+            if (i != keep) std::swap(g_out[keep], g_out[i]);
+            ++keep;
         }
     }
-    remove_entries(gone);
-    if (gone.empty()) recompute_bounds();
+    for (size_t i = keep; i < g_out.size(); ++i) {
+        if (g_out[i].m) settle_live(g_out[i].m, g_out[i].first, g_out[i].last, keep);
+    }
+    g_out.erase(g_out.begin() + static_cast<std::ptrdiff_t>(keep), g_out.end());
+    recompute_bounds();
 }
 
 void out_retire() {
