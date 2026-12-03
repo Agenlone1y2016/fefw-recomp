@@ -511,47 +511,56 @@ PoolChunk* pool_span(PoolGpu* g, uint64_t off, uint64_t size) {
 // ---- background import --------------------------------------------------------------------------------------------------
 // One worker thread imports pools as they are created. The pool is kept alive by a reference while it is queued or running; the render
 // thread, when it needs a pool that is still in flight, waits for it instead of importing a second time.
-std::mutex g_pf_mu;
-std::condition_variable g_pf_cv;
-std::deque<Ref<MemoryPool>> g_pf_queue;
-std::thread g_pf_thread;
-bool g_pf_stop = false;
-bool g_pf_busy = false;
-uint64_t g_pf_cur_base = 0, g_pf_cur_size = 0;
+// Never destroyed: the importer thread can still be active during ExitProcess / DLL_PROCESS_DETACH without pool_shutdown().
+struct PrefetchState {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Ref<MemoryPool>> queue;
+    std::thread thread;
+    bool stop = false;
+    bool busy = false;
+    uint64_t cur_base = 0, cur_size = 0;
+};
+
+PrefetchState& pf() {
+    static PrefetchState* s = new PrefetchState();
+    return *s;
+}
 
 void prefetch_loop() {
     log_set_thread_name("nvn-pool-import");
+    PrefetchState& st = pf();
     for (;;) {
         Ref<MemoryPool> p;
         {
-            std::unique_lock<std::mutex> lk(g_pf_mu);
-            g_pf_cv.wait(lk, [] { return g_pf_stop || !g_pf_queue.empty(); });
-            if (g_pf_stop) return;
-            p = std::move(g_pf_queue.front());
-            g_pf_queue.pop_front();
-            g_pf_busy = true;
-            g_pf_cur_base = reinterpret_cast<uint64_t>(p->base);
-            g_pf_cur_size = p->size;
+            std::unique_lock<std::mutex> lk(st.mu);
+            st.cv.wait(lk, [&] { return st.stop || !st.queue.empty(); });
+            if (st.stop) return;
+            p = std::move(st.queue.front());
+            st.queue.pop_front();
+            st.busy = true;
+            st.cur_base = reinterpret_cast<uint64_t>(p->base);
+            st.cur_size = p->size;
         }
         int expect = 1;
         if (p->prefetch.compare_exchange_strong(expect, 3)) {   // else: the render thread needed it first and imports it itself
             PoolGpu* g = nullptr;
             if (!p->dead.load()) g = import_pool(p.get());
             {
-                std::lock_guard<std::mutex> lk(g_pf_mu);
+                std::lock_guard<std::mutex> lk(st.mu);
                 p->prefetched.store(g);
                 p->prefetch.store(2);
             }
-            g_pf_cv.notify_all();
+            st.cv.notify_all();
         }
-        p = Ref<MemoryPool>();   // drop Ref before clearing g_pf_busy so ~MemoryPool() queues destroy_pool_gpu before waiters wake
+        p = Ref<MemoryPool>();   // drop Ref before clearing busy so ~MemoryPool() queues destroy_pool_gpu before waiters wake
         {
-            std::lock_guard<std::mutex> lk(g_pf_mu);
-            g_pf_busy = false;
-            g_pf_cur_base = 0;
-            g_pf_cur_size = 0;
+            std::lock_guard<std::mutex> lk(st.mu);
+            st.busy = false;
+            st.cur_base = 0;
+            st.cur_size = 0;
         }
-        g_pf_cv.notify_all();
+        st.cv.notify_all();
     }
 }
 
@@ -578,13 +587,14 @@ void prefetch_pool(MemoryPool* p) {
     if (!enabled || !p || p->is_virtual || !p->base || !p->size || !active()) return;
     // a pool larger than one chunk is imported chunk by chunk as the render thread touches it (pool_chunk), never whole
     if (import_stride() && p->size > import_stride() + import_overlap()) return;
-    std::lock_guard<std::mutex> lk(g_pf_mu);
-    if (g_pf_stop) return;
+    PrefetchState& st = pf();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.stop) return;
     int expect = 0;
     if (!p->prefetch.compare_exchange_strong(expect, 1)) return;
-    if (!g_pf_thread.joinable()) g_pf_thread = std::thread(prefetch_loop);
-    g_pf_queue.push_back(Ref<MemoryPool>::share(p));
-    g_pf_cv.notify_all();
+    if (!st.thread.joinable()) st.thread = std::thread(prefetch_loop);
+    st.queue.push_back(Ref<MemoryPool>::share(p));
+    st.cv.notify_all();
 }
 
 VkBuffer dummy_buffer() {
@@ -675,8 +685,9 @@ BufRef resolve_in_pool(uint64_t gpu_address, uint64_t size, MemoryPool** pool_ou
                 } else if (mp->prefetch.load() == 3) {
                     NXFT("pool.wait");
                     nxrt::HitchTimer ht(nxrt::kHpRenderLockWait);
-                    std::unique_lock<std::mutex> lk(g_pf_mu);
-                    g_pf_cv.wait(lk, [mp] { return mp->prefetch.load() == 2 || g_pf_stop; });
+                    PrefetchState& st = pf();
+                    std::unique_lock<std::mutex> lk(st.mu);
+                    st.cv.wait(lk, [&st, mp] { return mp->prefetch.load() == 2 || st.stop; });
                 }
                 if (mp->prefetch.load() == 2) mp->gpu = mp->prefetched.exchange(nullptr);
                 if (!mp->gpu) mp->gpu = import_pool(mp);
@@ -819,19 +830,20 @@ void mirror_reset_lists();
 void out_unregister_range(uint64_t base, uint64_t size);
 
 void pool_shutdown() {
+    PrefetchState& st = pf();
     {   // stop the importer first: a pool it is working on finishes, queued ones are dropped
-        std::unique_lock<std::mutex> lk(g_pf_mu);
-        g_pf_stop = true;
-        g_pf_queue.clear();
+        std::unique_lock<std::mutex> lk(st.mu);
+        st.stop = true;
+        st.queue.clear();
     }
-    g_pf_cv.notify_all();
-    if (g_pf_thread.joinable()) g_pf_thread.join();
+    st.cv.notify_all();
+    if (st.thread.joinable()) st.thread.join();
     {
-        std::lock_guard<std::mutex> lk(g_pf_mu);
-        g_pf_stop = false;           // a later back end (tests bring it up and down) starts clean
-        g_pf_busy = false;
-        g_pf_cur_base = 0;
-        g_pf_cur_size = 0;
+        std::lock_guard<std::mutex> lk(st.mu);
+        st.stop = false;           // a later back end (tests bring it up and down) starts clean
+        st.busy = false;
+        st.cur_base = 0;
+        st.cur_size = 0;
     }
     std::vector<PoolGpu*> left;
     {
@@ -907,15 +919,16 @@ bool has_direct_live_overlap(uint64_t addr, uint64_t size) {
 }
 
 bool wait_prefetch_overlap(uint64_t addr, uint64_t size) {
+    PrefetchState& st = pf();
     auto overlap = [&] {
-        if (g_pf_busy && ranges_overlap(g_pf_cur_base, g_pf_cur_size, addr, size)) return true;
-        for (const Ref<MemoryPool>& mp : g_pf_queue)
+        if (st.busy && ranges_overlap(st.cur_base, st.cur_size, addr, size)) return true;
+        for (const Ref<MemoryPool>& mp : st.queue)
             if (mp && mp->base && ranges_overlap(reinterpret_cast<uint64_t>(mp->base), mp->size, addr, size)) return true;
         return false;
     };
-    std::unique_lock<std::mutex> lk(g_pf_mu);
+    std::unique_lock<std::mutex> lk(st.mu);
     if (!overlap()) return false;
-    g_pf_cv.wait(lk, [&] { return g_pf_stop || !overlap(); });
+    st.cv.wait(lk, [&] { return st.stop || !overlap(); });
     return true;
 }
 }  // namespace
@@ -1580,6 +1593,7 @@ bool mirror_enabled() { return mirror_mode() != MirrorMode::Off; }
 constexpr VkBufferUsageFlags kMirrorUsage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+// Never destroyed: the spare allocator thread can still be active during ExitProcess / DLL_PROCESS_DETACH without spare_shutdown().
 struct SpareChunk {
     std::mutex mu;
     std::condition_variable cv;
@@ -1587,23 +1601,27 @@ struct SpareChunk {
     gfx::Buffer buf;
     bool want = false, stop = false, failed = false;
 };
-SpareChunk g_spare;
+SpareChunk& spare() {
+    static SpareChunk* s = new SpareChunk();
+    return *s;
+}
 std::atomic<uint64_t> g_spare_taken{0};
 
 void spare_loop() {
-    std::unique_lock<std::mutex> lk(g_spare.mu);
+    SpareChunk& sp = spare();
+    std::unique_lock<std::mutex> lk(sp.mu);
     for (;;) {
-        g_spare.cv.wait(lk, [] { return g_spare.stop || (g_spare.want && !g_spare.buf.buffer); });
-        if (g_spare.stop) return;
-        g_spare.want = false;
+        sp.cv.wait(lk, [&] { return sp.stop || (sp.want && !sp.buf.buffer); });
+        if (sp.stop) return;
+        sp.want = false;
         lk.unlock();
         gfx::Buffer b;
         const bool ok = device().create_buffer(kChunkBytes, kMirrorUsage, gfx::MemoryUse::GpuOnly, &b, "nvn pool mirror (made ahead)") == VK_SUCCESS;
         lk.lock();
-        if (ok && !g_spare.stop) g_spare.buf = b;
+        if (ok && !sp.stop) sp.buf = b;
         else {
             if (ok) device().destroy_buffer(b);
-            g_spare.failed = !ok;            // out of video memory: no more spares this session
+            sp.failed = !ok;            // out of video memory: no more spares this session
             if (!ok) return;
         }
     }
@@ -1611,13 +1629,14 @@ void spare_loop() {
 
 // Releases any pre-allocated spare chunk back to VMA/OS under VRAM pressure. Safe to destroy immediately because the spare has never been submitted.
 uint64_t spare_release() {
+    SpareChunk& sp = spare();
     gfx::Buffer old;
     {
-        std::lock_guard<std::mutex> lk(g_spare.mu);
-        g_spare.want = false;
-        if (g_spare.buf.buffer) {
-            old = g_spare.buf;
-            g_spare.buf = gfx::Buffer{};
+        std::lock_guard<std::mutex> lk(sp.mu);
+        sp.want = false;
+        if (sp.buf.buffer) {
+            old = sp.buf;
+            sp.buf = gfx::Buffer{};
         }
     }
     if (old.buffer) {
@@ -1636,17 +1655,18 @@ gfx::Buffer spare_take(uint64_t budget_left) {
     if (!on) return got;
     const int64_t press = mirror_pressure_percent();
     const bool near_press = press > 0 && mirror_pressure(gfx::video_live_percent(), gfx::video_usage_percent(), static_cast<int>(press)).proactive;
-    std::lock_guard<std::mutex> lk(g_spare.mu);
-    if (g_spare.failed || g_spare.stop) return got;
-    if (g_spare.buf.buffer) {
-        got = g_spare.buf;
-        g_spare.buf = gfx::Buffer{};
+    SpareChunk& sp = spare();
+    std::lock_guard<std::mutex> lk(sp.mu);
+    if (sp.failed || sp.stop) return got;
+    if (sp.buf.buffer) {
+        got = sp.buf;
+        sp.buf = gfx::Buffer{};
         g_spare_taken.fetch_add(1, std::memory_order_relaxed);
     }
     if (!near_press && budget_left >= 2 * kChunkBytes) {
-        if (!g_spare.th.joinable()) g_spare.th = std::thread(spare_loop);
-        g_spare.want = true;
-        g_spare.cv.notify_one();
+        if (!sp.th.joinable()) sp.th = std::thread(spare_loop);
+        sp.want = true;
+        sp.cv.notify_one();
     }
     return got;
 }
@@ -1728,16 +1748,17 @@ uint64_t mirror_evict_idle(uint64_t want_bytes, uint32_t min_idle_ms, const char
 }
 
 void spare_shutdown() {
+    SpareChunk& sp = spare();
     {
-        std::lock_guard<std::mutex> lk(g_spare.mu);
-        g_spare.stop = true;
+        std::lock_guard<std::mutex> lk(sp.mu);
+        sp.stop = true;
     }
-    g_spare.cv.notify_all();
-    if (g_spare.th.joinable()) g_spare.th.join();
-    std::lock_guard<std::mutex> lk(g_spare.mu);
-    if (g_spare.buf.buffer) device().destroy_buffer(g_spare.buf);
-    g_spare.buf = gfx::Buffer{};
-    g_spare.stop = g_spare.want = g_spare.failed = false;   // a later back end (tests) starts clean
+    sp.cv.notify_all();
+    if (sp.th.joinable()) sp.th.join();
+    std::lock_guard<std::mutex> lk(sp.mu);
+    if (sp.buf.buffer) device().destroy_buffer(sp.buf);
+    sp.buf = gfx::Buffer{};
+    sp.stop = sp.want = sp.failed = false;   // a later back end (tests) starts clean
 }
 
 // The chunk of the copy that holds page `page`, made now if it is not yet (null: over the budget or out of video memory).
