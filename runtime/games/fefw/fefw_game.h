@@ -8,8 +8,10 @@
 // (game-build/fefw/fefw_main.cpp) calls nxrt_register_game_fefw() before nxrt::init().
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "nxrt/game.h"
 
@@ -118,6 +120,10 @@ struct MouseInfo {
 void mouse_install(uint64_t base);
 void mouse_frame();                    // main thread, once per frame
 MouseInfo mouse_info();
+
+// fefw_core.cpp: zstd decompression for game assets (handles both declared content size and streaming frames without one).
+constexpr size_t kMaxFontBytes = 64ull << 20;
+bool decompress_zst(const std::vector<uint8_t>& comp, std::vector<uint8_t>& out, size_t max_bytes = kMaxFontBytes);
 
 // fefw_prompts.cpp: the button glyphs of the game's text follow the controller in use ([prompts] style; notes/prompts.md)
 void prompts_install(play::GameHost* host);

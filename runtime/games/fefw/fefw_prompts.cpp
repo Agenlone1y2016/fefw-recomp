@@ -19,8 +19,6 @@
 // the tab of L, the larger tab of ZL), and the symbol or text is cut out of it, so they sit and scale like the game's. Xbox A/B/X/Y use
 // the game's own A/B/X/Y glyphs (the same letters), mouse buttons its own mouse glyphs (U+E11A..E11C). Letters come from a small stroke
 // font defined below. No artwork is copied from anywhere.
-#include <zstd.h>
-
 #include <algorithm>
 #include <cctype>
 #include <array>
@@ -328,23 +326,13 @@ uint32_t rd32(const std::vector<uint8_t>& b, size_t o) {
     return o + 4 <= b.size() ? static_cast<uint32_t>(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (static_cast<uint32_t>(b[o + 3]) << 24)) : 0;
 }
 
-bool read_zst(const std::filesystem::path& p, std::vector<uint8_t>& out) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return false;
-    std::vector<uint8_t> comp((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const unsigned long long n = ZSTD_getFrameContentSize(comp.data(), comp.size());
-    if (n == ZSTD_CONTENTSIZE_ERROR || n == ZSTD_CONTENTSIZE_UNKNOWN || n > (64ull << 20)) return false;
-    out.resize(static_cast<size_t>(n));
-    const size_t r = ZSTD_decompress(out.data(), out.size(), comp.data(), comp.size());
-    return !ZSTD_isError(r) && r == n;
-}
-
 // FFNT 4.x: FINF (glyph, width and map pointers), TGLP (cells and the sheet: a BNTX with one BRTI and its BRTD data), CMAP chain.
-bool load_font(Font& f, const std::string& romfs) {
-    std::vector<uint8_t> b;
-    const std::filesystem::path p = std::filesystem::path(romfs) / "Font" / f.file;
-    if (!read_zst(p, b) || b.size() < 0x40 || std::memcmp(b.data(), "FFNT", 4) != 0) {
-        NXLOG_W(kTag, "%s: cannot read the font", p.string().c_str());
+bool load_font(Font& f) {
+    const std::string rom_path = std::string("/Font/") + f.file;
+    std::vector<uint8_t> comp, b;
+    if (!services::romfs_read_file(rom_path, comp, kMaxFontBytes) || !decompress_zst(comp, b, kMaxFontBytes) || b.size() < 0x40 ||
+        std::memcmp(b.data(), "FFNT", 4) != 0) {
+        NXLOG_W(kTag, "%s (from %s): cannot read the font", rom_path.c_str(), services::romfs_dir().c_str());
         return false;
     }
     const size_t finf = rd16(b, 6);
@@ -680,7 +668,7 @@ void dump_pgm(const std::string& dir, const std::string& name, const Img& im) {
     if (dir.empty()) return;
     std::string fn = name;
     for (char& c : fn) if (c == '/' || c == ' ') c = '_';
-    std::ofstream o(std::filesystem::path(dir) / (fn + ".pgm"), std::ios::binary);
+    std::ofstream o(std::filesystem::path(std::u8string(dir.begin(), dir.end())) / (fn + ".pgm"), std::ios::binary);
     o << "P5\n" << im.w << " " << im.h << "\n255\n";
     o.write(reinterpret_cast<const char*>(im.a.data()), static_cast<std::streamsize>(im.a.size()));
 }
@@ -816,9 +804,8 @@ void prompts_frame() {
     if (!s.enabled || !s.host) return;
     if (!s.tried) {
         s.tried = true;
-        const std::string romfs = services::romfs_dir();
         int n = 0;
-        for (Font& f : s.fonts) n += load_font(f, romfs) ? 1 : 0;
+        for (Font& f : s.fonts) n += load_font(f) ? 1 : 0;
         if (!n) { s.enabled = false; NXLOG_W(kTag, "no extension font read: the game's glyphs stay"); return; }
     }
     // the sheets are uploaded once the game first draws with them; look every half second (only textures of their size and format)

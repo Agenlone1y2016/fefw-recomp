@@ -29,7 +29,8 @@ class RomfsImage {
 public:
     RomfsImage();
     ~RomfsImage();
-    // Scans `host_dir` (recursively; names are taken as UTF-8 from the host paths) and builds the tables. `host_dir` may also name a .nup
+    // Scans `host_dir` (recursively; names are taken as UTF-8 from the host paths, ignoring macOS AppleDouble `._*` and `.DS_Store`
+    // metadata entries) and builds the tables. `host_dir` may also name a .nup
     // package (nxrt/nup.h): its RomFS is served from the package file. False with *err set when the
     // folder does not exist or an entry cannot be described. Replaces an earlier build.
     // `overlays` are host folders laid over the tree in order (RomFS mods, LayeredFS style; a later one wins): a file at the same path
@@ -51,6 +52,7 @@ public:
         uint64_t data_offset = 0;                           // header.file_partition_ofs
         uint32_t overlay_files = 0;                         // files served from overlays (replaced or added)
         uint32_t edited_files = 0;                          // files served from memory after an edit (RomfsEdits)
+        uint32_t skipped_metadata = 0;                      // macOS metadata entries (._*, .DS_Store) ignored during scan
     };
     Stats stats() const;
     // Image offset and size of a file by its path inside the image ("/a/b.bin", case sensitive), for tests and logs. False when absent.

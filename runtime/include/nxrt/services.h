@@ -130,4 +130,11 @@ uint64_t language_code_u64(Language l);  // the same string as the little-endian
 std::string romfs_dir();
 std::string save_dir();
 
+// Reads a whole file from the game's RomFS by its image path ("/Font/__nintendo_ext_003.bffnt.zst", leading '/' optional).
+// When fsp-srv has already built the RomFS image, reads straight from it (so .nup packages, RomFS mod overlays, code-mod edits,
+// UTF-8 host paths and extended-length host paths all work with no extra scan). Before the image is built, falls back to reading
+// directly from romfs_dir() (supporting both uncompressed .nup packages and loose folders with UTF-8 / extended-length paths).
+// False when the file is absent, exceeds max_bytes, or cannot be read.
+bool romfs_read_file(const std::string& image_path, std::vector<uint8_t>& out, uint64_t max_bytes = 64ull << 20);
+
 }  // namespace nxrt::services

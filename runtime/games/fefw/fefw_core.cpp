@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include "nxrt/services.h"
 
@@ -113,6 +115,53 @@ void title_defaults(services::TitleProfile& p) {
 }
 
 }  // namespace
+
+bool decompress_zst(const std::vector<uint8_t>& comp, std::vector<uint8_t>& out, size_t max_bytes) {
+    out.clear();
+    if (comp.empty()) return false;
+    const unsigned long long n = ZSTD_getFrameContentSize(comp.data(), comp.size());
+    if (n == ZSTD_CONTENTSIZE_ERROR) return false;
+    if (n != ZSTD_CONTENTSIZE_UNKNOWN) {
+        if (n > max_bytes) return false;
+        out.resize(static_cast<size_t>(n));
+        const size_t r = ZSTD_decompress(out.data(), out.size(), comp.data(), comp.size());
+        if (ZSTD_isError(r) || r != n) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+    // Streaming fallback when the frame header omits the decompressed content size (e.g. a recompressed mod asset).
+    ZSTD_DStream* ds = ZSTD_createDStream();
+    if (!ds) return false;
+    struct Guard {
+        ZSTD_DStream* ds;
+        ~Guard() { ZSTD_freeDStream(ds); }
+    } guard{ds};
+    if (ZSTD_isError(ZSTD_initDStream(ds))) return false;
+    ZSTD_inBuffer in{comp.data(), comp.size(), 0};
+    std::vector<uint8_t> chunk(ZSTD_DStreamOutSize());
+    size_t r = 1;
+    while (in.pos < in.size || r != 0) {
+        const size_t prev_in = in.pos;
+        ZSTD_outBuffer ob{chunk.data(), chunk.size(), 0};
+        r = ZSTD_decompressStream(ds, &ob, &in);
+        if (ZSTD_isError(r)) {
+            out.clear();
+            return false;
+        }
+        if (ob.pos > max_bytes - out.size()) {
+            out.clear();
+            return false;
+        }
+        out.insert(out.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(ob.pos));
+        if (in.pos == prev_in && ob.pos == 0) {
+            out.clear();
+            return false;
+        }
+    }
+    return true;
+}
 
 const game::Info& core_info() {
     static const game::Info info = [] {

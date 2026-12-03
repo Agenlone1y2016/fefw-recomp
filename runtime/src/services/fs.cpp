@@ -926,7 +926,104 @@ std::shared_ptr<Service> make_fsp() {
     return s;
 }
 
+bool utf8_to_wide(const std::string& s, std::wstring& out) {
+    out.clear();
+    if (s.empty()) return false;
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return false;
+    out.resize(static_cast<size_t>(n));
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), n) == n;
+}
+
+std::wstring extend_host_path(std::wstring p) {
+    std::replace(p.begin(), p.end(), L'/', L'\\');
+    if (p.size() < 240 || p.compare(0, 4, L"\\\\?\\") == 0) return p;
+    if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    return L"\\\\?\\" + p;
+}
+
+bool read_loose_romfs_file(const std::string& dir, const std::string& rel, std::vector<uint8_t>& out, uint64_t max_bytes) {
+    std::wstring wdir, wrel;
+    if (!utf8_to_wide(dir, wdir) || !utf8_to_wide(rel, wrel)) return false;
+    std::error_code ec;
+    const stdfs::path abs = stdfs::absolute(stdfs::path(wdir), ec);
+    if (ec) return false;
+    std::wstring full = abs.wstring();
+    if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full.push_back(L'\\');
+    full.append(wrel);
+    full = extend_host_path(std::move(full));
+    HANDLE h = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    struct Closer {
+        HANDLE h;
+        ~Closer() { CloseHandle(h); }
+    } guard{h};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0 || static_cast<uint64_t>(fsz.QuadPart) > max_bytes) return false;
+    const size_t total = static_cast<size_t>(fsz.QuadPart);
+    out.resize(total);
+    size_t done = 0;
+    while (done < total) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(total - done, 1u << 24));
+        DWORD got = 0;
+        if (!ReadFile(h, out.data() + done, chunk, &got, nullptr) || got == 0) {
+            out.clear();
+            return false;
+        }
+        done += got;
+    }
+    return true;
+}
+
 }  // namespace
+
+bool romfs_read_file(const std::string& image_path, std::vector<uint8_t>& out, uint64_t max_bytes) {
+    out.clear();
+    if (image_path.empty()) return false;
+    const std::string raw = image_path[0] == '/' ? image_path : "/" + image_path;
+    std::string norm;
+    uint32_t nerr = 0;
+    if (!fs::normalize_path(raw.c_str(), raw.size() + 1, &norm, &nerr) || norm == "/") return false;
+
+    std::shared_ptr<fs::RomfsImage> img;
+    {
+        std::lock_guard<std::mutex> lk(st().mu);
+        img = st().rom;
+    }
+    if (img && img->built()) {
+        uint64_t off = 0, sz = 0;
+        if (!img->file_extent(norm, &off, &sz) || sz > max_bytes) return false;
+        out.resize(static_cast<size_t>(sz));
+        if (sz == 0) return true;
+        if (!img->read(off, out.data(), sz)) {
+            out.clear();
+            return false;
+        }
+        return true;
+    }
+
+    const std::string dir = romfs_dir();
+    if (dir.empty()) return false;
+    const std::string rel = norm.substr(1);
+    if (nup::is_nup(dir)) {
+        nup::Content c;
+        if (!nup::open(dir, c)) return false;
+        for (const nup::File& f : c.romfs) {
+            if (f.path != rel) continue;
+            if (f.size > max_bytes) return false;
+            if (!nup::read_file(dir, f, out)) {
+                out.clear();
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+    return read_loose_romfs_file(dir, rel, out, max_bytes);
+}
 
 void register_fs() {
     add("fsp-srv", [] { return make_fsp(); });
