@@ -1081,3 +1081,28 @@ NXTEST(romfs_ignores_macos_metadata_in_nup) {
     CHECK_EQ(img.stats().skipped_metadata, 3u);
     check_tree(img, {{"/a.bin", false, fa}, {"/d/b.bin", false, fb}});
 }
+
+// Base folders and overlays longer than MAX_PATH (passed without a \\?\ prefix) still pass directory checks and build on Windows.
+NXTEST(romfs_long_unprefixed_root_and_overlay_dirs) {
+    TempTree base, mod;
+    const std::string deep = "/" + std::string(70, 'a') + "/" + std::string(70, 'b') + "/" + std::string(70, 'c') + "/romfs";
+    const std::vector<uint8_t> fa = pattern(48, 21), fb = pattern(64, 22);
+    write_host(base.root, {{deep + "/a.bin", false, fa}});
+    write_host(mod.root, {{deep + "/b.bin", false, fb}});
+
+    auto strip_prefix = [](const std::filesystem::path& p) {
+        std::wstring w = p.wstring();
+        if (w.compare(0, 4, L"\\\\?\\") == 0) w.erase(0, 4);
+        return utf8(std::filesystem::path(w));
+    };
+    const std::string base_dir = strip_prefix(join(base.root, deep));
+    const std::string mod_dir = strip_prefix(join(mod.root, deep));
+    REQUIRE(base_dir.size() > 260);
+    REQUIRE(mod_dir.size() > 260);
+
+    RomfsImage img;
+    std::string err;
+    REQUIRE(img.build(base_dir, &err, {mod_dir}));
+    CHECK_EQ(img.stats().overlay_files, 1u);
+    check_tree(img, {{"/a.bin", false, fa}, {"/b.bin", false, fb}});
+}

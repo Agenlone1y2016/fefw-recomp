@@ -101,6 +101,12 @@ std::wstring long_path(std::wstring p) {
     return L"\\\\?\\" + p;
 }
 
+bool is_host_directory(const std::wstring& host) {
+    if (host.empty()) return false;
+    const DWORD attr = GetFileAttributesW(host.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
 // One folder or file of the host tree. Layout fields are filled in once the tree is complete.
 struct Node {
     std::string name;            // UTF-8; empty for the root
@@ -749,13 +755,14 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     }
     std::error_code ec;
     const std::filesystem::path abs = std::filesystem::absolute(std::filesystem::path(wdir), ec);
-    if (ec || (!packaged && !std::filesystem::is_directory(abs, ec))) {
+    const std::wstring root_host = ec ? std::wstring() : long_path(abs.wstring());
+    if (ec || (!packaged && !is_host_directory(root_host))) {
         if (err) *err = "not a folder: " + host_dir;
         return false;
     }
     Node root;
     root.is_dir = true;
-    root.host = long_path(abs.wstring());
+    root.host = root_host;
     uint32_t skipped_base = 0;
     if (packaged) {
         if (!scan_nup(host_dir, root, msg, &skipped_base)) {
@@ -787,13 +794,14 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         std::wstring wo;
         std::error_code oec;
         const std::filesystem::path oabs = to_wide(o, wo) ? std::filesystem::absolute(std::filesystem::path(wo), oec) : std::filesystem::path();
-        if (oabs.empty() || oec || !std::filesystem::is_directory(oabs, oec)) {
+        const std::wstring ohost = (oabs.empty() || oec) ? std::wstring() : long_path(oabs.wstring());
+        if (ohost.empty() || !is_host_directory(ohost)) {
             NXLOG_W("fs", "romfs overlay '%s' is not a folder: left out", o.c_str());
             continue;
         }
         Node ov;
         ov.is_dir = true;
-        ov.host = long_path(oabs.wstring());
+        ov.host = ohost;
         std::string omsg;
         uint32_t skipped_ov = 0;
         if (!scan(ov, omsg, &skipped_ov)) {
