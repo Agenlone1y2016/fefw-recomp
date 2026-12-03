@@ -19,8 +19,6 @@
 // the tab of L, the larger tab of ZL), and the symbol or text is cut out of it, so they sit and scale like the game's. Xbox A/B/X/Y use
 // the game's own A/B/X/Y glyphs (the same letters), mouse buttons its own mouse glyphs (U+E11A..E11C). Letters come from a small stroke
 // font defined below. No artwork is copied from anywhere.
-#include <zstd.h>
-
 #include <algorithm>
 #include <cctype>
 #include <array>
@@ -328,47 +326,11 @@ uint32_t rd32(const std::vector<uint8_t>& b, size_t o) {
     return o + 4 <= b.size() ? static_cast<uint32_t>(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (static_cast<uint32_t>(b[o + 3]) << 24)) : 0;
 }
 
-constexpr size_t kMaxFontBytes = 64ull << 20;
-
-bool decompress_zst(const std::vector<uint8_t>& comp, std::vector<uint8_t>& out) {
-    out.clear();
-    if (comp.empty()) return false;
-    const unsigned long long n = ZSTD_getFrameContentSize(comp.data(), comp.size());
-    if (n == ZSTD_CONTENTSIZE_ERROR) return false;
-    if (n != ZSTD_CONTENTSIZE_UNKNOWN) {
-        if (n > kMaxFontBytes) return false;
-        out.resize(static_cast<size_t>(n));
-        const size_t r = ZSTD_decompress(out.data(), out.size(), comp.data(), comp.size());
-        return !ZSTD_isError(r) && r == n;
-    }
-    // Streaming fallback when a mod recompressed the font without a frame content size in the header.
-    ZSTD_DStream* ds = ZSTD_createDStream();
-    if (!ds) return false;
-    struct Guard {
-        ZSTD_DStream* ds;
-        ~Guard() { ZSTD_freeDStream(ds); }
-    } guard{ds};
-    if (ZSTD_isError(ZSTD_initDStream(ds))) return false;
-    ZSTD_inBuffer in{comp.data(), comp.size(), 0};
-    std::vector<uint8_t> chunk(ZSTD_DStreamOutSize());
-    size_t r = 1;
-    while (in.pos < in.size || r != 0) {
-        const size_t prev_in = in.pos;
-        ZSTD_outBuffer ob{chunk.data(), chunk.size(), 0};
-        r = ZSTD_decompressStream(ds, &ob, &in);
-        if (ZSTD_isError(r)) { out.clear(); return false; }
-        if (ob.pos > kMaxFontBytes - out.size()) { out.clear(); return false; }
-        out.insert(out.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(ob.pos));
-        if (in.pos == prev_in && ob.pos == 0) { out.clear(); return false; }
-    }
-    return !out.empty();
-}
-
 // FFNT 4.x: FINF (glyph, width and map pointers), TGLP (cells and the sheet: a BNTX with one BRTI and its BRTD data), CMAP chain.
 bool load_font(Font& f) {
     const std::string rom_path = std::string("/Font/") + f.file;
     std::vector<uint8_t> comp, b;
-    if (!services::romfs_read_file(rom_path, comp, kMaxFontBytes) || !decompress_zst(comp, b) || b.size() < 0x40 ||
+    if (!services::romfs_read_file(rom_path, comp, kMaxFontBytes) || !decompress_zst(comp, b, kMaxFontBytes) || b.size() < 0x40 ||
         std::memcmp(b.data(), "FFNT", 4) != 0) {
         NXLOG_W(kTag, "%s (from %s): cannot read the font", rom_path.c_str(), services::romfs_dir().c_str());
         return false;

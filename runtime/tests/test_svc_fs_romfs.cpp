@@ -901,20 +901,50 @@ NXTEST(romfs_tree_cache_hit_invalidate_and_corrupt) {
     CHECK(updated.file_extent("/added_top.bin", &off, &sz));
     CHECK_EQ(sz, 25ull);
 
-    // Corrupting the cache falls back cleanly to a fresh scan (both stale v1 magic and corrupt v2 payload).
-    for (const char* bad : {"NXRC0001stale_v1_payload_bytes", "NXRC0002corrupt_payload_bytes"}) {
-        {
-            std::ofstream f(cache_dir.root / "romfs_cache.bin", std::ios::binary | std::ios::trunc);
-            f << bad;
-        }
+    // Read the valid NXRC0002 cache written by `updated` so version and checksum rejections are tested on full-size (>= 32B) files.
+    const auto cache_file = cache_dir.root / "romfs_cache.bin";
+    auto read_cache = [&]() {
+        std::ifstream f(cache_file, std::ios::binary);
+        return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    auto write_cache = [&](const std::vector<uint8_t>& bytes) {
+        std::ofstream f(cache_file, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    auto recompute_crc = [](std::vector<uint8_t>& bytes) {
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i + 8 < bytes.size(); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
+        std::memcpy(bytes.data() + bytes.size() - 8, &h, 8);
+    };
+
+    const std::vector<uint8_t> valid_cache = read_cache();
+    REQUIRE(valid_cache.size() >= 64);
+    CHECK(std::memcmp(valid_cache.data(), "NXRC0002", 8) == 0);
+
+    // A complete, valid-checksum cache carrying the old NXRC0001 magic must be rejected and replaced with NXRC0002.
+    {
+        std::vector<uint8_t> v1 = valid_cache;
+        std::memcpy(v1.data(), "NXRC0001", 8);
+        recompute_crc(v1);
+        write_cache(v1);
+        RomfsImage upgraded;
+        REQUIRE(upgraded.build(utf8(base.root), &err, {}, nullptr, cache));
+        CHECK(upgraded.file_extent("/added_top.bin", &off, &sz));
+        const std::vector<uint8_t> after = read_cache();
+        REQUIRE(after.size() >= 64);
+        CHECK(std::memcmp(after.data(), "NXRC0002", 8) == 0);
+        CHECK(after == valid_cache);
+    }
+
+    // A complete NXRC0002 cache with a corrupted payload byte (bad checksum) falls back cleanly to a fresh scan and rewrites the cache.
+    {
+        std::vector<uint8_t> corrupt = valid_cache;
+        corrupt[16] ^= 0xFF;
+        write_cache(corrupt);
         RomfsImage recovered;
         REQUIRE(recovered.build(utf8(base.root), &err, {}, nullptr, cache));
         CHECK(recovered.file_extent("/added_top.bin", &off, &sz));
-        // Cache was rewritten with current magic (NXRC0002).
-        std::ifstream f(cache_dir.root / "romfs_cache.bin", std::ios::binary);
-        char magic[8] = {};
-        f.read(magic, 8);
-        CHECK(std::memcmp(magic, "NXRC0002", 8) == 0);
+        CHECK(read_cache() == valid_cache);
     }
 }
 
