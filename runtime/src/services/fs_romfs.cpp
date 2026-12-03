@@ -130,9 +130,44 @@ std::wstring join_host(const std::wstring& dir, const wchar_t* name) {
     return long_path(std::move(out));
 }
 
+// macOS leaves AppleDouble resource-fork sidecars (._<name>) and Finder metadata (.DS_Store) when a RomFS is copied on macOS
+// (e.g. to an SD card or USB drive). Exposing them in RomFS makes games enumerate and try to parse them as game assets.
+bool is_macos_metadata_w(const wchar_t* name) {
+    if (!name || name[0] != L'.') return false;
+    if (name[1] == L'_') return true;
+    return _wcsicmp(name, L".DS_Store") == 0;
+}
+
+bool is_macos_metadata_utf8(std::string_view name) {
+    if (name.size() < 2 || name[0] != '.') return false;
+    if (name[1] == '_') return true;
+    if (name.size() != 9) return false;
+    static constexpr char kDsStore[] = ".DS_Store";
+    for (size_t i = 0; i < 9; ++i) {
+        unsigned char a = static_cast<unsigned char>(name[i]);
+        unsigned char b = static_cast<unsigned char>(kDsStore[i]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32);
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool path_has_macos_metadata(std::string_view path) {
+    size_t at = 0;
+    while (at < path.size()) {
+        const size_t slash = path.find('/', at);
+        const std::string_view part = slash == std::string_view::npos ? path.substr(at) : path.substr(at, slash - at);
+        if (is_macos_metadata_utf8(part)) return true;
+        if (slash == std::string_view::npos) break;
+        at = slash + 1;
+    }
+    return false;
+}
+
 // Enumerates the direct children of dir.host into dir.kids (sorted by name bytes) using FindFirstFileExW, which returns attributes,
 // reparse tag and 64-bit file size in one batched directory call instead of per-entry stat calls.
-bool scan_dir_entries(Node& dir, std::string& msg) {
+bool scan_dir_entries(Node& dir, std::string& msg, std::atomic<uint32_t>* skipped_metadata = nullptr) {
     const std::wstring pattern = join_host(dir.host, L"*");
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
@@ -150,34 +185,38 @@ bool scan_dir_entries(Node& dir, std::string& msg) {
         const wchar_t* wname = fd.cFileName;
         const bool dot = wname[0] == L'.' && (wname[1] == L'\0' || (wname[1] == L'.' && wname[2] == L'\0'));
         if (!dot) {
-            std::string name;
-            if (!to_utf8(wname, name) || name.empty() || name.size() > kMaxName) {
-                msg = "name cannot be stored in a RomFS (1 to 255 bytes of UTF-8): " + shown(dir) + "/" + name;
-                return false;
-            }
-            Node k;
-            k.name = std::move(name);
-            k.path = dir.path + "/" + k.name;
-            if (k.path.size() > kMaxPath) {
-                msg = "path too long for a RomFS (0x300 bytes): " + k.path;
-                return false;
-            }
-            k.host = join_host(dir.host, wname);
-            const DWORD attr = fd.dwFileAttributes;
-            if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
-                (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
-                msg = "symbolic link cannot be described: " + k.path;
-                return false;
-            }
-            if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                k.is_dir = true;
-            } else if ((attr & FILE_ATTRIBUTE_DEVICE) != 0) {
-                msg = "not a file or folder: " + k.path;
-                return false;
+            if (is_macos_metadata_w(wname)) {
+                if (skipped_metadata) skipped_metadata->fetch_add(1, std::memory_order_relaxed);
             } else {
-                k.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | static_cast<uint64_t>(fd.nFileSizeLow);
+                std::string name;
+                if (!to_utf8(wname, name) || name.empty() || name.size() > kMaxName) {
+                    msg = "name cannot be stored in a RomFS (1 to 255 bytes of UTF-8): " + shown(dir) + "/" + name;
+                    return false;
+                }
+                Node k;
+                k.name = std::move(name);
+                k.path = dir.path + "/" + k.name;
+                if (k.path.size() > kMaxPath) {
+                    msg = "path too long for a RomFS (0x300 bytes): " + k.path;
+                    return false;
+                }
+                k.host = join_host(dir.host, wname);
+                const DWORD attr = fd.dwFileAttributes;
+                if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                    (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK || fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
+                    msg = "symbolic link cannot be described: " + k.path;
+                    return false;
+                }
+                if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    k.is_dir = true;
+                } else if ((attr & FILE_ATTRIBUTE_DEVICE) != 0) {
+                    msg = "not a file or folder: " + k.path;
+                    return false;
+                } else {
+                    k.size = (static_cast<uint64_t>(fd.nFileSizeHigh) << 32) | static_cast<uint64_t>(fd.nFileSizeLow);
+                }
+                dir.kids.push_back(std::move(k));
             }
-            dir.kids.push_back(std::move(k));
         }
         if (!FindNextFileW(h, &fd)) {
             const DWORD err = GetLastError();
@@ -194,14 +233,18 @@ bool scan_dir_entries(Node& dir, std::string& msg) {
 // Fills root.kids from the host folder root.host, recursively, using a bounded worker pool so directory enumeration overlaps I/O
 // latency (important on Wine/FUSE/network drives with 20k+ folders). Calls diag_progress() periodically so a slow-but-moving scan
 // never trips the freeze watchdog. False with msg set at the first entry that cannot be described.
-bool scan(Node& root, std::string& msg) {
-    if (!scan_dir_entries(root, msg)) return false;
+bool scan(Node& root, std::string& msg, uint32_t* skipped_metadata = nullptr) {
+    std::atomic<uint32_t> skipped{0};
+    if (!scan_dir_entries(root, msg, &skipped)) return false;
 
     std::deque<Node*> queue;
     for (Node& k : root.kids) {
         if (k.is_dir) queue.push_back(&k);
     }
-    if (queue.empty()) return true;
+    if (queue.empty()) {
+        if (skipped_metadata) *skipped_metadata = skipped.load(std::memory_order_relaxed);
+        return true;
+    }
 
     constexpr size_t kMaxWorkers = 8;
     const unsigned hw = std::thread::hardware_concurrency();
@@ -228,7 +271,7 @@ bool scan(Node& root, std::string& msg) {
             }
 
             std::string local_err;
-            const bool ok = scan_dir_entries(*cur, local_err);
+            const bool ok = scan_dir_entries(*cur, local_err, &skipped);
             if ((dirs_done.fetch_add(1, std::memory_order_relaxed) & 63u) == 0) diag_progress();
 
             {
@@ -261,6 +304,7 @@ bool scan(Node& root, std::string& msg) {
         msg = std::move(err_msg);
         return false;
     }
+    if (skipped_metadata) *skipped_metadata = skipped.load(std::memory_order_relaxed);
     return true;
 }
 
@@ -271,14 +315,19 @@ void sort_tree(Node& d) {
 }
 
 // Fills root from the RomFS of a .nup package: every file is a range of the package file.
-bool scan_nup(const std::string& nup_path, Node& root, std::string& msg) {
+bool scan_nup(const std::string& nup_path, Node& root, std::string& msg, uint32_t* skipped_metadata = nullptr) {
     nup::Content c;
     if (!nup::open(nup_path, c, &msg)) return false;
     if (c.romfs.empty()) {
         msg = nup_path + " has no RomFS";
         return false;
     }
+    uint32_t skipped = 0;
     for (const nup::File& f : c.romfs) {
+        if (path_has_macos_metadata(f.path)) {
+            ++skipped;
+            continue;
+        }
         Node* d = &root;
         size_t at = 0;
         for (size_t slash; (slash = f.path.find('/', at)) != std::string::npos; at = slash + 1) {
@@ -307,6 +356,7 @@ bool scan_nup(const std::string& nup_path, Node& root, std::string& msg) {
         d->kids.push_back(std::move(k));
     }
     sort_tree(root);
+    if (skipped_metadata) *skipped_metadata = skipped;
     return true;
 }
 
@@ -437,7 +487,8 @@ struct Layout {
 };
 
 // ---- base tree cache (romfs_cache.bin) -------------------------------------------------------------------------------------------
-constexpr char kCacheMagic[8] = {'N', 'X', 'R', 'C', '0', '0', '0', '1'};
+// Bumped to NXRC0002 when macOS metadata filtering (._*, .DS_Store) was added so older caches that captured them rescan cleanly.
+constexpr char kCacheMagic[8] = {'N', 'X', 'R', 'C', '0', '0', '0', '2'};
 constexpr size_t kMaxCacheBytes = 256ull << 20;
 
 uint64_t fnv1a_update(uint64_t h, const void* p, size_t n) {
@@ -481,7 +532,7 @@ bool compute_top_fingerprint(const std::wstring& root_host, TopFingerprint& fp) 
         for (;;) {
             const wchar_t* wname = fd.cFileName;
             const bool dot = wname[0] == L'.' && (wname[1] == L'\0' || (wname[1] == L'.' && wname[2] == L'\0'));
-            if (!dot) {
+            if (!dot && !is_macos_metadata_w(wname)) {
                 Entry e;
                 if (!to_utf8(wname, e.name)) return false;
                 e.is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? 1 : 0;
@@ -705,8 +756,9 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     Node root;
     root.is_dir = true;
     root.host = long_path(abs.wstring());
+    uint32_t skipped_base = 0;
     if (packaged) {
-        if (!scan_nup(host_dir, root, msg)) {
+        if (!scan_nup(host_dir, root, msg, &skipped_base)) {
             if (err) *err = msg;
             return false;
         }
@@ -717,14 +769,19 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
             std::wstring cw;
             if (to_wide(cache_path, cw)) L.cache_wpath = long_path(std::move(cw));
         } else {
-            if (!scan(root, msg)) {
+            if (!scan(root, msg, &skipped_base)) {
                 if (err) *err = msg;
                 return false;
             }
             if (use_cache) save_tree_cache(cache_path, fp, root);
         }
     }
+    if (skipped_base > 0) {
+        NXLOG_I("fs", "romfs: skipped %u macOS metadata %s (._* / .DS_Store) in %s", skipped_base,
+                skipped_base == 1 ? "file" : "files", host_dir.c_str());
+    }
     uint32_t taken = 0;
+    uint32_t skipped_ov_total = 0;
     std::vector<std::wstring> overlay_hosts;   // the applied overlays' folders, parallel to L.overlay_names
     for (const std::string& o : overlays) {
         std::wstring wo;
@@ -738,7 +795,8 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         ov.is_dir = true;
         ov.host = long_path(oabs.wstring());
         std::string omsg;
-        if (!scan(ov, omsg)) {
+        uint32_t skipped_ov = 0;
+        if (!scan(ov, omsg, &skipped_ov)) {
             NXLOG_W("fs", "romfs overlay '%s' left out: %s", o.c_str(), omsg.c_str());
             continue;
         }
@@ -751,6 +809,11 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
         }
         root = std::move(merged);
         taken += n;
+        skipped_ov_total += skipped_ov;
+        if (skipped_ov > 0) {
+            NXLOG_I("fs", "romfs overlay '%s': skipped %u macOS metadata %s (._* / .DS_Store)", o.c_str(), skipped_ov,
+                    skipped_ov == 1 ? "file" : "files");
+        }
         NXLOG_I("fs", "romfs overlay '%s': %u files", o.c_str(), n);
         {   // the mod's name: "mods/<name>/romfs" gives <name>, any other folder its own name
             std::filesystem::path q = oabs;
@@ -928,6 +991,7 @@ bool make_layout(const std::string& host_dir, const std::vector<std::string>& ov
     L.stats.data_offset = kPartitionOfs;
     L.stats.overlay_files = taken;
     L.stats.edited_files = edited;
+    L.stats.skipped_metadata = skipped_base + skipped_ov_total;
     L.built = true;
     return true;
 }

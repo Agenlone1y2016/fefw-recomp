@@ -570,3 +570,150 @@ NXTEST(multi_commit_manager_opens) {
     CHECK(fsys.call(10).ok());
     CHECK(stdfs::is_directory(f.save / "account" / "03000000000000000400000000000000" / "d"));
 }
+
+namespace {
+
+std::string path_u8(const stdfs::path& p) {
+    const std::u8string u = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u.data()), u.size());
+}
+
+// Builds a minimal uncompressed .nup holding /Font/<name0> and /Font/<name1>.
+std::vector<uint8_t> make_font_nup(const std::string& name0, const std::vector<uint8_t>& d0, const std::string& name1,
+                                   const std::vector<uint8_t>& d1) {
+    auto put = [](std::vector<uint8_t>& v, size_t o, uint64_t x, int n) {
+        for (int i = 0; i < n; i++) v[o + i] = static_cast<uint8_t>(x >> (8 * i));
+    };
+    const std::string names[4] = {"romfs", "Font", name0, name1};
+    std::string pool;
+    uint32_t noff[4] = {}, nlen[4] = {};
+    for (int i = 0; i < 4; i++) {
+        noff[i] = static_cast<uint32_t>(pool.size());
+        nlen[i] = static_cast<uint32_t>(names[i].size());
+        pool += names[i];
+    }
+    const size_t dirs = 3, files = 2, slots = 4;
+    const size_t dir_at = 0x30 + 0x40, file_at = dir_at + 0x18 * dirs, child_at = file_at + 0x50 * files, pool_at = child_at + 4 * slots;
+    const size_t toc_size = pool_at + pool.size(), blob = (0x80 + toc_size + 15) & ~size_t(15);
+    const size_t o0 = blob, o1 = (o0 + d0.size() + 15) & ~size_t(15), total = o1 + d1.size();
+    std::vector<uint8_t> v(total, 0);
+    std::memcpy(v.data(), "NUP\x01", 4);
+    put(v, 0x04, 0x80, 2); put(v, 0x06, 1, 2); put(v, 0x08, 0x80, 8); put(v, 0x10, toc_size, 8); put(v, 0x38, blob, 8);
+    put(v, 0x40, total, 8); put(v, 0x48, 1, 4);
+    const size_t t = 0x80;
+    std::memcpy(v.data() + t, "TOC\x01", 4);
+    put(v, t + 4, 1, 4); put(v, t + 8, dirs, 8); put(v, t + 0x10, files, 8); put(v, t + 0x18, pool_at, 8); put(v, t + 0x20, pool.size(), 8);
+    put(v, t + 0x30 + 0x08, 0, 4); put(v, t + 0x30 + 0x0C, 0xFFFFFFFFu, 4); put(v, t + 0x30 + 0x10, 1, 4);
+    put(v, t + 0x30 + 0x14, 131072, 4); v[t + 0x30 + 0x18] = 1;
+    const uint32_t drec[3][4] = {{0, 0, 0, 1}, {noff[0], nlen[0], 1, 1}, {noff[1], nlen[1], 2, 2}};
+    for (size_t i = 0; i < dirs; i++) for (int k = 0; k < 4; k++) put(v, t + dir_at + 0x18 * i + 4 * k, drec[i][k], 4);
+    const uint64_t frec[2][4] = {{noff[2], nlen[2], d0.size(), o0}, {noff[3], nlen[3], d1.size(), o1}};
+    for (size_t i = 0; i < files; i++) {
+        const size_t r = t + file_at + 0x50 * i;
+        put(v, r, frec[i][0], 4); put(v, r + 4, frec[i][1], 4); put(v, r + 8, frec[i][2], 8); put(v, r + 0x10, frec[i][3], 8);
+        put(v, r + 0x18, frec[i][2], 8);
+    }
+    const uint32_t kids[4] = {1, 2, 3, 4};   // root: romfs; romfs: Font; Font: name0, name1
+    for (size_t i = 0; i < slots; i++) put(v, t + child_at + 4 * i, kids[i], 4);
+    std::memcpy(v.data() + t + pool_at, pool.data(), pool.size());
+    if (!d0.empty()) std::memcpy(v.data() + o0, d0.data(), d0.size());
+    if (!d1.empty()) std::memcpy(v.data() + o1, d1.data(), d1.size());
+    return v;
+}
+
+std::vector<uint8_t> zstd_pack(const std::string& raw) {
+    std::vector<uint8_t> out(ZSTD_compressBound(raw.size()));
+    const size_t n = ZSTD_compress(out.data(), out.size(), raw.data(), raw.size(), 3);
+    if (ZSTD_isError(n)) return {};
+    out.resize(n);
+    return out;
+}
+
+}  // namespace
+
+NXTEST(romfs_read_file_loose_mounted_and_overlay) {
+    Fixture f;
+    const std::vector<uint8_t> base_font = zstd_pack("FFNT_base_font_payload_0123456789");
+    const std::vector<uint8_t> mod_font = zstd_pack("FFNT_modded_font_payload_abcdef");
+    write_bytes(f.rom / "Font" / "__nintendo_ext_003.bffnt.zst", base_font);
+    write_bytes(f.rom / "Font" / "empty.bin", {});
+    write_bytes(f.dir / "outside.txt", {'s', 'e', 'c', 'r', 'e', 't'});
+
+    // Unmounted fallback path (before OpenDataStorageByCurrentProcess).
+    std::vector<uint8_t> got;
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got));
+    CHECK(got == base_font);
+    CHECK(nxrt::services::romfs_read_file("Font/__nintendo_ext_003.bffnt.zst", got));   // leading '/' optional
+    CHECK(got == base_font);
+    CHECK(nxrt::services::romfs_read_file("/Font/empty.bin", got));
+    CHECK(got.empty());
+    CHECK(!nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got, base_font.size() - 1));
+    CHECK(got.empty());
+    CHECK(!nxrt::services::romfs_read_file("/Font", got));
+    CHECK(!nxrt::services::romfs_read_file("/", got));
+    CHECK(!nxrt::services::romfs_read_file("/../outside.txt", got));
+    CHECK(!nxrt::services::romfs_read_file("/Font\\__nintendo_ext_003.bffnt.zst", got));
+    CHECK(!nxrt::services::romfs_read_file("/Font/missing.bffnt.zst", got));
+
+    // With a RomFS mod overlay mounted through fsp-srv, romfs_read_file serves the merged image's file.
+    const stdfs::path mods = f.dir / "mods";
+    write_bytes(mods / "font_mod" / "romfs" / "Font" / "__nintendo_ext_003.bffnt.zst", mod_font);
+    nxrt::config_set("fs", "mods", path_u8(mods).c_str());
+    nxrt::config_set("fs", "romfs_cache", "0");
+    Session s = open_fsp();
+    REQUIRE(s.call(200).ok());   // builds st().rom with overlay
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got));
+    CHECK(got == mod_font);
+    CHECK(nxrt::services::romfs_read_file("/Font/empty.bin", got));
+    CHECK(got.empty());
+    CHECK(!nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got, mod_font.size() - 1));
+    CHECK(!nxrt::services::romfs_read_file("/Font/missing.bffnt.zst", got));
+}
+
+NXTEST(romfs_read_file_from_nup_and_utf8_paths) {
+    Fixture f;
+    const std::vector<uint8_t> main_font = zstd_pack("FFNT_from_nup_main_extension_font");
+    const std::vector<uint8_t> small_font = zstd_pack("FFNT_from_nup_small_extension_font");
+    const stdfs::path utf8_dir = f.dir / stdfs::u8path("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_caf\xC3\xA9");
+    const stdfs::path nup_path = utf8_dir / stdfs::u8path("\xE3\x83\x91\xE3\x83\x83\xE3\x82\xB1\xE3\x83\xBC\xE3\x82\xB8.nup");
+    write_bytes(nup_path, make_font_nup("__nintendo_ext_003.bffnt.zst", main_font, "__nintendo_ext_003_Small.bffnt.zst", small_font));
+
+    // .nup with non-ASCII UTF-8 path: works both before and after mounting RomFS.
+    nxrt::config_set("fs", "romfs", path_u8(nup_path).c_str());
+    nxrt::services::reset_all();
+    std::vector<uint8_t> got;
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got));
+    CHECK(got == main_font);
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003_Small.bffnt.zst", got));
+    CHECK(got == small_font);
+    CHECK(!nxrt::services::romfs_read_file("/Font/__nintendo_ext_003_Large.bffnt.zst", got));
+    CHECK(!nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got, 4));
+
+    Session s = open_fsp();
+    REQUIRE(s.call(200).ok());   // OpenDataStorageByCurrentProcess mounts the .nup
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got));
+    CHECK(got == main_font);
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003_Small.bffnt.zst", got));
+    CHECK(got == small_font);
+    CHECK(!nxrt::services::romfs_read_file("/Font/__nintendo_ext_003_Large.bffnt.zst", got));
+
+    // Loose folder with non-ASCII UTF-8 path AND extended-length (> 250 char) nesting.
+    const stdfs::path deep_root = utf8_dir / std::string(70, 'a') / std::string(70, 'b') / std::string(70, 'c') / "romfs";
+    const stdfs::path deep_font_dir = stdfs::path(L"\\\\?\\" + stdfs::absolute(deep_root).wstring() + L"\\Font");
+    std::error_code ec;
+    stdfs::create_directories(deep_font_dir, ec);
+    REQUIRE(!ec);
+    write_bytes(deep_font_dir / L"__nintendo_ext_003.bffnt.zst", main_font);
+    nxrt::config_set("fs", "romfs", path_u8(deep_root).c_str());
+    nxrt::config_set("fs", "romfs_cache", "0");
+    nxrt::services::reset_all();
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got));
+    CHECK(got == main_font);
+    Session s2 = open_fsp();
+    REQUIRE(s2.call(200).ok());
+    CHECK(nxrt::services::romfs_read_file("/Font/__nintendo_ext_003.bffnt.zst", got));
+    CHECK(got == main_font);
+    // Clean up extended-length subtree before ~Fixture() runs remove_all on the non-prefixed dir.
+    nxrt::services::reset_all();
+    stdfs::remove_all(stdfs::path(L"\\\\?\\" + stdfs::absolute(utf8_dir).wstring()), ec);
+}

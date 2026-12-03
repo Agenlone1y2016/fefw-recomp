@@ -901,12 +901,153 @@ NXTEST(romfs_tree_cache_hit_invalidate_and_corrupt) {
     CHECK(updated.file_extent("/added_top.bin", &off, &sz));
     CHECK_EQ(sz, 25ull);
 
-    // Corrupting the cache falls back cleanly to a fresh scan.
-    {
-        std::ofstream f(cache_dir.root / "romfs_cache.bin", std::ios::binary | std::ios::trunc);
-        f << "NXRC0001corrupt_payload_bytes";
+    // Corrupting the cache falls back cleanly to a fresh scan (both stale v1 magic and corrupt v2 payload).
+    for (const char* bad : {"NXRC0001stale_v1_payload_bytes", "NXRC0002corrupt_payload_bytes"}) {
+        {
+            std::ofstream f(cache_dir.root / "romfs_cache.bin", std::ios::binary | std::ios::trunc);
+            f << bad;
+        }
+        RomfsImage recovered;
+        REQUIRE(recovered.build(utf8(base.root), &err, {}, nullptr, cache));
+        CHECK(recovered.file_extent("/added_top.bin", &off, &sz));
+        // Cache was rewritten with current magic (NXRC0002).
+        std::ifstream f(cache_dir.root / "romfs_cache.bin", std::ios::binary);
+        char magic[8] = {};
+        f.read(magic, 8);
+        CHECK(std::memcmp(magic, "NXRC0002", 8) == 0);
     }
-    RomfsImage recovered;
-    REQUIRE(recovered.build(utf8(base.root), &err, {}, nullptr, cache));
-    CHECK(recovered.file_extent("/added_top.bin", &off, &sz));
+}
+
+// macOS AppleDouble sidecars (._*) and Finder .DS_Store files are skipped during loose-folder scans (both base and RomFS overlays),
+// while normal dotfiles / double-underscore names / interior "._" names stay intact.
+NXTEST(romfs_ignores_macos_metadata_in_folder_and_overlays) {
+    TempTree base, mod, cache_dir;
+    const std::vector<uint8_t> f_font = pattern(120, 1);
+    const std::vector<uint8_t> f_voice = pattern(80, 2);
+    const std::vector<uint8_t> f_keep = pattern(16, 3);
+    const std::vector<uint8_t> f_mid = pattern(24, 4);
+    const std::vector<uint8_t> f_notds = pattern(32, 5);
+    const std::vector<uint8_t> f_mod_font = pattern(140, 6);
+    const std::vector<uint8_t> junk = pattern(4096, 99);
+
+    write_host(base.root, {
+                              {"/.DS_Store", false, junk},
+                              {"/Sound/.ds_store", false, junk},
+                              {"/Sound/Data/._Voice", false, junk},
+                              {"/Sound/Data/Voice/data.elf.zst", false, f_voice},
+                              {"/Sound/Data/Voice/._data.elf.zst", false, junk},
+                              {"/Font/__nintendo_ext_003.bffnt.zst", false, f_font},
+                              {"/Font/.___nintendo_ext_003.bffnt.zst", false, junk},
+                              {"/.keep", false, f_keep},
+                              {"/Sound/foo._bar", false, f_mid},
+                              {"/Sound/not.DS_Store", false, f_notds},
+                          });
+    write_host(mod.root, {
+                             {"/Font/__nintendo_ext_003.bffnt.zst", false, f_mod_font},
+                             {"/Font/._overlay_sidecar.bffnt.zst", false, junk},
+                             {"/Font/.DS_Store", false, junk},
+                             {"/._top_junk", false, junk},
+                         });
+
+    const std::vector<Item> want_base = {
+        {"/.keep", false, f_keep},
+        {"/Font/__nintendo_ext_003.bffnt.zst", false, f_font},
+        {"/Sound/Data/Voice/data.elf.zst", false, f_voice},
+        {"/Sound/foo._bar", false, f_mid},
+        {"/Sound/not.DS_Store", false, f_notds},
+    };
+    RomfsImage img;
+    std::string err;
+    const std::string cache = utf8(cache_dir.root / "romfs_cache.bin");
+    REQUIRE(img.build(utf8(base.root), &err, {}, nullptr, cache));
+    CHECK_EQ(img.stats().skipped_metadata, 5u);
+    check_tree(img, want_base);
+    uint64_t off = 0, sz = 0;
+    CHECK(!img.file_extent("/.DS_Store", &off, &sz));
+    CHECK(!img.file_extent("/Sound/.ds_store", &off, &sz));
+    CHECK(!img.file_extent("/Sound/Data/._Voice", &off, &sz));
+    CHECK(!img.file_extent("/Sound/Data/Voice/._data.elf.zst", &off, &sz));
+    CHECK(!img.file_extent("/Font/.___nintendo_ext_003.bffnt.zst", &off, &sz));
+
+    // Warm cache hit still serves the clean tree without any macOS metadata.
+    RomfsImage cached;
+    REQUIRE(cached.build(utf8(base.root), &err, {}, nullptr, cache));
+    CHECK(read_all(cached) == read_all(img));
+
+    // Overlays skip macOS metadata too, without adding junk files.
+    RomfsImage modded;
+    REQUIRE(modded.build(utf8(base.root), &err, {utf8(mod.root)}));
+    CHECK_EQ(modded.stats().overlay_files, 1u);
+    CHECK_EQ(modded.stats().skipped_metadata, 8u);   // 5 base + 3 overlay
+    check_tree(modded, {
+                           {"/.keep", false, f_keep},
+                           {"/Font/__nintendo_ext_003.bffnt.zst", false, f_mod_font},
+                           {"/Sound/Data/Voice/data.elf.zst", false, f_voice},
+                           {"/Sound/foo._bar", false, f_mid},
+                           {"/Sound/not.DS_Store", false, f_notds},
+                       });
+    CHECK(!modded.file_extent("/Font/._overlay_sidecar.bffnt.zst", &off, &sz));
+    CHECK(!modded.file_extent("/._top_junk", &off, &sz));
+}
+
+// macOS AppleDouble and .DS_Store entries packed into a .nup package are skipped too (without creating orphan directories).
+NXTEST(romfs_ignores_macos_metadata_in_nup) {
+    auto put = [](std::vector<uint8_t>& v, size_t o, uint64_t x, int n) {
+        for (int i = 0; i < n; i++) v[o + i] = static_cast<uint8_t>(x >> (8 * i));
+    };
+    const std::vector<uint8_t> fa = pattern(64, 10), fb = pattern(96, 11), junk = pattern(32, 12);
+    // Pool strings: romfs, d, ._ghost, a.bin, ._a.bin, .DS_Store, b.bin, c.bin
+    const std::string names[] = {"romfs", "d", "._ghost", "a.bin", "._a.bin", ".DS_Store", "b.bin", "c.bin"};
+    std::string pool;
+    uint32_t noff[8] = {}, nlen[8] = {};
+    for (int i = 0; i < 8; i++) {
+        noff[i] = static_cast<uint32_t>(pool.size());
+        nlen[i] = static_cast<uint32_t>(names[i].size());
+        pool += names[i];
+    }
+    // Dirs: 0=root(1 kid: 1), 1=romfs(5 kids: a.bin=4, ._a.bin=5, .DS_Store=6, d=2, ._ghost=3), 2=d(1 kid: b.bin=7), 3=._ghost(1 kid: c.bin=8)
+    const size_t dirs = 4, files = 5, slots = 8;
+    const size_t dir_at = 0x30 + 0x40, file_at = dir_at + 0x18 * dirs, child_at = file_at + 0x50 * files, pool_at = child_at + 4 * slots;
+    const size_t toc_size = pool_at + pool.size(), blob = (0x80 + toc_size + 15) & ~size_t(15);
+    const size_t a_at = blob, b_at = (a_at + fa.size() + 15) & ~size_t(15), j_at = (b_at + fb.size() + 15) & ~size_t(15), total = j_at + junk.size();
+    std::vector<uint8_t> v(total, 0);
+    std::memcpy(v.data(), "NUP\x01", 4);
+    put(v, 0x04, 0x80, 2); put(v, 0x06, 1, 2); put(v, 0x08, 0x80, 8); put(v, 0x10, toc_size, 8); put(v, 0x38, blob, 8);
+    put(v, 0x40, total, 8); put(v, 0x48, 1, 4);
+    const size_t t = 0x80;
+    std::memcpy(v.data() + t, "TOC\x01", 4);
+    put(v, t + 4, 1, 4); put(v, t + 8, dirs, 8); put(v, t + 0x10, files, 8); put(v, t + 0x18, pool_at, 8); put(v, t + 0x20, pool.size(), 8);
+    put(v, t + 0x30 + 0x08, 0, 4); put(v, t + 0x30 + 0x0C, 0xFFFFFFFFu, 4); put(v, t + 0x30 + 0x10, 1, 4);
+    put(v, t + 0x30 + 0x14, 655360, 4); v[t + 0x30 + 0x18] = 1;
+    const uint32_t drec[4][4] = {{0, 0, 0, 1}, {noff[0], nlen[0], 1, 5}, {noff[1], nlen[1], 6, 1}, {noff[2], nlen[2], 7, 1}};
+    for (size_t i = 0; i < dirs; i++) for (int k = 0; k < 4; k++) put(v, t + dir_at + 0x18 * i + 4 * k, drec[i][k], 4);
+    const uint64_t frec[5][4] = {
+        {noff[3], nlen[3], fa.size(), a_at},     // a.bin (id 4)
+        {noff[4], nlen[4], junk.size(), j_at},   // ._a.bin (id 5)
+        {noff[5], nlen[5], junk.size(), j_at},   // .DS_Store (id 6)
+        {noff[6], nlen[6], fb.size(), b_at},     // d/b.bin (id 7)
+        {noff[7], nlen[7], junk.size(), j_at},   // ._ghost/c.bin (id 8)
+    };
+    for (size_t i = 0; i < files; i++) {
+        const size_t r = t + file_at + 0x50 * i;
+        put(v, r, frec[i][0], 4); put(v, r + 4, frec[i][1], 4); put(v, r + 8, frec[i][2], 8); put(v, r + 0x10, frec[i][3], 8);
+        put(v, r + 0x18, frec[i][2], 8);
+    }
+    const uint32_t kids[8] = {1, 4, 5, 6, 2, 3, 7, 8};
+    for (size_t i = 0; i < slots; i++) put(v, t + child_at + 4 * i, kids[i], 4);
+    std::memcpy(v.data() + t + pool_at, pool.data(), pool.size());
+    std::memcpy(v.data() + a_at, fa.data(), fa.size());
+    std::memcpy(v.data() + b_at, fb.data(), fb.size());
+    std::memcpy(v.data() + j_at, junk.data(), junk.size());
+
+    TempTree tt;
+    const auto path = tt.root / "macos.nup";
+    { std::ofstream(path, std::ios::binary | std::ios::trunc).write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size())); }
+    RomfsImage img;
+    std::string err;
+    REQUIRE(img.build(utf8(path), &err));
+    CHECK_EQ(img.stats().files, 2u);
+    CHECK_EQ(img.stats().dirs, 2u);               // root + /d only; ._ghost must not remain as an empty dir
+    CHECK_EQ(img.stats().skipped_metadata, 3u);
+    check_tree(img, {{"/a.bin", false, fa}, {"/d/b.bin", false, fb}});
 }
