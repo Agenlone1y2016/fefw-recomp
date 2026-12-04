@@ -203,4 +203,185 @@ inline void subtract_live_pool_ranges(uint64_t base, uint64_t size,
     if (cur < end) out.push_back(PoolAddrRange{cur, end - cur});
 }
 
+struct PageRun {
+    uint64_t first = 0;   // inclusive page index
+    uint64_t end = 0;     // exclusive page index
+};
+
+// Splits [first, end) into maximal contiguous runs where `is_trackable(p)` is true.
+// Used when re-arming pool mirror pages after an eager compute copy-back so a single
+// hot or banned page never prevents surrounding cold pages from being re-armed.
+template <class TrackableFn>
+inline void plan_rearm_runs(uint64_t first, uint64_t end, TrackableFn&& is_trackable,
+                            std::vector<PageRun>& out) {
+    out.clear();
+    if (first >= end) return;
+    for (uint64_t p = first; p < end;) {
+        if (!is_trackable(p)) {
+            ++p;
+            continue;
+        }
+        uint64_t q = p + 1;
+        while (q < end && is_trackable(q)) ++q;
+        out.push_back(PageRun{p, q});
+        p = q;
+    }
+}
+
+// Timed hold for Mirror::cpu_read so a one-time CPU read (e.g. during an area load) does not
+// permanently force eager multi-MiB PCIe copy-backs for the rest of a session, while ranges
+// the CPU genuinely reads repeatedly back off exponentially and become permanent after
+// `kCpuReadMaxRetries` consecutive re-faults.
+constexpr uint32_t kCpuReadHoldPresents = 600;
+constexpr uint32_t kCpuReadQuietResetPresents = 600;
+constexpr uint8_t kCpuReadMaxRetries = 3;
+constexpr size_t kCpuReadMaxHolds = 256;
+
+struct CpuReadHold {
+    uint64_t first = 0;         // inclusive page index
+    uint64_t last = 0;          // inclusive page index
+    uint32_t until = 0;         // present count until eager copy-back holds (UINT32_MAX = permanent)
+    uint32_t cooldown_end = 0;  // present count after `until` when quiet retries reset and entry is pruned
+    uint8_t retries = 0;        // consecutive re-reads after expiry before cooldown_end
+    bool active = false;        // currently set in the cpu_read bitmap
+};
+
+inline uint32_t cpu_read_add_clamped(uint32_t base, uint32_t delta) {
+    const uint64_t sum = static_cast<uint64_t>(base) + static_cast<uint64_t>(delta);
+    return sum >= UINT32_MAX ? (UINT32_MAX - 1u) : static_cast<uint32_t>(sum);
+}
+
+inline uint32_t cpu_read_next_event(const std::vector<CpuReadHold>& holds) {
+    uint32_t next = UINT32_MAX;
+    for (const CpuReadHold& h : holds) {
+        const uint32_t ev = h.active ? h.until : h.cooldown_end;
+        if (ev < next) next = ev;
+    }
+    return next;
+}
+
+// Records a CPU read over inclusive page range [first, last] at present `now`, updating the
+// bitmap via `set_bits(first, last, on)` and returning the next expiry present (UINT32_MAX if none).
+template <class SetBitsFn>
+inline uint32_t cpu_read_record(std::vector<CpuReadHold>& holds, uint64_t first, uint64_t last,
+                                uint32_t now, SetBitsFn&& set_bits) {
+    if (first > last) return cpu_read_next_event(holds);
+    auto arm_hold = [&](CpuReadHold& h, uint8_t retries) {
+        h.retries = retries;
+        h.active = true;
+        if (retries >= kCpuReadMaxRetries) {
+            h.until = UINT32_MAX;
+            h.cooldown_end = UINT32_MAX;
+        } else {
+            const uint32_t dur = kCpuReadHoldPresents << retries;
+            h.until = cpu_read_add_clamped(now, dur);
+            h.cooldown_end = cpu_read_add_clamped(h.until, kCpuReadQuietResetPresents);
+        }
+        set_bits(h.first, h.last, true);
+    };
+    for (CpuReadHold& h : holds) {
+        if (h.first == first && h.last == last) {
+            if (h.active && (h.until == UINT32_MAX || now < h.until)) {
+                // Still within the active hold window: refresh without escalating retries.
+                if (h.until != UINT32_MAX) {
+                    const uint32_t dur = kCpuReadHoldPresents << h.retries;
+                    h.until = cpu_read_add_clamped(now, dur);
+                    h.cooldown_end = cpu_read_add_clamped(h.until, kCpuReadQuietResetPresents);
+                }
+                set_bits(h.first, h.last, true);
+            } else {
+                const bool within_cooldown = h.cooldown_end != UINT32_MAX && now < h.cooldown_end;
+                const uint8_t next_retries = within_cooldown ? static_cast<uint8_t>(std::min<unsigned>(h.retries + 1u, kCpuReadMaxRetries)) : uint8_t{0};
+                arm_hold(h, next_retries);
+            }
+            return cpu_read_next_event(holds);
+        }
+    }
+    // Enforce cap without ever leaving orphaned bits in the bitmap.
+    if (holds.size() >= kCpuReadMaxHolds) {
+        bool freed = false;
+        for (size_t i = 0; i < holds.size(); ++i) {
+            if (!holds[i].active) {
+                holds.erase(holds.begin() + static_cast<std::ptrdiff_t>(i));
+                freed = true;
+                break;
+            }
+        }
+        if (!freed) {
+            // Merge the two closest non-permanent active holds (or any two closest if all are permanent).
+            auto find_pair = [&](bool non_perm_only, size_t& ia, size_t& ib) -> bool {
+                uint64_t best_gap = UINT64_MAX;
+                bool found = false;
+                for (size_t i = 0; i < holds.size(); ++i) {
+                    if (non_perm_only && holds[i].until == UINT32_MAX) continue;
+                    for (size_t j = i + 1; j < holds.size(); ++j) {
+                        if (non_perm_only && holds[j].until == UINT32_MAX) continue;
+                        const uint64_t gap = holds[i].last < holds[j].first
+                            ? (holds[j].first - holds[i].last)
+                            : (holds[j].last < holds[i].first ? (holds[i].first - holds[j].last) : 0ull);
+                        if (!found || gap < best_gap) {
+                            best_gap = gap;
+                            ia = i;
+                            ib = j;
+                            found = true;
+                        }
+                    }
+                }
+                return found;
+            };
+            size_t ia = 0, ib = 0;
+            if (find_pair(true, ia, ib) || find_pair(false, ia, ib)) {
+                CpuReadHold& a = holds[ia];
+                const CpuReadHold& b = holds[ib];
+                a.first = std::min(a.first, b.first);
+                a.last = std::max(a.last, b.last);
+                a.until = std::max(a.until, b.until);
+                a.cooldown_end = std::max(a.cooldown_end, b.cooldown_end);
+                a.retries = std::max(a.retries, b.retries);
+                set_bits(a.first, a.last, true);
+                holds.erase(holds.begin() + static_cast<std::ptrdiff_t>(ib));
+            }
+        }
+    }
+    CpuReadHold h;
+    h.first = first;
+    h.last = last;
+    arm_hold(h, 0);
+    holds.push_back(h);
+    return cpu_read_next_event(holds);
+}
+
+// Expires holds whose `until <= now`, clears their bits (preserving any overlapping still-active
+// holds), and prunes inactive holds past `cooldown_end`. Returns the next expiry present.
+template <class SetBitsFn>
+inline uint32_t cpu_read_expire(std::vector<CpuReadHold>& holds, uint32_t now, SetBitsFn&& set_bits) {
+    if (holds.empty()) return UINT32_MAX;
+    std::vector<std::pair<uint64_t, uint64_t>> cleared;
+    for (size_t i = 0; i < holds.size();) {
+        CpuReadHold& h = holds[i];
+        if (h.active && h.until != UINT32_MAX && now >= h.until) {
+            h.active = false;
+            cleared.emplace_back(h.first, h.last);
+        }
+        if (!h.active && h.cooldown_end != UINT32_MAX && now >= h.cooldown_end) {
+            holds.erase(holds.begin() + static_cast<std::ptrdiff_t>(i));
+            continue;
+        }
+        ++i;
+    }
+    if (!cleared.empty()) {
+        for (const auto& r : cleared) set_bits(r.first, r.second, false);
+        for (const CpuReadHold& h : holds) {
+            if (!h.active) continue;
+            for (const auto& r : cleared) {
+                if (h.first <= r.second && r.first <= h.last) {
+                    set_bits(h.first, h.last, true);
+                    break;
+                }
+            }
+        }
+    }
+    return cpu_read_next_event(holds);
+}
+
 }  // namespace nxrt::nvn::be::gpu
