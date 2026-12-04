@@ -297,49 +297,30 @@ inline uint32_t cpu_read_record(std::vector<CpuReadHold>& holds, uint64_t first,
             return cpu_read_next_event(holds);
         }
     }
-    // Enforce cap without ever leaving orphaned bits in the bitmap.
+    // Enforce cap without bridging untouched gaps or leaving orphaned bits in the bitmap.
     if (holds.size() >= kCpuReadMaxHolds) {
-        bool freed = false;
+        size_t victim_idx = SIZE_MAX;
         for (size_t i = 0; i < holds.size(); ++i) {
             if (!holds[i].active) {
-                holds.erase(holds.begin() + static_cast<std::ptrdiff_t>(i));
-                freed = true;
-                break;
+                if (victim_idx == SIZE_MAX || holds[i].cooldown_end < holds[victim_idx].cooldown_end) victim_idx = i;
             }
         }
-        if (!freed) {
-            // Merge the two closest non-permanent active holds (or any two closest if all are permanent).
-            auto find_pair = [&](bool non_perm_only, size_t& ia, size_t& ib) -> bool {
-                uint64_t best_gap = UINT64_MAX;
-                bool found = false;
-                for (size_t i = 0; i < holds.size(); ++i) {
-                    if (non_perm_only && holds[i].until == UINT32_MAX) continue;
-                    for (size_t j = i + 1; j < holds.size(); ++j) {
-                        if (non_perm_only && holds[j].until == UINT32_MAX) continue;
-                        const uint64_t gap = holds[i].last < holds[j].first
-                            ? (holds[j].first - holds[i].last)
-                            : (holds[j].last < holds[i].first ? (holds[i].first - holds[j].last) : 0ull);
-                        if (!found || gap < best_gap) {
-                            best_gap = gap;
-                            ia = i;
-                            ib = j;
-                            found = true;
-                        }
-                    }
+        if (victim_idx != SIZE_MAX) {
+            holds.erase(holds.begin() + static_cast<std::ptrdiff_t>(victim_idx));
+        } else {
+            // All entries are active: evict the soonest-to-expire hold (oldest if all are permanent),
+            // clearing its bits while preserving any overlapping still-active holds.
+            victim_idx = 0;
+            for (size_t i = 1; i < holds.size(); ++i) {
+                if (holds[i].until < holds[victim_idx].until) victim_idx = i;
+            }
+            const CpuReadHold victim = holds[victim_idx];
+            holds.erase(holds.begin() + static_cast<std::ptrdiff_t>(victim_idx));
+            set_bits(victim.first, victim.last, false);
+            for (const CpuReadHold& other : holds) {
+                if (other.active && other.first <= victim.last && victim.first <= other.last) {
+                    set_bits(other.first, other.last, true);
                 }
-                return found;
-            };
-            size_t ia = 0, ib = 0;
-            if (find_pair(true, ia, ib) || find_pair(false, ia, ib)) {
-                CpuReadHold& a = holds[ia];
-                const CpuReadHold& b = holds[ib];
-                a.first = std::min(a.first, b.first);
-                a.last = std::max(a.last, b.last);
-                a.until = std::max(a.until, b.until);
-                a.cooldown_end = std::max(a.cooldown_end, b.cooldown_end);
-                a.retries = std::max(a.retries, b.retries);
-                set_bits(a.first, a.last, true);
-                holds.erase(holds.begin() + static_cast<std::ptrdiff_t>(ib));
             }
         }
     }

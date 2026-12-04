@@ -407,14 +407,26 @@ NXTEST(cpu_read_holds_preserve_overlapping_active_bits_and_cap_cleanly) {
     cpu_read_expire(holds, 900, set_bits);
     for (uint64_t p = 10; p <= 25; ++p) CHECK_EQ(bits[static_cast<size_t>(p)], uint8_t{0});
 
-    // Cap enforcement: > kCpuReadMaxHolds distinct active ranges stay capped and leave zero orphaned bits on expiry.
+    // Cap enforcement: > kCpuReadMaxHolds distinct sparse active ranges stay capped, never mark untouched
+    // gap pages, preserve overlapping active holds on eviction, and leave zero orphaned bits on expiry.
     holds.clear();
     std::fill(bits.begin(), bits.end(), uint8_t{0});
+    // Record an overlapping pair first: [0, 4] (expires soonest) and [2, 6] (expires last).
+    cpu_read_record(holds, 0, 4, 900, set_bits);
+    cpu_read_record(holds, 2, 6, 2000, set_bits);
     for (size_t i = 0; i < kCpuReadMaxHolds + 20; ++i) {
-        const uint64_t pg = static_cast<uint64_t>(i * 2);
-        cpu_read_record(holds, pg, pg, 1000, set_bits);
+        const uint64_t pg = 10 + static_cast<uint64_t>(i * 2);
+        cpu_read_record(holds, pg, pg, 1000 + static_cast<uint32_t>(i), set_bits);
         CHECK(holds.size() <= kCpuReadMaxHolds);
     }
-    cpu_read_expire(holds, 1000 + kCpuReadHoldPresents, set_bits);
+    // [0, 4] was evicted first, clearing 0..1 while preserving [2, 6].
+    CHECK_EQ(bits[0], uint8_t{0});
+    CHECK_EQ(bits[1], uint8_t{0});
+    for (uint64_t p = 2; p <= 6; ++p) CHECK_EQ(bits[static_cast<size_t>(p)], uint8_t{1});
+    // Every odd gap page above 10 was never touched and must remain 0.
+    for (size_t i = 0; i < kCpuReadMaxHolds + 20; ++i) {
+        CHECK_EQ(bits[10 + i * 2 + 1], uint8_t{0});
+    }
+    cpu_read_expire(holds, 2000 + kCpuReadHoldPresents, set_bits);
     for (size_t i = 0; i < bits.size(); ++i) CHECK_EQ(bits[i], uint8_t{0});
 }
