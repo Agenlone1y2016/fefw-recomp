@@ -2,8 +2,9 @@
 
 ## Keyboard and controller
 
-Any controller works, and so does the keyboard, with no setup. The button prompts in the game follow the one you used last: press a
-key and they show keys, touch the controller and they show its buttons. The keyboard drives the Switch buttons the game knows:
+Any controller works, and so does the keyboard, with no setup. A Switch 2 Pro Controller works on its USB cable, with HD Rumble and no
+driver to install, but not over Bluetooth. The button prompts in the game follow the one you used last: press a key and they show keys,
+touch the controller and they show its buttons. The keyboard drives the Switch buttons the game knows:
 
 | Keys | Switch | |
 |---|---|---|
