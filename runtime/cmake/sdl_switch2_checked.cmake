@@ -19,16 +19,6 @@ if(NOT _sw2_in_build EQUAL 0)
 endif()
 
 set(_sw2_file "${sdl3_SOURCE_DIR}/src/joystick/hidapi/SDL_hidapi_switch2.c")
-file(READ "${_sw2_file}" _sw2_src)
-if(_sw2_src MATCHES "nxrt patch: raw HD Rumble 2")
-    return()   # patched by an earlier configure of this build directory
-endif()
-string(REGEX MATCH
-    "static bool HIDAPI_DriverSwitch2_SendJoystickEffect\\(SDL_HIDAPI_Device \\*device, SDL_Joystick \\*joystick, const void \\*data, int size\\)[ \t\r\n]*{[ \t\r\n]*return SDL_Unsupported\\(\\);[ \t\r\n]*}"
-    _sw2_stub "${_sw2_src}")
-if(NOT _sw2_stub)
-    message(FATAL_ERROR "SDL Switch 2 rumble patch no longer matches pinned source: ${_sw2_file}")
-endif()
 set(_sw2_new [====[static bool HIDAPI_DriverSwitch2_SendJoystickEffect(SDL_HIDAPI_Device *device, SDL_Joystick *joystick, const void *data, int size)
 {
     // nxrt patch: raw HD Rumble 2 (runtime/cmake/sdl_switch2_checked.cmake in fefw-recomp). One 64-byte output report 0x02
@@ -45,6 +35,24 @@ set(_sw2_new [====[static bool HIDAPI_DriverSwitch2_SendJoystickEffect(SDL_HIDAP
     }
     return SDL_Unsupported();
 }]====])
+file(READ "${_sw2_file}" _sw2_src)
+if(_sw2_src MATCHES "nxrt patch: raw HD Rumble 2")
+    # Patched by an earlier configure of this build directory. Only this very patch is accepted: a source that another version of
+    # this file patched would otherwise keep that version's code without a word.
+    string(FIND "${_sw2_src}" "${_sw2_new}" _sw2_have)
+    if(_sw2_have EQUAL -1)
+        get_filename_component(_sw2_deps "${sdl3_SOURCE_DIR}" DIRECTORY)
+        message(FATAL_ERROR "${_sw2_file} carries another version of the Switch 2 rumble patch: delete the folders "
+                            "${_sw2_deps}/sdl3-*, then configure again")
+    endif()
+    return()
+endif()
+string(REGEX MATCH
+    "static bool HIDAPI_DriverSwitch2_SendJoystickEffect\\(SDL_HIDAPI_Device \\*device, SDL_Joystick \\*joystick, const void \\*data, int size\\)[ \t\r\n]*{[ \t\r\n]*return SDL_Unsupported\\(\\);[ \t\r\n]*}"
+    _sw2_stub "${_sw2_src}")
+if(NOT _sw2_stub)
+    message(FATAL_ERROR "SDL Switch 2 rumble patch no longer matches pinned source: ${_sw2_file}")
+endif()
 string(REPLACE "${_sw2_stub}" "${_sw2_new}" _sw2_src "${_sw2_src}")
 file(WRITE "${_sw2_file}" "${_sw2_src}")
 message(STATUS "SDL: Switch 2 Pro Controller takes raw HD Rumble 2 reports (cmake/sdl_switch2_checked.cmake)")
